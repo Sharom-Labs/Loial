@@ -105,6 +105,10 @@ class Objects:
         return [self.digest_of(child) for child in children[:-1]] + [self.known[root][2]], entries
 
 
+# Lean writes some warnings more than once, and how often can change from one run of `lean` to the next.
+WARNINGS = "Lean.Linter.lintLogExt"
+
+
 def differences(theirs, ours, source):
     """What differs between two folders with the parts of one module: descriptions, and whether only the folder's name does."""
     names = [part for part in PARTS if (theirs / part).exists() or (ours / part).exists()]
@@ -116,6 +120,7 @@ def differences(theirs, ours, source):
     if not any(part.startswith(".olean") for part in changed):
         return found, False
     sides = [Objects(source), Objects(source)]
+    repeated = False
     for part in [part for part in names if part.startswith(".olean")]:
         (fields, entries), (own_fields, own_entries) = (
             side.fields(side.read(data)) for side, data in zip(sides, contents[part], strict=True)
@@ -125,9 +130,13 @@ def differences(theirs, ours, source):
         if list(entries) != list(own_entries):
             found.append(f"{part}: extensions")
         for name in entries.keys() & own_entries.keys():
-            if entries[name] != own_entries[name]:
+            if name == WARNINGS and set(entries[name]) == set(own_entries[name]):
+                repeated = repeated or entries[name] != own_entries[name]
+            elif entries[name] != own_entries[name]:
                 same_set = sorted(entries[name]) == sorted(own_entries[name])
                 found.append(f"{part}: {name}, {'other order' if same_set else 'other entries'}")
+    if not found and repeated:
+        return ["equal except for how often some warnings are written"], True
     if not found and not all(side.names_folder for side in sides):
         found.append("same content, but other bytes: " + ", ".join(changed))
     return found, not found

@@ -209,6 +209,7 @@ struct Build<'request> {
     say: &'request (dyn Fn(&str) + Sync),
     stop_reason: &'request (dyn Fn() -> Option<String> + Sync),
     said: Instant,
+    start: Instant,
     stopped: Option<String>,
 }
 
@@ -272,6 +273,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         say,
         stop_reason: asker.stop_reason,
         said: Instant::now(),
+        start,
         stopped: None,
         plan,
         keeps: kept.stays,
@@ -279,7 +281,9 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
     };
     // A kept worker still writes to this file.
     let _ = File::options().write(true).truncate(true).open(build.folder.join("worker.log"));
+    build.write_log(&json!({"step": "plan", "milliseconds": build.start.elapsed().as_millis() as u64}))?;
     build.find_finished()?;
+    build.write_log(&json!({"step": "find finished files"}))?;
     let result = build.run();
     write_notes(&request.root, &build.notes)?;
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
@@ -338,7 +342,10 @@ impl Build<'_> {
         &self.plan.modules[module].name
     }
 
+    /// `at` is when the step ended, in milliseconds since the start of the build.
     fn write_log(&mut self, entry: &Value) -> Result<(), String> {
+        let mut entry = entry.clone();
+        entry["at"] = (self.start.elapsed().as_millis() as u64).into();
         writeln!(self.log, "{entry}").map_err(|problem| format!("can't write the log: {problem}"))
     }
 

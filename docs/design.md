@@ -686,8 +686,14 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 | Loial, recording | 235 s | 85 s |
 | Loial, replaying | 60 s | 29 s |
 
-- **Without replays, the files are the same as those of Lake, byte for byte**, with one exception: in 14 of 54 files, a list in
-  the private part (`extraModUses`, a set) has another order.
+- **Without replays, the files are the same as those of Lake, byte for byte**, except for the project's folder, which is in
+  files whose text needs it, and for warnings. Lean writes some warnings into the file more than once, and how often can
+  change from run to run: in nine runs of plain `lean` on one file, it was 18 once and 16 eight times, with the same 8
+  distinct warnings.
+- **The order of `extraModUses` was wrong at first.** In 214 of 3,259 files, this list in the private part had another order.
+  If several modules give attributes to a theorem, Lean notes them in the order of the file's imports, but a state that was
+  made for another file had them in its own order. We checked 48 of these files again after the correction, and all have
+  Lake's order. A test has the smallest case.
 - **Names with numbers have to be the same, too.** A comparison that numbers such names anew had hidden a mistake: an
   elaborator that stands before Lean's and declines makes Lean go back to the state before it tried macros. Then the next
   names in the same command get other numbers. That changed one file at the bottom of the library, and with it the keys of
