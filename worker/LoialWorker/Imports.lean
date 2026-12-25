@@ -799,8 +799,24 @@ private def ReadModules.syntaxPrint (modules : ReadModules) (wanted : WantedModu
     print := print.mix (fingerprintText mod.module.toString) |>.mix found
   return print
 
+/--
+The versions of the modules with initializers that this process has met first. Lean runs initializers once for each name of a
+module, so another version would get the values of the first one.
+-/
+private initialize initializedVersions : IO.Ref (NameMap String) ← IO.mkRef {}
+
+private def noteVersions (modules : Array ImportedModule) (facts : Array ModuleFacts) : BaseIO Unit := do
+  for mod in modules, facts in facts do
+    if facts.initializes then
+      initializedVersions.modify fun known =>
+        if known.contains mod.module then known else known.insert mod.module facts.key
+
 /-- Why a file with these imports can't be checked in this process, if so. -/
-public def WantedModules.whyNotHere? (wanted : WantedModules) : IO (Option String) :=
+public def WantedModules.whyNotHere? (wanted : WantedModules) : IO (Option String) := do
+  let versions ← initializedVersions.get
+  for mod in wanted.modules, facts in wanted.facts do
+    if facts.initializes && (versions.find? mod.module).any (· != facts.key) then
+      return s!"an earlier version of {mod.module} was initialized"
   Loial.whyNotHere? (levelsOf wanted.initializing) wanted.positions.contains
 
 /--
@@ -859,6 +875,7 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
     moduleNames := modules.map (·.module) }
   -- What earlier files have changed must be noted before initializers change the same.
   discard findChangedReferences
+  noteVersions modules facts
   let complete := modules.filter (·.irPhases != .runtime)
   let (known, started) := (← fullyInitialized.get, ← interpretedModInits.get)
   let late := complete.filter fun mod => !known.contains mod.module && started.contains mod.module
@@ -907,6 +924,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
   steps := steps.push (← lap "imports")
   if let some reason ← wanted.whyNotHere? then
     return .inl reason
+  noteVersions wanted.modules wanted.facts
   steps := steps.push (← lap "initializers")
   let mut best : Option Fit := none
   let mut problem := ""

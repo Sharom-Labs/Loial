@@ -306,3 +306,17 @@ fn other_files_that_a_text_reads() {
     twins.edit(&[("P/x.txt", "1")]);
     assert_eq!(twins.check(&["P/D.lean"]).0, 0);
 }
+
+/// Lean runs the initializers of a module only once in a process, so the values of an earlier version could stay.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn initializers_of_another_version() {
+    let reads = |read: &str| format!("import P.A\nopen Lean\nelab \"val%\" : term => return mkNatLit {read}\n");
+    let uses = "import P.B\ntheorem c : val% = 1 := rfl\n";
+    for (name, start, read) in
+        [("reference", "IO.Ref Nat ← IO.mkRef", "(← number.get)"), ("value", "Nat ← pure", "number")]
+    {
+        let [one, two] = ["1", "2"].map(|value| format!("import Lean\ninitialize number : {start} {value}\n"));
+        after_change(name, &[("A", &one), ("B", &reads(read)), ("C", uses)], &[("A", &two)], 1, Agrees);
+    }
+}
