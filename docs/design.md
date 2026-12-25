@@ -486,6 +486,12 @@ so elapsed times are provisional.
 | a proof in a leaf | 2 | 13 | 24.9 s | 12.1 s | 0.9 GB |
 | nothing | 0 | 0 | 4 s | 0 s | 0 GB |
 
+For one changed proof, `loial build` had no advantage over Lake here. Lake took 13.0 s after a proof at the bottom (2.4 s
+of it for that file) and 13.1 s after a proof in a leaf (8.1 s for that file), when asked for the whole library, on the
+same busy laptop. In both cases it built no importers. Loial built a second file in the leaf's case, the one that imports
+everything, because a replay had left out equation lemmas such as `f.eq_1` that the first run had added. Replays derive
+them now, so that importers see the same file as before.
+
 In the second line, no block with a recording was searched. About 16,000 blocks can't be recorded, and ran as always. The
 first line isn't a comparison with Lake: that needs processor times of plain `lean` for the same files.
 
@@ -525,7 +531,15 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
 - **The rest of the file** is elaborated again, with the proofs of unchanged theorems from the last version.
 - **Imports that aren't up to date are checked first**, at any depth. See "When a result still counts".
 - **The files that import it** are only counted, if they see a change. `--importers` checks them.
-- **Never an old answer.** Sources are compared by content at the start and at the end.
+- **Never an old answer.** Every request looks at all sources and records again, at the start and at the end. A file is
+  read again if its inode, its size, or the time of its last change of status differs, and then its content decides. No
+  program can set that time back, unlike the time of the last modification, so an edit that keeps the size and restores
+  the time is still seen. What isn't seen is a change below the file system, or a clock that was turned back to the same
+  nanosecond. `loial stop` forgets everything that was read. `--fresh` only runs all proofs again.
+- **The count of importers is a hint.** For it, Lake's records are enough, and the compiled files aren't looked for. No
+  verdict rests on it.
+- **One version per folder.** A process of a new version asks those of other versions to end after their current
+  requests.
 - **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
   checked". Lean gives no message for a command that is stopped, so nothing of a stopped check is used.
 - `sorry` and additional axioms are never passed, wherever they are among the imports.
@@ -551,6 +565,20 @@ threads, on a busy machine, and was asked directly, without the `loial` command.
 | 1,518 lines | first | 1.16 / 2.29 | 1.10 / 2.24 | 0.05 / 0.06 | 6.70 / 9.58 |
 | | middle | 2.18 / 3.71 | 1.92 / 3.55 | 0.12 / 1.96 | 6.64 / 8.83 |
 | | last | 0.66 / 3.36 | 0.49 / 0.56 | 0.15 / 3.26 | 0.94 / 3.66 |
+
+With a whole library of 4,000 files in the folder, Loial's own part was 0.8 to 2.3 s at first. Most of it went to opening
+five small files for each module, only to count importers, and to making the plan again. The process now keeps the plan
+and compares only the files' metadata. On a file with 4 declarations, one run each, on a busy laptop:
+
+| Request | Whole command | Lean |
+|---|--:|--:|
+| unchanged | 0.14 to 0.17 s | 0.0 s |
+| another valid proof | 1.18 s | 0.9 s |
+| a wrong proof | 0.72 s | 0.6 s |
+| the old text again | 0.36 s | 0.0 s |
+
+After these requests, the worker had 0.46 GB of its own. A further 1.4 GB were Mathlib's compiled files, mapped into
+memory, which all processes share that use the same folder of packages.
 
 The first request after the start took 4.7 s and 10.6 s. One run of Lean over the whole file took 3.6 s and 17.1 s.
 

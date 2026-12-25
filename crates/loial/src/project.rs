@@ -22,6 +22,8 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Debug)]
 pub struct Source {
     pub path: PathBuf,
+    /// Just before it was read.
+    pub stamp: Stamp,
     /// As Lake computes it.
     pub hash: u64,
     pub bytes: u64,
@@ -39,6 +41,8 @@ type Known<T> = Mutex<HashMap<PathBuf, (Stamp, T)>>;
 pub struct Cache {
     sources: Known<Arc<Source>>,
     records: Known<Option<Arc<Record>>>,
+    /// Small files in which Lake has written down the hash of another file.
+    hashes: Known<Option<Arc<str>>>,
 }
 
 fn known<T: Clone>(all: &Known<T>, path: &Path, now: Stamp) -> Option<T> {
@@ -63,6 +67,7 @@ impl Cache {
         let header = parse_header(&text).map_err(|e| problem(&e))?;
         let source = Arc::new(Source {
             path: path.into(),
+            stamp: now,
             hash: source_hash(&text),
             bytes: text.len() as u64,
             header,
@@ -80,6 +85,19 @@ impl Cache {
         let record = Record::read(path).map(Arc::new);
         keep(&self.records, path, now, record.clone());
         record
+    }
+}
+
+impl Cache {
+    /// What Lake has written down as the hash of a file, if it has.
+    pub fn hash_text(&self, path: &Path) -> Option<Arc<str>> {
+        let now = stamp(path)?;
+        if let Some(text) = known(&self.hashes, path, now) {
+            return text;
+        }
+        let text = std::fs::read_to_string(path).ok().map(|text| Arc::from(text.trim()));
+        keep(&self.hashes, path, now, text.clone());
+        text
     }
 }
 

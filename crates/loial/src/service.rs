@@ -5,9 +5,9 @@
 
 use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
 use crate::hints::hints;
-use crate::interface::{Inputs, PARTS};
+use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
-use crate::plan::Plan;
+use crate::plan::{Plan, Plans};
 use crate::project::{Cache, stamp};
 use crate::settings::Settings;
 use crate::usage::Usage;
@@ -138,6 +138,7 @@ pub struct Service {
     /// For files that the worker writes.
     scratch: PathBuf,
     cache: Cache,
+    plans: Plans,
     running: Option<Running>,
     /// For each module, the last version that a worker has made.
     made: BTreeMap<String, Made>,
@@ -187,6 +188,7 @@ impl Service {
             root: root.into(),
             scratch: scratch.into(),
             cache: Cache::default(),
+            plans: Plans::default(),
             running: None,
             made: BTreeMap::new(),
             count: 0,
@@ -251,7 +253,7 @@ impl Service {
         };
         let jobs = request.settings.jobs.count();
         // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
-        let plan = Plan::read(workspace.clone(), std::slice::from_ref(&target), &self.cache, jobs);
+        let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);
         let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
         let mut check = Check { seen: Seen::new(plan), request, asker, report };
         let number = check.seen.plan.find(&target).ok_or_else(|| format!("{target} isn't in the plan"))?;
@@ -369,7 +371,7 @@ impl Service {
             let is_known =
                 self.running.as_ref().is_some_and(|worker| worker.packages.get(name) == Some(&record.inputs));
             // The worker finds these files itself.
-            if !is_known && plan.locate(module, None, &record).is_none() {
+            if !is_known && plan.locate(module, None, &record, &self.cache).is_none() {
                 return Err(Problem::Stopped(plan.package_problem(module, "has no compiled file")));
             }
             let parts = record.outputs.parts.clone();
@@ -381,7 +383,7 @@ impl Service {
             if let Some(record) = plan.record(module, folder, &self.cache)
                 && record.inputs == inputs.hash
                 && !record.has_sorry
-                && let Some(paths) = plan.locate(module, folder, &record)
+                && let Some(paths) = plan.locate(module, folder, &record, &self.cache)
             {
                 let parts = record.outputs.parts.clone();
                 return Ok(Some((Version::compiled(paths, parts.clone()), parts)));
@@ -393,6 +395,22 @@ impl Service {
             let parts = made.interface.parts.clone();
             (Version::Made(Box::new(made)), parts)
         }))
+    }
+
+    /// What a module shows according to the records, without a look at the compiled files. That is enough to count the
+    /// importers that are still to be checked, and only for that: no verdict may rest on it.
+    fn recorded(&self, check: &Check, module: usize, inputs: &Inputs) -> Option<Vec<u64>> {
+        let plan = &check.seen.plan;
+        let is_own = plan.is_own(module);
+        let others = check.request.settings.compiled.iter().filter(|_| is_own).map(|path| Some(path.as_path()));
+        let mut records =
+            std::iter::once(None).chain(others).filter_map(|folder| plan.record(module, folder, &self.cache));
+        let fits = |record: &Arc<Record>| {
+            (record.inputs == inputs.hash || !is_own && plan.library(module).has_targets)
+                && !(is_own && (record.has_sorry || !plan.is_open(module)))
+        };
+        let record = records.find(fits).map(|record| record.outputs.parts.clone());
+        record.or_else(|| self.made_version(check, module, inputs).map(|made| made.interface.parts))
     }
 
     fn made_version(&self, check: &Check, module: usize, inputs: &Inputs) -> Option<Made> {
@@ -444,7 +462,7 @@ impl Service {
         if importers.len() < 2 {
             return Ok(());
         }
-        let plan = match Plan::read(workspace, &importers, &self.cache, jobs) {
+        let plan = match self.plans.read(&workspace, &importers, &self.cache, jobs) {
             Ok(plan) => plan,
             Err(problem) if check.request.importers => {
                 return Err(Problem::Failed(Some(format!("a file that imports it is wrong: {problem}"))));
@@ -475,9 +493,12 @@ impl Service {
             }
             if !check.request.importers {
                 let inputs = check.inputs(module)?;
-                match self.find(check, module, &inputs) {
-                    Ok(Some((version, parts))) => check.seen.set(module, version, inputs.interface(parts)),
-                    _ => check.report.importers_open += u64::from(is_importer),
+                match self.recorded(check, module, &inputs) {
+                    Some(parts) => {
+                        let version = Version::compiled(Vec::new(), parts.clone());
+                        check.seen.set(module, version, inputs.interface(parts));
+                    }
+                    None => check.report.importers_open += u64::from(is_importer),
                 }
                 continue;
             }
@@ -532,7 +553,7 @@ impl Service {
         }
         // The last build, whatever it was made from. It says what has changed, and has proofs that may still fit.
         let compiled = plan.record(module, None, &self.cache).and_then(|record| {
-            let paths = plan.locate(module, None, &record)?;
+            let paths = plan.locate(module, None, &record, &self.cache)?;
             Some(Version::compiled(paths, record.outputs.parts.clone()))
         });
         let earlier_text = compiled

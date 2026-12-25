@@ -327,7 +327,7 @@ impl Build<'_> {
 
     fn find_record(&self, module: usize) -> Option<Arc<Record>> {
         let record = self.plan.record(module, None, &self.cache)?;
-        self.plan.locate(module, None, &record).is_some().then_some(record)
+        self.plan.locate(module, None, &record, &self.cache).is_some().then_some(record)
     }
 
     /// Whether the compiled files of a module say what its text says today.
@@ -512,7 +512,8 @@ impl Build<'_> {
     fn artifacts(&self) -> Value {
         let modules: Vec<usize> = (0..self.plan.modules.len()).filter(|&module| !self.plan.is_own(module)).collect();
         let files = in_parallel(&modules, self.request.settings.jobs.count(), |&module| {
-            let paths = self.plan.locate(module, None, self.plan.record(module, None, &self.cache)?.as_ref())?;
+            let paths =
+                self.plan.locate(module, None, self.plan.record(module, None, &self.cache)?.as_ref(), &self.cache)?;
             let (data, code) = paths.split_at(paths.len().min(3));
             Some((self.name(module).to_string(), json!([data, code])))
         });
@@ -904,7 +905,7 @@ impl Build<'_> {
             let record = self.plan.record(module, None, &self.cache);
             let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
             if self.findings.get(&record.outputs.parts).is_none() {
-                let paths = self.plan.locate(module, None, &record);
+                let paths = self.plan.locate(module, None, &record, &self.cache);
                 let paths = paths.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
                 open.push(record.outputs.parts.clone());
                 files.push(paths.into_iter().take(3).collect::<Vec<_>>());

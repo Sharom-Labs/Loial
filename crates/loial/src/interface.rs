@@ -5,6 +5,7 @@
 use crate::header::{Header, Import};
 use crate::lake::{START, hash_of_text, mix, mix_all};
 use crate::module_graph::relative_module_path;
+use crate::project::Cache;
 use crate::workspace::{Library, Workspace};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -246,10 +247,17 @@ pub fn hash_path(path: &Path) -> PathBuf {
 }
 
 /// Where the compiled file with a hash is: in the package's folder, or in Lake's cache.
-pub fn locate(folder: &Path, artifacts: &Path, module: &str, extension: &str, hash: u64) -> Option<PathBuf> {
+pub fn locate(
+    folder: &Path,
+    artifacts: &Path,
+    module: &str,
+    extension: &str,
+    hash: u64,
+    cache: &Cache,
+) -> Option<PathBuf> {
     let local = folder.join(relative_module_path(module, extension));
     // Where Lake has written down the hash of the file itself, it has to be this one.
-    let is_this = || std::fs::read_to_string(hash_path(&local)).map_or(true, |text| text.trim() == hex(hash));
+    let is_this = || cache.hash_text(&hash_path(&local)).is_none_or(|text| *text == *hex(hash));
     if local.is_file() && is_this() {
         return Some(local);
     }

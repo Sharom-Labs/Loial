@@ -6,13 +6,14 @@
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
 use crate::module_graph::relative_module_path;
 use crate::notes::read_faulty;
-use crate::project::{Cache, Source, similar_names};
+use crate::project::{Cache, Source, similar_names, stamp};
 use crate::workspace::{Library, Package, Workspace};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct Module {
     pub name: String,
     /// The number of its library.
@@ -23,8 +24,10 @@ pub struct Module {
 }
 
 /// Every module after those that it imports.
+#[derive(Clone)]
 pub struct Plan {
     pub workspace: Arc<Workspace>,
+    targets: Vec<String>,
     pub modules: Vec<Module>,
     numbers: HashMap<String, usize>,
     /// Compiled files that don't count, by what they were made from. See `notes::FORMAT`.
@@ -34,17 +37,18 @@ pub struct Plan {
 /// Applies `work` to all items on several threads, and returns the results in order.
 pub fn in_parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
-    let done = Mutex::new(Vec::new());
+    let done = Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|scope| {
         for _ in 0..threads.min(items.len()) {
             scope.spawn(|| {
+                let mut own = Vec::new();
                 while let Some((number, item)) =
                     Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|n| Some((n, items.get(n)?)))
                 {
-                    let result = work(item);
-                    if let Ok(mut done) = done.lock() {
-                        done.push((number, result));
-                    }
+                    own.push((number, work(item)));
+                }
+                if let Ok(mut done) = done.lock() {
+                    done.append(&mut own);
                 }
             });
         }
@@ -52,6 +56,36 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(
     let mut done = done.into_inner().unwrap_or_default();
     done.sort_by_key(|(number, _)| *number);
     done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// How many plans a resident process keeps.
+const KEPT_PLANS: usize = 8;
+
+/// Plans of earlier requests, the last used one at the end.
+#[derive(Default)]
+pub struct Plans(Vec<Arc<Plan>>);
+
+impl Plans {
+    /// The same as `Plan::read`. Only the files whose stamps have changed are read.
+    pub fn read(
+        &mut self,
+        workspace: &Arc<Workspace>,
+        targets: &[String],
+        cache: &Cache,
+        threads: usize,
+    ) -> Result<Arc<Plan>, String> {
+        let is_this = |plan: &Arc<Plan>| plan.targets == targets && plan.workspace.key == workspace.key;
+        let known = self.0.iter().position(is_this).map(|place| self.0.remove(place));
+        let plan = match known.and_then(|plan| Plan::refresh(plan, cache, threads)) {
+            Some(plan) => plan,
+            None => Arc::new(Plan::read(workspace.clone(), targets, cache, threads)?),
+        };
+        if self.0.len() == KEPT_PLANS {
+            self.0.remove(0);
+        }
+        self.0.push(plan.clone());
+        Ok(plan)
+    }
 }
 
 struct Found {
@@ -95,11 +129,34 @@ impl Plan {
             open = next;
         }
         let faulty = read_faulty(&workspace.root);
-        let mut plan = Plan { workspace, modules: Vec::new(), numbers: HashMap::new(), faulty };
+        let mut plan =
+            Plan { workspace, targets: targets.to_vec(), modules: Vec::new(), numbers: HashMap::new(), faulty };
         for target in targets {
             plan.add(target, &mut found)?;
         }
         Ok(plan)
+    }
+
+    /// The plan for the files as they are now, or `None` if it has to be made again because an import has changed or a
+    /// file can't be read. New files don't matter: only imports lead to them.
+    fn refresh(mut plan: Arc<Plan>, cache: &Cache, threads: usize) -> Option<Arc<Plan>> {
+        let read = in_parallel(&plan.modules, threads, |module| {
+            let source = &module.source;
+            if stamp(&source.path) == Some(source.stamp) { Ok(None) } else { cache.source(&source.path).map(Some) }
+        });
+        let faulty = read_faulty(&plan.workspace.root);
+        if faulty != plan.faulty {
+            Arc::make_mut(&mut plan).faulty = faulty;
+        }
+        for (number, source) in read.into_iter().enumerate() {
+            let Some(source) = source.ok()? else { continue };
+            let imported = |source: &Source| source.header.imports.iter().map(|i| i.module.clone()).collect::<Vec<_>>();
+            if imported(&source) != imported(&plan.modules[number].source) {
+                return None;
+            }
+            Arc::make_mut(&mut plan).modules[number].source = source;
+        }
+        Some(plan)
     }
 
     /// The modules of the project's own libraries. Imports from packages have no numbers.
@@ -205,11 +262,11 @@ impl Plan {
     }
 
     /// The compiled files that a record names, for data and for running code. `None` if one is missing.
-    pub fn locate(&self, module: usize, folder: Option<&Path>, record: &Record) -> Option<Vec<PathBuf>> {
+    pub fn locate(&self, module: usize, folder: Option<&Path>, record: &Record, cache: &Cache) -> Option<Vec<PathBuf>> {
         let folder = self.compiled_in(module, folder)?;
         let name = &self.modules[module].name;
         let locate =
-            |(hash, extension): (&u64, &str)| locate(&folder, &self.workspace.artifacts, name, extension, *hash);
+            |(hash, extension): (&u64, &str)| locate(&folder, &self.workspace.artifacts, name, extension, *hash, cache);
         record.outputs.parts.iter().zip(PARTS).map(locate).collect()
     }
 

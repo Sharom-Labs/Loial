@@ -11,6 +11,7 @@ use crate::plan::{Module, Plan};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A version of a module that a worker has checked, with files like those of Lean. Proofs in it can be reused ones.
 #[derive(Clone, Debug)]
@@ -69,14 +70,14 @@ pub fn source_to_json(key: &str, paths: &[PathBuf]) -> Value {
 
 /// The modules that one file of the project sees.
 pub struct Seen {
-    pub plan: Plan,
+    pub plan: Arc<Plan>,
     /// For each module of the plan, as far as they are known.
     pub versions: Vec<Option<Version>>,
     pub interfaces: Vec<Option<Interface>>,
 }
 
 impl Seen {
-    pub fn new(plan: Plan) -> Seen {
+    pub fn new(plan: Arc<Plan>) -> Seen {
         let count = plan.modules.len();
         Seen { plan, versions: vec![None; count], interfaces: vec![None; count] }
     }

@@ -28,6 +28,8 @@ const LOOK_INTERVAL: Duration = Duration::from_millis(20);
 struct Place {
     /// For everything of this user. Nobody else can open it.
     folder: PathBuf,
+    /// The same for every version of `loial`.
+    project: String,
     name: String,
 }
 
@@ -45,11 +47,28 @@ impl Place {
         if !data.is_dir() || data.uid() != user || data.mode() & 0o077 != 0 {
             return Err(format!("{} isn't a private folder of this user", folder.display()));
         }
-        // A new version of `loial` starts a new process. The old one ends when it is idle.
+        // A new version of `loial` starts a new process.
         let program = std::env::current_exe().map_err(problem)?;
-        let mut hasher = DefaultHasher::new();
-        (root, crate::project::stamp(&program)).hash(&mut hasher);
-        Ok(Place { folder, name: format!("{:016x}", hasher.finish()) })
+        let hash = |value: &dyn Fn(&mut DefaultHasher)| {
+            let mut hasher = DefaultHasher::new();
+            value(&mut hasher);
+            format!("{:016x}", hasher.finish())
+        };
+        let project = hash(&|hasher| root.hash(hasher));
+        let name = format!("{project}-{}", hash(&|hasher| crate::project::stamp(&program).hash(hasher)));
+        Ok(Place { folder, project, name })
+    }
+
+    /// Asks the processes that other versions of `loial` have started for this project to end as soon as they have
+    /// nothing to do. Each of them can hold a lot of memory.
+    fn replace_others(&self) {
+        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_other = name.starts_with(&self.project) && name.ends_with(".sock") && !name.starts_with(&self.name);
+            if is_other && let Ok(mut stream) = UnixStream::connect(entry.path()) {
+                let _ = writeln!(stream, "{}", json!({"command": "leave"}));
+            }
+        }
     }
 
     fn path(&self, extension: &str) -> PathBuf {
@@ -191,6 +210,8 @@ struct Shared {
     next_number: AtomicU64,
     connections: AtomicUsize,
     stopping: AtomicBool,
+    /// Set if this process is to end after the requests that it already has.
+    leaving: AtomicBool,
 }
 
 /// Runs until nobody has asked for a while, or until `stop`.
@@ -220,7 +241,9 @@ pub fn serve(root: &Path) -> Result<(), String> {
         next_number: AtomicU64::new(0),
         connections: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
+        leaving: AtomicBool::new(false),
     };
+    shared.place.replace_others();
     let mut last_use = Instant::now();
     std::thread::scope(|scope| {
         loop {
@@ -242,7 +265,9 @@ pub fn serve(root: &Path) -> Result<(), String> {
                 last_use = Instant::now();
             }
             // A folder that was removed needs no process.
-            let is_idle = last_use.elapsed() > IDLE_LIMIT || !root.is_dir();
+            let is_busy = shared.connections.load(Ordering::SeqCst) > 0;
+            let is_left = shared.leaving.load(Ordering::SeqCst) && !is_busy;
+            let is_idle = last_use.elapsed() > IDLE_LIMIT || is_left || !root.is_dir();
             if shared.stopping.load(Ordering::SeqCst) || is_idle {
                 break;
             }
@@ -318,6 +343,7 @@ fn answer(shared: &Shared, stream: UnixStream) {
             shared.stopping.store(true, Ordering::SeqCst);
             connection.send(&json!({"reports": []}));
         }
+        Some("leave") => shared.leaving.store(true, Ordering::SeqCst),
         Some("check") => {
             let answer = match check_for(shared, &request, &mut connection) {
                 Ok(reports) => json!({"reports": reports}),

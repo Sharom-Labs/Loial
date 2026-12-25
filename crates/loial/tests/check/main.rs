@@ -302,8 +302,9 @@ fn an_unfinished_check_is_no_result() {
     let project = Project::new("unfinished");
     let endless = LEAF.replace("theorem last", ENDLESS);
     project.write_module("Leaf", &endless);
-    project.expect(&["--limit", "1", LEAF_FILE], 2, &["endless", "--limit"]);
-    project.expect(&["--limit", "1", LEAF_FILE], 2, &["endless"]);
+    // On a busy machine, it can take a second until the worker comes to this command.
+    project.expect(&["--limit", "3", LEAF_FILE], 2, &["endless", "--limit"]);
+    project.expect(&["--limit", "3", LEAF_FILE], 2, &["endless"]);
     // The file is changed during the check.
     let child = project.loial(&["check", LEAF_FILE]).stdout(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(2));
@@ -369,4 +370,35 @@ fn options_are_those_of_the_project_now() {
     project.expect(&[LEAF_FILE], 1, &["α"]);
     project.write_module("Leaf", LEAF);
     project.expect(&[LEAF_FILE], 0, &[]);
+}
+
+/// Two versions of the program would otherwise hold two workers for the same folder.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_new_version_replaces_the_process_of_the_old_one() {
+    let project = Project::new("versions");
+    let processes = || {
+        let pattern = format!("serve {}", project.folder.display());
+        let output = Command::new("pgrep").args(["-f", &pattern]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
+    };
+    project.expect(&["Small/Leaf.lean"], 0, &[]);
+    let first = processes();
+    assert_eq!(first.len(), 1);
+    let other = project.path("../loial");
+    std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
+    let run = |arguments: &[&str]| {
+        let settings = project.path("../settings.json");
+        let mut command = Command::new(&other);
+        command.args(arguments).current_dir(&project.folder).env("LOIAL_SETTINGS", settings).output().unwrap()
+    };
+    assert_eq!(run(&["check", "Small/Leaf.lean"]).status.code(), Some(0));
+    let start = std::time::Instant::now();
+    while processes().iter().any(|process| first.contains(process)) {
+        assert!(start.elapsed().as_secs() < 10, "the old process is still there");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(processes().len(), 1);
+    run(&["stop"]);
+    std::fs::remove_file(&other).unwrap();
 }

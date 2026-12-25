@@ -108,6 +108,8 @@ pub struct Package {
 }
 
 pub struct Workspace {
+    /// Says the same as long as Lake would describe the project in the same way.
+    pub key: String,
     pub root: PathBuf,
     pub lean_version: String,
     /// How Lake names the version of Lean, and the hash of that.
@@ -136,13 +138,13 @@ impl Workspace {
         let path = root.join(".lake/build/loial/project.json");
         let known: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
         if let Some(known) = known.filter(|known| known["key"] == key)
-            && let Some(workspace) = parse(root, &known["description"])
+            && let Some(workspace) = parse(root, &key, &known["description"])
         {
             return Ok(workspace);
         }
         say("asking Lake about the project");
         let description = ask_lake(root, settings)?;
-        let workspace = parse(root, &description).ok_or("Lake's description of the project is incomplete")?;
+        let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
         let text = json!({"key": key, "description": description}).to_string();
         let folder = path.parent().unwrap_or(root);
         std::fs::create_dir_all(folder)
@@ -257,7 +259,7 @@ fn texts(value: &Value) -> Option<Vec<String>> {
     value.as_array()?.iter().map(|text| text.as_str().map(String::from)).collect()
 }
 
-fn parse(root: &Path, description: &Value) -> Option<Workspace> {
+fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
     let text = |value: &Value| value.as_str().map(String::from);
     let path = |value: &Value| value.as_str().map(PathBuf::from);
     let hash = |value: &Value| u64::from_str_radix(value.as_str()?, 16).ok();
@@ -297,6 +299,7 @@ fn parse(root: &Path, description: &Value) -> Option<Workspace> {
         }
     }
     (!packages.is_empty()).then_some(Workspace {
+        key: key.to_string(),
         root: root.into(),
         lean_version: text(&description["leanVersion"])?,
         lean_text: text(&description["leanText"])?,
