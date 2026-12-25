@@ -1,0 +1,67 @@
+name: Publish to PyPI
+
+# Publishes the wheels and source archive attached to a GitHub release.
+# Build the artifacts in python/ with `uv build`, attach them to the release,
+# then start this workflow by hand with the release's tag. The upload waits for approval in
+# the pypi environment and uses PyPI trusted publishing (no stored token).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the GitHub release whose assets to publish
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: pypi
+      url: https://pypi.org/p/loial
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern 'loial-*.whl' --pattern 'loial-*.tar.gz'
+          ls -l dist
+      - name: Check the artifacts
+        shell: python
+        run: |
+          import pathlib, sys, tarfile, zipfile
+          files = sorted(pathlib.Path("dist").iterdir())
+          if not files:
+              sys.exit("no loial artifacts in the release")
+          bad = []
+          for f in files:
+              if f.suffix == ".whl":
+                  with zipfile.ZipFile(f) as z:
+                      members = [(n, z.read(n)) for n in z.namelist()]
+              else:
+                  with tarfile.open(f) as t:
+                      members = [(m.name, t.extractfile(m).read()) for m in t.getmembers() if m.isfile()]
+              for name, data in members:
+                  for needle in (b"/Users/", b"/home/", b"C:\\Users\\"):
+                      if needle in data:
+                          bad.append(f"{f.name}: {name} contains {needle.decode()}")
+          if bad:
+              sys.exit("machine paths found:\n" + "\n".join(bad[:50]))
+          print(f"{len(files)} artifacts checked")
+      - name: Check the package metadata
+        run: pipx run twine check --strict dist/*
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@release/v1
