@@ -10,6 +10,7 @@ use crate::header::Import;
 use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
 use crate::lake::{hash_of_bytes, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
+use crate::notes::{FORMAT, Note, read_notes, write_notes};
 use crate::plan::{Plan, in_parallel};
 use crate::project::Cache;
 use crate::recordings::{Recording, RecordingFile};
@@ -99,40 +100,6 @@ impl Summary {
     }
 }
 
-/// What Loial knows about a file from its last build, besides Lake's record.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Note {
-    /// `Inputs::hash` at that time. The rest is good only for this, except for the time.
-    inputs: u64,
-    milliseconds: u64,
-    /// How many proofs were replayed.
-    replayed: u64,
-    /// Other files that were read, with the hashes of their content.
-    files_read: Vec<(PathBuf, u64)>,
-}
-
-fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
-    let notes = notes.iter().map(|(module, note)| {
-        let files: Vec<Value> = note.files_read.iter().map(|(path, hash)| json!([path, hash])).collect();
-        (module.clone(), json!([note.inputs, note.milliseconds, note.replayed, files]))
-    });
-    Value::Object(notes.collect()).to_string()
-}
-
-fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
-    let file = |file: &Value| Some((PathBuf::from(file[0].as_str()?), file[1].as_u64()?));
-    let note = |note: &Value| {
-        Some(Note {
-            inputs: note[0].as_u64()?,
-            milliseconds: note[1].as_u64()?,
-            replayed: note[2].as_u64()?,
-            files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
-        })
-    };
-    let notes: Value = serde_json::from_str(text).ok()?;
-    notes.as_object()?.iter().map(|(module, value)| Some((module.clone(), note(value)?))).collect()
-}
-
 /// What files must have in common to be checked by the same worker.
 #[derive(Clone, PartialEq, Eq)]
 struct Kind {
@@ -212,8 +179,7 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
             importers[*import].push(number);
         }
     }
-    let notes = std::fs::read_to_string(folder.join("files.json")).ok();
-    let notes: BTreeMap<String, Note> = notes.and_then(|text| notes_from_json(&text)).unwrap_or_default();
+    let notes = read_notes(&request.root);
     let mut build = Build {
         request,
         interfaces: vec![None; count],
@@ -239,8 +205,7 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
     let _ = std::fs::remove_file(build.folder.join("worker.log"));
     build.find_finished()?;
     let result = build.run();
-    let notes_path = build.folder.join("files.json");
-    at(std::fs::write(&notes_path, notes_to_json(&build.notes)), &notes_path)?;
+    write_notes(&request.root, &build.notes)?;
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
     result?;
     build.look_for_axioms()?;
@@ -849,6 +814,7 @@ impl Build<'_> {
         let note = Note {
             inputs: inputs.hash,
             milliseconds,
+            made_by: FORMAT,
             replayed: details["replayed"].as_u64().unwrap_or(0),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
         };
@@ -923,6 +889,7 @@ impl Build<'_> {
         at(std::fs::write(&unfinished, text), &unfinished)?;
         at(std::fs::rename(&unfinished, &record), &record)?;
         let _ = std::fs::remove_dir_all(&new);
+        self.plan.faulty.remove(&self.plan.modules[module].name);
         self.summary.built += 1;
         self.finish(module, inputs.interface(outputs.parts))?;
         self.say_progress();
@@ -996,7 +963,7 @@ impl Build<'_> {
             let inputs = self.inputs(module)?;
             let name = self.name(module).to_string();
             let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);
-            let note = Note { inputs: inputs.hash, milliseconds, ..Note::default() };
+            let note = Note { inputs: inputs.hash, made_by: FORMAT, milliseconds, ..Note::default() };
             if self.take_files(module, inputs, is_accepted, messages)? {
                 self.notes.insert(name, note);
             }

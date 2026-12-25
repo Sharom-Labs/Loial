@@ -5,6 +5,7 @@
 
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
 use crate::module_graph::relative_module_path;
+use crate::notes::read_faulty;
 use crate::project::{Cache, Source, similar_names};
 use crate::workspace::{Library, Package, Workspace};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,8 @@ pub struct Plan {
     pub workspace: Arc<Workspace>,
     pub modules: Vec<Module>,
     numbers: HashMap<String, usize>,
+    /// Compiled files that don't count, by what they were made from. See `notes::FORMAT`.
+    pub faulty: HashMap<String, u64>,
 }
 
 /// Applies `work` to all items on several threads, and returns the results in order.
@@ -91,7 +94,8 @@ impl Plan {
             next.retain(|(module, _)| !found.contains_key(module));
             open = next;
         }
-        let mut plan = Plan { workspace, modules: Vec::new(), numbers: HashMap::new() };
+        let faulty = read_faulty(&workspace.root);
+        let mut plan = Plan { workspace, modules: Vec::new(), numbers: HashMap::new(), faulty };
         for target in targets {
             plan.add(target, &mut found)?;
         }
@@ -188,7 +192,10 @@ impl Plan {
 
     /// `folder` is another folder with the same project, if its compiled files are wanted.
     pub fn record(&self, module: usize, folder: Option<&Path>, cache: &Cache) -> Option<Arc<Record>> {
-        cache.record(&self.compiled_in(module, folder)?.join(relative_module_path(&self.modules[module].name, "trace")))
+        let name = &self.modules[module].name;
+        let record = cache.record(&self.compiled_in(module, folder)?.join(relative_module_path(name, "trace")))?;
+        let is_faulty = folder.is_none() && self.faulty.get(name) == Some(&record.inputs);
+        (!is_faulty).then_some(record)
     }
 
     fn compiled_in(&self, module: usize, folder: Option<&Path>) -> Option<PathBuf> {

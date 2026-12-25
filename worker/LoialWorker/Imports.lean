@@ -12,6 +12,7 @@ import Lean.Compiler.InitAttr
 import Lean.Compiler.ModPkgExt
 import all Lean.Util.CollectAxioms
 import all Lean.ExtraModUses
+import all Lean.Namespace
 import Lean.Parser.Extension
 import Lean.Elab.Tactic.Basic
 import Lean.Elab.Command
@@ -543,11 +544,12 @@ private def canContinue (entries : Array (Array α)) (oldPlaces : Array Nat) (is
 
 /--
 Extensions whose import function uses the place of a module's entries as the module's number. All others in Lean and the
-packages of our library only go through the entries.
+packages of our library only go through the entries. The one for namespaces looks whether a module is a public import; its
+result doesn't depend on the order.
 -/
 private def wantsModuleNumbers : List Name :=
   -- Initializers have run already.
-  [regularInitAttr.ext.name, exportedAxiomsExt.name, indirectModUseExt.name]
+  [regularInitAttr.ext.name, exportedAxiomsExt.name, indirectModUseExt.name, namespacesExt.name]
 
 /--
 Adds modules to a kept state. An extension's state changes only if one of the modules has entries for it, or if the file
@@ -634,14 +636,16 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   let initializedPrint := printOfInitialized (← initialized.get)
   finish "environment"
   let scopedExtensions ← scopedEnvExtensionsRef.get
+  let isMorePublic := widened.any fun (number, mod) => mod.isExported && !state.modules[number]?.any (·.isExported)
   for extension in ← persistentEnvExtensionsRef.get do
     let late := isLate extension
-    if !late && isInOrder && !changed.contains extension.name then
+    let hasChanged := changed.contains extension.name || (isMorePublic && extension.name == namespacesExt.name)
+    if !late && isInOrder && !hasChanged then
       continue
     let old := extension.toEnvExtension.getState (asyncMode := .sync) env
     let context := { env, opts := settings.options }
     let continues := !late && canContinue old.importedEntries state.places isNew sorted
-    if continues && !changed.contains extension.name then
+    if continues && !hasChanged then
       continue
     let scoped? := scopedExtensions.find? (·.ext.name == extension.name)
     let newState ← match scoped? with

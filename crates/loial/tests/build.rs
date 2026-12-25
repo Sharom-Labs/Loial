@@ -109,11 +109,17 @@ impl Project {
         let mut command = Command::new(program);
         // Another cache could answer for Lake.
         command.env("LAKE_CACHE_DIR", self.folder.join(".lake/artifacts")).env_remove("LAKE_ARTIFACT_CACHE");
-        command.env("LOIAL_SETTINGS", self.settings()).args(arguments).current_dir(&self.folder).output().unwrap()
+        command
+            .env("LOIAL_SETTINGS", self.settings())
+            .env("LOIAL_JOBS", "2")
+            .args(arguments)
+            .current_dir(&self.folder)
+            .output()
+            .unwrap()
     }
 
     fn loial(&self, arguments: &[&str]) -> (i32, Value) {
-        let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "-j", "2", "--json"], arguments].concat());
+        let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "--json"], arguments].concat());
         let text = String::from_utf8_lossy(&output.stdout);
         let answer = serde_json::from_str(&text).unwrap_or_default();
         eprintln!("{text}{}", String::from_utf8_lossy(&output.stderr));
@@ -135,6 +141,31 @@ impl Drop for Project {
             let _ = std::fs::remove_file(self.settings());
         }
     }
+}
+
+/// Builds everything again with Lake, and compares.
+fn assert_same_as_lake(project: &Project) {
+    let read_all = || {
+        let compiled = project.folder.join(".lake/build/lib/lean/Small");
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(compiled).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            // Traces also have messages and times.
+            if !name.contains(".trace") {
+                files.push((name, std::fs::read(entry.path()).unwrap()));
+            }
+        }
+        files.sort_unstable();
+        files
+    };
+    let ours = read_all();
+    std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
+    assert!(project.run("lake", &["build"]).status.success());
+    let theirs = read_all();
+    let names = |files: &[(String, Vec<u8>)]| files.iter().map(|file| file.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&ours), names(&theirs));
+    let different: Vec<_> = ours.iter().zip(&theirs).filter(|(a, b)| a != b).map(|(a, _)| &a.0).collect();
+    assert!(different.is_empty(), "{different:?}");
 }
 
 fn names(list: &Value) -> Vec<&str> {
@@ -274,34 +305,132 @@ fn initializers_can_call_what_importers_dont_see() {
     assert!(log.contains("Small.Uses") && !log.contains("\"refused\""), "{log}");
 }
 
+/// `Shared` has something for every part of its compiled files. Each other file imports it in another way, and in both
+/// orders with a second module, so that most states are made from those of files that see it differently.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn each_way_to_import_gives_the_files_of_lake() {
+    let project = Project::new("ways");
+    let own = |space: &str| {
+        format!(
+            "module
+
+public section
+
+class {space}.Holds (n : Nat) : Prop where
+  proof : 0 < n
+
+@[expose] def {space}.shown (n : Nat) : Nat := n + 1
+
+def {space}.hidden (n : Nat) : Nat := n + 2
+
+private def {space}.own (n : Nat) : Nat := {space}.hidden n
+
+@[simp] theorem {space}.shown_eq (n : Nat) : {space}.shown n = n + 1 := rfl
+
+instance {space}.holds : {space}.Holds 3 := ⟨by decide⟩
+
+@[inline] meta def {space}.code (n : Nat) : Nat := n
+
+namespace {space}
+scoped notation \"three{space}\" => 3
+end {space}
+
+abbrev {space}.Alias := Nat
+
+structure {space}.Pair where
+  one : Nat
+  two : Nat
+"
+        )
+    };
+    project.write_module("Shared", &own("FirstSpace"));
+    project.write_module("Other", &own("SecondSpace"));
+    let ways = ["import", "public import", "meta import", "public meta import", "import all"];
+    for (number, way) in ways.iter().enumerate() {
+        for (other_number, other_way) in ["import", "public import"].iter().enumerate() {
+            let (one, two) = (format!("{way} Small.Shared"), format!("{other_way} Small.Other"));
+            for (order, imports) in [format!("{one}\n{two}"), format!("{two}\n{one}")].iter().enumerate() {
+                let name = format!("Way{number}{other_number}{order}");
+                // What a `meta import` shows can only be used in code for elaboration.
+                let uses = match *way {
+                    "meta import" | "public meta import" => "meta def usesCode : Nat := FirstSpace.code 1\n",
+                    _ => "theorem usesFirst (n : Nat) : FirstSpace.shown n = n + 1 := by simp\n",
+                };
+                let text = format!(
+                    "module
+
+{imports}
+
+{uses}
+public theorem FirstSpace.of{name} (n : Nat) (h : 0 < n) : n ≠ 0 := by omega
+
+public theorem SecondSpace.of{name} (n : Nat) : n + 0 = n := by simp
+
+theorem usesSecond (n : Nat) : SecondSpace.shown n = n + 1 := by simp
+
+open SecondSpace in
+public def {name} : Nat → Nat
+  | 0 => threeSecondSpace
+  | n + 1 => {name} n
+"
+                );
+                project.write_module(&name, &text);
+            }
+        }
+    }
+    assert_eq!(project.loial(&["-j", "1"]).0, 0);
+    assert_same_as_lake(&project);
+}
+
+/// Lake's key doesn't know who has built a file. Loial has to know which of its own ones have a mistake.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_of_versions_with_a_mistake_dont_count() {
+    let project = Project::new("format");
+    assert_eq!(project.loial(&["Small/Leaf.lean"]).1["built"], 3);
+    let notes = project.folder.join(".lake/build/loial/files.json");
+    let mut old: Value = serde_json::from_str(&std::fs::read_to_string(&notes).unwrap()).unwrap();
+    // This is how the first versions wrote it.
+    old["Small.Middle"].as_array_mut().unwrap().truncate(4);
+    std::fs::write(&notes, old.to_string()).unwrap();
+    assert_eq!(project.loial(&["Small/Leaf.lean"]).1["built"], 1);
+    assert_eq!(project.loial(&["Small/Leaf.lean"]).1["built"], 0);
+}
+
 /// Everything above a file gets another key if a single byte differs.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn files_are_the_same_as_those_of_lake() {
     let project = Project::new("bytes");
     project.write_module("Derived", DERIVED);
-    let read_all = || {
-        let compiled = project.folder.join(".lake/build/lib/lean/Small");
-        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(compiled).unwrap().flatten() {
-            let name = entry.file_name().into_string().unwrap();
-            // Traces also have messages and times.
-            if !name.contains(".trace") {
-                files.push((name, std::fs::read(entry.path()).unwrap()));
-            }
-        }
-        files.sort_unstable();
-        files
-    };
     assert_eq!(project.loial(&[]).0, 0);
-    let ours = read_all();
-    std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
-    assert!(project.run("lake", &["build"]).status.success());
-    let theirs = read_all();
-    let names = |files: &[(String, Vec<u8>)]| files.iter().map(|file| file.0.clone()).collect::<Vec<_>>();
-    assert_eq!(names(&ours), names(&theirs));
-    let different: Vec<_> = ours.iter().zip(&theirs).filter(|(a, b)| a != b).map(|(a, _)| &a.0).collect();
-    assert!(different.is_empty(), "{different:?}");
+    assert_same_as_lake(&project);
+}
+
+/// Lean writes a namespace into a file unless a public import has it already. So the state for a file has to know which
+/// imports are public, also if it was made from the state of a file that has them in another order or not public.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn namespaces_of_private_imports_are_registered_again() {
+    let project = Project::new("namespaces");
+    // An empty namespace isn't written at all, and `One` exists in `Init`.
+    let space = |space: &str, name: &str| format!("public theorem {space}.of{name} : True := trivial\n");
+    project.write_module("One", &format!("module\n\n{}", space("FirstSpace", "One")));
+    project.write_module("Two", &format!("module\n\n{}", space("SecondSpace", "Two")));
+    let files = [
+        ("First", "public import Small.One\nimport Small.Two"),
+        ("Swapped", "import Small.Two\npublic import Small.One"),
+        ("Neither", "import Small.One\nimport Small.Two"),
+        ("Both", "public import Small.One\npublic import Small.Two"),
+        ("Late", "import Small.Two\nimport Small.Middle\npublic import Small.One"),
+    ];
+    for (name, imports) in files {
+        let text = format!("module\n\n{imports}\n\n{}{}", space("FirstSpace", name), space("SecondSpace", name));
+        project.write_module(name, &text);
+    }
+    assert_eq!(project.loial(&["-j", "1"]).0, 0);
+    assert_same_as_lake(&project);
 }
 
 #[test]
