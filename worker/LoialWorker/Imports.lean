@@ -3,6 +3,7 @@ module
 public import Lean.Environment
 public import Lean.Data.Json
 public import LoialWorker.Initializers
+public import LoialWorker.Fingerprint
 import all LoialWorker.Initializers
 import all Lean.Environment
 import all Lean.ScopedEnvExtension
@@ -36,6 +37,14 @@ public structure ReadModule where
   public irParts : Array (ModuleData × CompactedRegion) := #[]
   deriving Inhabited
 
+/-- What a part of the work on a state took. -/
+public structure Step where
+  public name : String
+  public microseconds : Nat
+  /-- Whether this is an extension that had to process all of its entries again. -/
+  public isExtension : Bool := false
+  deriving ToJson
+
 /-- Where a module comes from. Modules with equal keys have equal content, whichever folder they are in. -/
 public structure ModuleSource where
   public key : String
@@ -44,20 +53,37 @@ public structure ModuleSource where
   public irParts : Array System.FilePath := #[]
   deriving FromJson
 
+/-- What can be said about a module once, without reading it again for every file. -/
+private structure ModuleFacts where
+  /-- A small number that stands for the module with this key. -/
+  id : Nat
+  key : String
+  print : Fingerprint
+  /-- Whether any part of it has initializers. -/
+  initializes : Bool
+  deriving Inhabited
+
 public structure ReadModules where
   private artifacts : NameMap ImportArtifacts
   private known : IO.Ref (Std.HashMap String ReadModule)
+  /-- The modules that Lean's search path finds, again by name. Every import looks here. -/
+  private byName : IO.Ref (Std.HashMap Name ReadModule)
+  /-- What is known about the modules with the keys that are in use. -/
+  private ids : IO.Ref (Std.HashMap (Name × String) Nat)
+  private facts : IO.Ref (Std.HashMap Name ModuleFacts)
   /-- For the current request. Modules that aren't listed are found by Lean's search path. -/
   private sources : IO.Ref (Std.HashMap Name ModuleSource)
 
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
-  return { artifacts, known := ← IO.mkRef {}, sources := ← IO.mkRef {} }
+  return {
+    artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
+    sources := ← IO.mkRef {} }
 
-public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit :=
+public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit := do
+  -- A module can have another key now, or none.
+  let before ← modules.sources.get
+  modules.facts.modify fun prints => before.fold (init := prints) fun prints name _ => prints.erase name
   modules.sources.set sources
-
-private def ReadModules.keyOf (modules : ReadModules) (name : Name) : BaseIO String :=
-  return (← modules.sources.get)[name]?.elim name.toString (·.key)
 
 public def ReadModules.add (modules : ReadModules) (key : String) (module : ReadModule) : BaseIO Unit :=
   modules.known.modify (·.insert key module)
@@ -80,16 +106,31 @@ public def ReadModules.read (modules : ReadModules) (source : ModuleSource) : IO
 private def ReadModules.get (modules : ReadModules) (name : Name) : IO ReadModule := do
   if let some source := (← modules.sources.get)[name]? then
     return ← modules.read source
-  let key := name.toString
-  if let some known ← modules.find? key then
+  if let some known := (← modules.byName.get)[name]? then
     return known
+  let key := name.toString
   let read : ReadModule ← match modules.artifacts.find? name with
     | some artifacts => pure {
         parts := ← readModuleDataParts (artifacts.oleanParts (inServer := false))
         irParts := ← readModuleDataParts artifacts.irParts }
     | none => pure { parts := ← readModuleDataPartsOfMod name, irParts := ← readIRPartsOfMod name }
   modules.add key read
+  modules.byName.modify (·.insert name read)
   return read
+
+private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO ModuleFacts := do
+  let source := (← modules.sources.get)[name]?
+  if let some known := (← modules.facts.get)[name]? then
+    if source.all (·.key == known.key) then
+      return known
+  let key := source.elim name.toString (·.key)
+  let read ← modules.get name
+  let initializes := (read.parts ++ read.irParts).any (hasInitializers ·.1)
+  let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size
+  modules.ids.modify (·.insert (name, key) id)
+  let facts := { id, key, print := fingerprintText key, initializes }
+  modules.facts.modify (·.insert name facts)
+  return facts
 
 /--
 Decides which modules a file sees, and how. This is `importModulesCore` for a file at the given level, except that the
@@ -122,7 +163,6 @@ where
       let follow (mod : ImportedModule) : ImportStateM Unit := do
         if let some data := mod.mainModule? then
           go data.imports importAll isExported needsData needsIRTrans
-      let read ← modules.get i.module
       if let some known := (← get).moduleNameMap[i.module]? then
         let importAll := importAll || known.importAll
         let isExported := isExported || known.isExported
@@ -132,6 +172,7 @@ where
         let irPhases := if irPhases == known.irPhases then irPhases else .all
         if importAll != known.importAll || isExported != known.isExported || needsIRTrans != known.needsIRTrans ||
             needsData != known.hasData || irPhases != known.irPhases then
+          let read ← modules.get i.module
           let mod := { known with
             importAll, isExported, irPhases, needsIRTrans, hasData := needsData
             parts := if needsData then read.parts else known.parts
@@ -140,6 +181,7 @@ where
           if let some data := mod.mainModule? then
             go data.imports importAll isExported needsData needsIRTrans
         continue
+      let read ← modules.get i.module
       let mod : ImportedModule := { i with
         importAll, isExported, irPhases, needsIRTrans, hasData := needsData
         parts := if needsData then read.parts else #[]
@@ -156,8 +198,14 @@ public structure KeptState where
   private modules : Array ImportedModule
   /-- The keys of the modules, which say what their content is. -/
   public keys : Array String
+  private prints : Array Fingerprint
+  private ids : Array Nat
+  /-- For each module, what `viewOf` says. -/
+  private views : Array Nat
   /-- For each module, its place in the order in which extensions have processed them. -/
   private places : Array Nat
+  /-- The numbers of the modules in that order. -/
+  private sorted : Array Nat
 
 /-- Whether the module is among the imports. -/
 public def KeptState.sees (state : KeptState) (name : Name) : Bool :=
@@ -208,14 +256,20 @@ private def ImportSettings.level (settings : ImportSettings) : OLeanLevel :=
 /-- The modules that a file sees, and how. -/
 public structure WantedModules where
   private modules : Array ImportedModule
-  private keys : Array String
+  private facts : Array ModuleFacts
+  /-- For each module, what `viewOf` says. -/
+  private views : Array Nat
+  /-- By a module's `id`, one more than its position, or 0. -/
+  private placeOfId : Array Nat
   private positions : Std.HashMap Name Nat
+  /-- Only these can initialize something. -/
+  private initializing : Array ImportedModule
 
 /-- How a kept state has to be changed for a file. -/
 private structure Fit where
   state : KeptState
   missing : Array ImportedModule := #[]
-  missingKeys : Array String := #[]
+  missingFacts : Array ModuleFacts := #[]
   /-- Modules of which the file sees more, with their numbers. -/
   widened : Array (ModuleIdx × ImportedModule) := #[]
   /-- For each module of the state, and then for each missing one, its place in the file's order. -/
@@ -230,31 +284,47 @@ private def sortedByPlace (places : Array Nat) : Array Nat :=
   let numbers := Array.replicate (places.foldl (max · <| · + 1) 0) none
   (places.zipIdx.foldl (fun numbers (place, number) => numbers.set! place (some number)) numbers).filterMap id
 
+private instance : Inhabited ImportedModule :=
+  ⟨{ module := .anonymous, irPhases := .runtime, hasData := false, needsIRTrans := false, parts := #[], irParts := #[] }⟩
+
+/-- How a file sees a module, as one number. Comparing these is much faster than comparing modules. -/
+private def viewOf (mod : ImportedModule) : Nat :=
+  let bit (condition : Bool) (value : Nat) := if condition then value else 0
+  let phases := match mod.irPhases with | .runtime => 0 | .comptime => 1 | .all => 2
+  bit mod.importAll 1 + bit mod.isExported 2 + bit mod.hasData 4 + bit mod.needsIRTrans 8 + 16 * phases
+    + 64 * mod.irParts.size
+
 /-- An error says what the state has that the file doesn't see. -/
 private def KeptState.fits (state : KeptState) (wanted : WantedModules) : IO (Except String Fit) := ExceptT.run do
   let mut isKept := Array.replicate wanted.modules.size false
   let mut widened := #[]
-  let mut places := #[]
-  for mod in state.modules, key in state.keys, number in 0...* do
-    let some position := wanted.positions[mod.module]? | throw s!"{mod.module} isn't imported"
-    let some other := wanted.modules[position]? | throw s!"{mod.module} has no place"
-    if wanted.keys[position]? != some key then
-      throw s!"{mod.module} has changed"
-    match ← mod.canBecome other with
-    | none => throw s!"{mod.module} is imported in another way"
-    | some true => widened := widened.push (number, other)
-    | some false => pure ()
+  let mut places := Array.emptyWithCapacity wanted.modules.size
+  for number in 0...state.ids.size do
+    let place := wanted.placeOfId.getD state.ids[number]! 0
+    if place == 0 then
+      throw s!"{state.modules[number]!.module} isn't imported, or it has changed"
+    let position := place - 1
+    if state.views[number]! != wanted.views[position]! then
+      let other := wanted.modules[position]!
+      match ← state.modules[number]!.canBecome other with
+      | none => throw s!"{other.module} is imported in another way"
+      | some true => widened := widened.push (number, other)
+      | some false => pure ()
     isKept := isKept.set! position true
     places := places.push position
   let mut last := 0
   let mut isInOrder := true
-  for number in sortedByPlace state.places do
+  for number in state.sorted do
     isInOrder := isInOrder && last ≤ places[number]!
     last := places[number]!
-  let missing := (wanted.modules.zip isKept).filterMap fun (mod, isKept) => if isKept then none else some mod
-  let missingKeys := (wanted.keys.zip isKept).filterMap fun (key, isKept) => if isKept then none else some key
-  let missingPlaces := isKept.zipIdx.filterMap fun (isKept, position) => if isKept then none else some position
-  return { state, missing, missingKeys, widened, places := places ++ missingPlaces, isInOrder }
+  let mut missing := #[]
+  let mut missingFacts := #[]
+  for position in 0...isKept.size do
+    if !isKept[position]! then
+      missing := missing.push wanted.modules[position]!
+      missingFacts := missingFacts.push wanted.facts[position]!
+      places := places.push position
+  return { state, missing, missingFacts, widened, places, isInOrder }
 
 /-- Adds a module's constants to a map, with the checks that `finalizeImport` makes. -/
 private def addConstants (constants : Std.HashMap Name ConstantInfo) (data : ModuleData) :
@@ -322,6 +392,101 @@ private def growScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvExte
     | .scoped ns entry => scopedEntries := scopedEntries.insert ns (← extension.descr.ofOLeanEntry state entry)
   return { stack with stateStack := [{ top with state }], scopedEntries }
 
+/-- The state of a scoped extension after the entries of some modules, as Lean's import has it on its way. -/
+private structure Checkpoint where
+  state : EnvExtensionState
+  scopedEntries : ScopedEnvExtension.ScopedEntries EnvExtensionEntry
+
+/-- Checkpoints of one extension by the fingerprint of the modules so far, in two generations. -/
+private structure Checkpoints where
+  recent : Std.HashMap Fingerprint Checkpoint := {}
+  older : Std.HashMap Fingerprint Checkpoint := {}
+
+/-- When this many are recent, the older ones go. -/
+private def checkpointLimit : Nat := 100
+
+/-- Checkpoints are this many modules with entries apart, and one more is at the end. -/
+private def checkpointDistance : Nat := 64
+
+private def Checkpoints.add (all : Checkpoints) (print : Fingerprint) (checkpoint : Checkpoint) : Checkpoints :=
+  if all.recent.size ≥ checkpointLimit then { recent := .ofList [(print, checkpoint)], older := all.recent }
+  else { all with recent := all.recent.insert print checkpoint }
+
+private initialize checkpoints : IO.Ref (NameMap Checkpoints) ← IO.mkRef {}
+
+/--
+Computes the state of a scoped extension for modules in the file's order. Files mostly agree on the order for a long
+way. So this keeps the state after every few modules, and goes on from the last one that has seen exactly the same
+modules in the same order. `modules` has their entries, each with a fingerprint that says which entries these are.
+-/
+private def importScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
+    (start : Fingerprint) (modules : Array (Fingerprint × Array (ScopedEnvExtension.Entry EnvExtensionEntry))) :
+    ImportM (ScopedEnvExtension.StateStack EnvExtensionEntry EnvExtensionEntry EnvExtensionState) := do
+  let modules := modules.filter (!·.2.isEmpty)
+  let mut prints := #[start]
+  for (print, _) in modules do
+    prints := prints.push (prints.back!.mix print)
+  let mut all := (← checkpoints.get).find? extension.ext.name |>.getD {}
+  let mut done := 0
+  let mut found : Option Checkpoint := none
+  for back in 0...prints.size do
+    let place := prints.size - 1 - back
+    if let some checkpoint := all.recent[prints[place]!]? then
+      (done, found) := (place, some checkpoint)
+      break
+    if let some checkpoint := all.older[prints[place]!]? then
+      (done, found) := (place, some checkpoint)
+      all := all.add prints[place]! checkpoint
+      break
+  let mut { state, scopedEntries } ← match found with
+    | some checkpoint => pure checkpoint
+    | none => pure { state := ← extension.descr.mkInitial, scopedEntries := {} : Checkpoint }
+  for place in done...modules.size do
+    for entry in modules[place]!.2 do
+      match entry with
+      | .global entry => state := extension.descr.addEntry state (← extension.descr.ofOLeanEntry state entry)
+      | .scoped ns entry => scopedEntries := scopedEntries.insert ns (← extension.descr.ofOLeanEntry state entry)
+    let next := place + 1
+    if next % checkpointDistance == 0 || next == modules.size then
+      all := all.add prints[next]! { state, scopedEntries }
+  checkpoints.modify (·.insert extension.ext.name all)
+  return { stateStack := [{ state := extension.descr.finalizeImport state }], scopedEntries }
+
+/-- For each module, what its entries are. With `import all`, it has others. -/
+private def printsOfData (modules : Array ImportedModule) (prints : Array Fingerprint) : Array Fingerprint :=
+  prints.zipWith (bs := modules) fun print mod => if mod.importAll then print.mix (fingerprintText "all") else print
+
+/-- Initializers can change what an extension starts with. -/
+private def printOfInitialized (levels : NameMap Nat) : Fingerprint :=
+  fingerprintText (toString levels.toList)
+
+/--
+Computes the states of all extensions after an import. This is Lean's `finalizePersistentExtensions`, except that scoped
+extensions leave checkpoints. The number of extensions can grow on the way, when initializers run.
+-/
+private unsafe def importExtensions (env : Environment) (options : Options) (prints : Array Fingerprint)
+    (initializedPrint : Fingerprint) (number : Nat) : IO Environment := do
+  let descriptions ← persistentEnvExtensionsRef.get
+  let some description := descriptions[number]? | return env
+  let state := description.toEnvExtension.getState (asyncMode := .sync) env
+  let attributes ← getNumBuiltinAttributes
+  let context := { env, opts := options }
+  let newState ← match (← scopedEnvExtensionsRef.get).find? (·.ext.name == description.name) with
+    | some extension =>
+      let made ← importScoped extension initializedPrint (unsafeCast (prints.zip state.importedEntries)) context
+      pure (unsafeCast made)
+    | none => description.addImportedFn state.importedEntries context
+  let mut env := description.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
+    { state with state := newState }
+  if description.name == regularInitAttr.ext.name then
+    runInitAttrs env options
+  env ← Lean.ensureExtensionsArraySize env
+  if (← persistentEnvExtensionsRef.get).size > descriptions.size || (← getNumBuiltinAttributes) > attributes then
+    let extensions ← setImportedEntries env.base.private.extensions env.header.moduleData descriptions.size
+    env := env.setCheckedSync { env.base.private with extensions }
+    env ← updateEnvAttributes env
+  importExtensions env options prints initializedPrint (number + 1)
+
 /--
 Whether an extension's state can be continued with the entries of new modules, instead of processing all entries again.
 That is right only if the file has the earlier modules in the same order, and all new ones after them. Modules without
@@ -342,14 +507,6 @@ private def canContinue (entries : Array (Array α)) (oldPlaces : Array Nat) (is
         return false
       last := place
   return true
-
-/-- What a part of the work on a state took. -/
-public structure Step where
-  public name : String
-  public microseconds : Nat
-  /-- Whether this is an extension that had to process all of its entries again. -/
-  public isExtension : Bool := false
-  deriving ToJson
 
 /--
 Extensions whose import function uses the place of a module's entries as the module's number. All others in Lean and the
@@ -373,8 +530,9 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
     let microseconds := (now - (← started.get)) / 1000
     steps.modify (·.push ({ name, isExtension, microseconds } : Step))
     started.set now
-  let { state, missing := added, missingKeys := addedKeys, widened, places, isInOrder } := fit
+  let { state, missing := added, missingFacts, widened, places, isInOrder } := fit
   let first := state.modules.size
+  let prints := state.prints ++ missingFacts.map (·.print)
   let modules := widened.foldl (fun modules (number, mod) => modules.set! number mod) state.modules ++ added
   let base := state.env.base.private
   let numbered : Array (ModuleIdx × ImportedModule) := added.mapIdx fun offset mod => (first + offset, mod)
@@ -439,6 +597,8 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   let sorted := sortedByPlace places
   let isNew := newData.foldl (fun isNew (number, _) => isNew.set! number true) (Array.replicate modules.size false)
   let newInOrder := sorted.filter (isNew[·]!)
+  let printsOfData := printsOfData modules prints
+  let initializedPrint := printOfInitialized (← initialized.get)
   finish "environment"
   let scopedExtensions ← scopedEnvExtensionsRef.get
   for extension in ← persistentEnvExtensionsRef.get do
@@ -450,11 +610,17 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
     let continues := !late && canContinue old.importedEntries state.places isNew sorted
     if continues && !changed.contains extension.name then
       continue
-    let newState ← match (if continues then scopedExtensions.find? (·.ext.name == extension.name) else none) with
+    let scoped? := scopedExtensions.find? (·.ext.name == extension.name)
+    let newState ← match scoped? with
       | some scopedExtension =>
-        let entries := newInOrder.map (old.importedEntries[·]!)
-        let grown ← growScoped scopedExtension (unsafeCast old.state) (unsafeCast entries) context
-        pure (unsafeCast grown)
+        if !continues then
+          let modules := sorted.map fun number => (printsOfData[number]!, old.importedEntries[number]!)
+          let made ← importScoped scopedExtension initializedPrint (unsafeCast modules) context
+          pure (unsafeCast made)
+        else
+          let entries := newInOrder.map (old.importedEntries[·]!)
+          let grown ← growScoped scopedExtension (unsafeCast old.state) (unsafeCast entries) context
+          pure (unsafeCast grown)
       | none =>
         let isByNumber := wantsModuleNumbers.contains extension.name
         extension.addImportedFn (if isByNumber then old.importedEntries else sorted.map (old.importedEntries[·]!)) context
@@ -465,7 +631,8 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   -- Lean marks an environment as permanent after an import. That would keep the memory of each grown state forever.
   let context := { env := unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
   return ({
-    env := { env with importRealizationCtx? := some context }, modules, keys := state.keys ++ addedKeys, places }, ← steps.get)
+    env := { env with importRealizationCtx? := some context }, modules, prints, places, sorted
+    keys := state.keys ++ missingFacts.map (·.key), ids := state.ids ++ missingFacts.map (·.id), views := modules.map viewOf }, ← steps.get)
 
 /-- How the state for a file was made. -/
 public structure StateReport where
@@ -486,11 +653,16 @@ public def resolve (settings : ImportSettings) (modules : ReadModules) (imports 
   let mut positions : Std.HashMap Name Nat := {}
   for mod in wanted, position in 0...* do
     positions := positions.insert mod.module position
-  return { modules := wanted, keys := ← wanted.mapM (modules.keyOf ·.module), positions }
+  let facts ← wanted.mapM (modules.factsOf ·.module)
+  let initializing := (wanted.zip facts).filterMap fun (mod, facts) => if facts.initializes then some mod else none
+  let mut placeOfId := Array.replicate (facts.foldl (max · <| ·.id + 1) 0) 0
+  for { id, .. } in facts, position in 0...* do
+    placeOfId := placeOfId.set! id (position + 1)
+  return { modules := wanted, facts, views := wanted.map viewOf, placeOfId, positions, initializing }
 
 /-- Why a file with these imports can't be checked in this process, if so. -/
 public def WantedModules.whyNotHere? (wanted : WantedModules) : IO (Option String) :=
-  Loial.whyNotHere? (levelsOf wanted.modules) wanted.positions.contains
+  Loial.whyNotHere? (levelsOf wanted.initializing) wanted.positions.contains
 
 /--
 Shares files out to processes. The first index is for the process, and the second one for groups that it can check one
@@ -504,7 +676,7 @@ public def shareOut (settings : ImportSettings) (modules : ReadModules) (files :
     -- A file whose imports can't be found fails in any process.
     let levels ← try
         let wanted ← resolve settings modules imports
-        pure (levelsOf wanted.modules)
+        pure (levelsOf wanted.initializing)
       catch _ => pure {}
     match groups.findIdx? fun (others, _) => isWithin levels others && isWithin others levels with
     | some number => groups := groups.modify number fun (levels, files) => (levels, files.push file)
@@ -537,8 +709,12 @@ private unsafe def runSkippedInitializers (env : Environment) (options : Options
             runInit env options declaration initializer
   return found
 
-private def stateOf (settings : ImportSettings) (imports : Array Import) (modules : Array ImportedModule)
-    (keys : Array String) : IO KeptState := do
+/--
+Makes a state from the start. A permanent one costs less to use, because nobody counts references to it, but its memory
+is never free again. So that is only for the few states that many files share.
+-/
+private def stateOf (isPermanent : Bool) (settings : ImportSettings) (imports : Array Import) (modules : Array ImportedModule)
+    (facts : Array ModuleFacts) : IO KeptState := do
   let resolved : ImportState := {
     moduleNameMap := modules.foldl (fun map mod => map.insert mod.module mod) {}
     moduleNames := modules.map (·.module) }
@@ -547,8 +723,15 @@ private def stateOf (settings : ImportSettings) (imports : Array Import) (module
   let complete := modules.filter (·.irPhases != .runtime)
   let (known, started) := (← fullyInitialized.get, ← interpretedModInits.get)
   let late := complete.filter fun mod => !known.contains mod.module && started.contains mod.module
-  let build := finalizeImport (leakEnv := true) (loadExts := true) (level := settings.level) resolved imports
-    settings.options settings.trustLevel
+  let prints := facts.map (·.print)
+  let initializedPrint := printOfInitialized (← initializedWith (levelsOf modules))
+  let build : IO Environment := do
+    let env ← finalizeImport (leakEnv := isPermanent) (loadExts := false) (level := settings.level) resolved imports
+      settings.options settings.trustLevel
+    let env ← unsafe importExtensions env settings.options (printsOfData modules prints) initializedPrint 0
+    let env ← if isPermanent then unsafe Runtime.markPersistent env else pure env
+    let context := { env := unsafe unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
+    return { env with importRealizationCtx? := some context }
   let mut env ← build
   if !late.isEmpty then
     if ← unsafe runSkippedInitializers env settings.options (late.foldl (·.insert ·.module) {}) then
@@ -556,7 +739,10 @@ private def stateOf (settings : ImportSettings) (imports : Array Import) (module
       env ← build
   fullyInitialized.modify fun known => complete.foldl (·.insert ·.module) known
   noteInitialized env settings.options (levelsOf modules)
-  return { env, modules, keys, places := Array.range modules.size }
+  let inOrder := Array.range modules.size
+  return {
+    env, modules, prints, places := inOrder, sorted := inOrder
+    keys := facts.map (·.key), ids := facts.map (·.id), views := modules.map viewOf }
 
 /-- Lean takes the permission to run initializers back after every import. -/
 private def importing (act : IO α) : IO α := do
@@ -570,9 +756,18 @@ text if the file can't be checked in this process.
 public def makeState (settings : ImportSettings) (modules : ReadModules) (kept : Array KeptState)
     (imports : Array Import) : IO (String ⊕ KeptState × StateReport) := importing do
   let start ← IO.monoMsNow
+  let clock ← IO.mkRef (← IO.monoNanosNow)
+  let lap (name : String) : IO Step := do
+    let now ← IO.monoNanosNow
+    let microseconds := (now - (← clock.get)) / 1000
+    clock.set now
+    return { name, microseconds }
+  let mut steps := #[]
   let wanted ← resolve settings modules imports
+  steps := steps.push (← lap "imports")
   if let some reason ← wanted.whyNotHere? then
     return .inl reason
+  steps := steps.push (← lap "initializers")
   let mut best : Option Fit := none
   let mut problem := ""
   for state in kept do
@@ -580,7 +775,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     | .error reason => if problem.isEmpty then problem := reason
     | .ok fit => if best.all (fit.cost < ·.cost) then best := some fit
   let resolvedAt ← IO.monoMsNow
-  let mut steps := #[]
+  steps := steps.push (← lap "choice")
   let mut made : Option (KeptState × Nat × Nat) := none
   if let some fit := best then
     problem := ""
@@ -589,12 +784,12 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     else
       try
         let (state, taken) ← unsafe growState settings fit imports
-        steps := taken
+        steps := steps ++ taken
         made := some (state, fit.missing.size, max fit.widened.size (if fit.isInOrder then 0 else 1))
       catch error => problem := toString error
   let (state, addedModules, widenedModules) ← match made with
     | some result => pure result
-    | none => pure (← stateOf settings imports wanted.modules wanted.keys, wanted.modules.size, 0)
+    | none => pure (← stateOf false settings imports wanted.modules wanted.facts, wanted.modules.size, 0)
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
     resolveMilliseconds := resolvedAt - start
@@ -647,8 +842,8 @@ public def sharedStates (settings : ImportSettings) (modules : ReadModules) (fil
     let some first := fitting[0]? | continue
     let counts := countModules fitting
     let mut chosen := #[]
-    let mut keys := #[]
-    for mod in first.modules, key in first.keys do
+    let mut chosenFacts := #[]
+    for mod in first.modules, facts in first.facts do
       if mod.importAll || !isChosen mod.module then
         continue
       let count := counts.getD mod.module {}
@@ -662,8 +857,8 @@ public def sharedStates (settings : ImportSettings) (modules : ReadModules) (fil
         irPhases, hasData, needsIRTrans := count.code == count.seen
         parts := if hasData then read.parts else #[]
         irParts := if count.irParts == count.seen then read.irParts else #[] }
-      keys := keys.push key
-    states := states.push (← stateOf settings #[{ module := `Init }] chosen keys)
+      chosenFacts := chosenFacts.push facts
+    states := states.push (← stateOf true settings #[{ module := `Init }] chosen chosenFacts)
   return states
 
 /--
@@ -691,5 +886,15 @@ public def KeptState.startFile (state : KeptState) (setup : ModuleSetup) (import
   let env := env.setMainModule setup.name |>.setModulePackage setup.package?
   let realizeMapRef ← IO.mkRef {}
   return { env with importRealizationCtx? := env.importRealizationCtx?.map fun context => { context with realizeMapRef } }
+
+/--
+Empties the caches of facts that Lean has derived on demand for a file. What they hold can refer to the caches
+themselves, and then reference counting never frees it. `lean` doesn't mind, because it ends after one file.
+-/
+public def releaseCaches (env : Environment) : BaseIO Unit := do
+  if let some context := env.importRealizationCtx? then
+    context.realizeMapRef.set {}
+  for (_, context) in env.localRealizationCtxMap do
+    context.realizeMapRef.set {}
 
 end Loial

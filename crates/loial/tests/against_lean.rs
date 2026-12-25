@@ -25,14 +25,18 @@ type Results = BTreeMap<String, bool>;
 impl Case {
     fn new(name: &str) -> Case {
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases").join(name);
+        let about = std::fs::read_to_string(source.join("case.json")).unwrap();
+        Case::with(name, serde_json::from_str(&about).unwrap())
+    }
+
+    fn with(name: &str, about: Value) -> Case {
         let folder = std::env::temp_dir().join(format!("loial-case-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("build")).unwrap();
-        let about = std::fs::read_to_string(source.join("case.json")).unwrap();
         let prefix = Command::new("lean").arg("--print-prefix").current_dir(worker_folder()).output().unwrap();
         let lean = PathBuf::from(String::from_utf8(prefix.stdout).unwrap().trim()).join("bin/lean");
         let folder = folder.canonicalize().unwrap();
-        Case { name: name.into(), folder, about: serde_json::from_str(&about).unwrap(), lean }
+        Case { name: name.into(), folder, about, lean }
     }
 
     fn list(&self, key: &str) -> Vec<String> {
@@ -73,6 +77,23 @@ impl Case {
 
     /// Runs Lean and Loial. Returns what each accepts, and the differences between accepted files.
     fn run(&self, round: usize) -> (Results, Results, Vec<String>) {
+        let configuration = self.configuration();
+        let runs = [format!("lean{round}"), format!("loial{round}")];
+        Experiment::run(&configuration, &runs[0], Method::Standard).unwrap();
+        Experiment::run(&configuration, &runs[1], Method::Loial).unwrap();
+        write_facts(&configuration, &runs).unwrap();
+        let results = |run: &String| read_results(&configuration.output.join(run).join("results.jsonl"));
+        let (lean, loial) = (results(&runs[0]), results(&runs[1]));
+        let mut different = Vec::new();
+        for module in self.list("check").iter().filter(|module| lean[*module] && loial[*module]) {
+            let facts = |run: &String| read_facts(&configuration.output, run, module).unwrap();
+            let difference = compare(&facts(&runs[0]), &facts(&runs[1]));
+            different.extend(difference.changed.iter().map(|name| format!("{module}: {name}")));
+        }
+        (lean, loial, different)
+    }
+
+    fn configuration(&self) -> Configuration {
         let library = self.lean.parent().unwrap().with_file_name("src").join("lean");
         let modules = self.list("check");
         let settings = json!({
@@ -85,20 +106,7 @@ impl Case {
         let path = self.folder.join("experiment.json");
         let recordings = std::env::var("LOIAL_RECORDINGS").unwrap_or("proofs".into());
         std::fs::write(&path, settings.to_string()).unwrap();
-        let configuration = Configuration::read(&path, None, Some(&recordings)).unwrap();
-        let runs = [format!("lean{round}"), format!("loial{round}")];
-        Experiment::run(&configuration, &runs[0], Method::Standard).unwrap();
-        Experiment::run(&configuration, &runs[1], Method::Loial).unwrap();
-        write_facts(&configuration, &runs).unwrap();
-        let results = |run: &String| read_results(&configuration.output.join(run).join("results.jsonl"));
-        let (lean, loial) = (results(&runs[0]), results(&runs[1]));
-        let mut different = Vec::new();
-        for module in modules.iter().filter(|module| lean[*module] && loial[*module]) {
-            let facts = |run: &String| read_facts(&configuration.output, run, module).unwrap();
-            let difference = compare(&facts(&runs[0]), &facts(&runs[1]));
-            different.extend(difference.changed.iter().map(|name| format!("{module}: {name}")));
-        }
-        (lean, loial, different)
+        Configuration::read(&path, None, Some(&recordings)).unwrap()
     }
 
     /// Loial has to say the same as Lean about each file.
@@ -172,7 +180,10 @@ fn loial_agrees_with_lean() {
                 if round == 0 {
                     case.list("compile").iter().for_each(|module| case.compile(module));
                 }
-                if let Some(names) = case.about["edit_recording"].as_array().filter(|_| round > 0) {
+                // Only a finished proof names what it uses.
+                let are_searches = std::env::var("LOIAL_RECORDINGS").is_ok_and(|recordings| recordings == "searches");
+                let is_edited = round > 0 && !are_searches;
+                if let Some(names) = case.about["edit_recording"].as_array().filter(|_| is_edited) {
                     case.replace_in_recording(names[0].as_str().unwrap(), names[1].as_str().unwrap());
                 }
                 let results = case.agrees(round);
@@ -184,4 +195,35 @@ fn loial_agrees_with_lean() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Each file imports something else, so the worker makes a state for each. It must not keep them all.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn memory_stays_bounded() {
+    let tactics = "Omega Rfl Simp Decide Ext Split Unfold Rewrite Induction Injection Location Match Meta Show Symm \
+        SolveByElim Repeat RCases NormCast Monotonicity Lets LibrarySearch Generalize FalseOrByContra \
+        ExposeNames Doc Delta Congr Classical Change Calc BoolToPropSimps AsAuxLemma Simpa SimpTrace SimpArith \
+        Simproc Try TreeTacAttr Conv";
+    let tactics: Vec<&str> = tactics.split_whitespace().collect();
+    let largest = |count: usize| {
+        let names: Vec<String> = (0..count).map(|number| format!("M{number}")).collect();
+        let case = Case::with(&format!("memory{count}"), json!({"compile": [], "check": names, "jobs": 2}));
+        for (number, name) in names.iter().enumerate() {
+            let imports =
+                [tactics[number % tactics.len()], tactics[(number * 7 + 3 + number / tactics.len()) % tactics.len()]];
+            let imports = imports.map(|import| format!("public import Lean.Elab.Tactic.{import}\n")).concat();
+            case.write(name, &format!("module\n{imports}theorem t{number} : 1 + 1 = 2 := rfl\n"));
+        }
+        Experiment::run(&case.configuration(), "loial", Method::Loial).unwrap();
+        let path = case.folder.join("output/loial/results.jsonl");
+        assert!(read_results(&path).values().all(|&ok| ok));
+        let text = std::fs::read_to_string(path).unwrap();
+        let results = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        results.filter(|result| result["step"] == "worker").filter_map(|r| r["private_bytes"].as_u64()).max().unwrap()
+    };
+    // Few files show no leak: the first ones fill the tables that the worker is meant to keep.
+    let (few, many) = (largest(80), largest(640));
+    eprintln!("private memory: {} MB for 80 files, {} MB for 640", few >> 20, many >> 20);
+    assert!(many < few + few / 2, "{few} {many}");
 }

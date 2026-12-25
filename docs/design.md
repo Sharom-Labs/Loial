@@ -112,6 +112,13 @@ use the place of entries as the module's number (initializers, `indirectModUseEx
 their entries by number. We found them by reading all import functions in Lean and in the packages that our library uses.
 Another package could have a fourth one.
 
+**Checkpoints.** Files agree on the order of modules for a long way, and most differ only near the end. Scoped extensions
+(`simp`, instances, parsers, and most others with many entries) go through their entries one by one, and their states are
+persistent data. So the worker keeps the state after every 64 modules with entries, and at the end, under a fingerprint
+of exactly these modules in this order. A computation continues from the last checkpoint that has seen the same. The
+fingerprint also includes `import all`, which shows other entries, and what has been initialized. Per extension, the
+worker keeps at most 200 checkpoints and drops the older half when there are more. With 32, the savings were gone.
+
 For our 3,617 files, with modules added to the best state that has nothing the file doesn't import:
 
 | | Modules to add, median | 90th percentile |
@@ -146,6 +153,9 @@ For our 3,617 files, with modules added to the best state that has nothing the f
 - Lean marks a state as permanent after an import (`Runtime.markPersistent`), so that threads don't have to count
   references to it with atomic operations. Permanent also means that the memory is never freed. So only the two shared
   states are permanent. Of the others, the worker keeps the last four. With all of them permanent, 54 files left 3.7 GB.
+  This includes states that are made from the start because no kept one fits. Those were permanent at first, and that was
+  a leak in proportion to the number of files: 640 small files with different imports, 1,096 MB. Now it is 533 MB, and
+  415 MB for 80 files. A test compares the two, because a test with 40 files hadn't shown the leak.
 
 ## What a file used
 
@@ -425,16 +435,18 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 | | Processor time | Elapsed |
 |---|--:|--:|
 | `lean`, four files at once | 362 s | 97 s |
-| Loial, recording | 257 s | 90 s |
-| Loial, replaying | 78 s | 39 s |
+| Loial, recording | 284 s | 145 s |
+| Loial, replaying | 65 s | 42 s |
 
 - All 796 declarations that have a place in the source say the same as with `lean`, both times: statements, values, and
   axioms. Another 1,995 were added by Lean, such as `match_1`, and count where they are used. Entries of extensions differ
   in number after a replay, because Lean writes down fewer facts such as `foo.eq_1` when no tactic asks for them.
 - All 311 recorded blocks were replayed. Not recorded: 227 blocks outside of plain theorems, and 2 that change an extension.
-- Every file but the first ones extended a kept state. That took 0.2 s at the median, 0.5 s at most, and 11 s in
-  total, which is far too much for a handful of new modules. It copies whole tables, and computes some extensions again.
-- The worker had 2.0 to 2.6 GB of private memory at its peak.
+- Every file but the first ones extended a kept state. With checkpoints, finding the state and extending it took 5.5 s in
+  total in one replay and 7.5 s in another on a busier machine, after 14.3 s before. The goal is below 2 s. What is left:
+  computing extensions again after the last common checkpoint (3.3 to 4.5 s, `simp` most of all), copying the tables of
+  constants (0.9 to 1.2 s), and finding a file's modules (0.7 to 1.0 s).
+- The worker had 2.7 to 2.8 GB of private memory at its peak.
 - The recordings are large: 45.6 MB for 0.79 MB of source, 11.1 MB with zstd, and 10.7 MB in a Git pack.
   In an earlier run, they lost 4% of their size without the 180 searches below 100 ms, and 40% without those below 1 s,
   but then 22% of the search time came back. So leaving out cheap proofs isn't enough.

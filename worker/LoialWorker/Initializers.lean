@@ -93,6 +93,11 @@ private unsafe def findReferences (env : Environment) (options : Options) (isNew
         let ref ← IO.ofExcept <| env.evalConst (checkMeta := false) (IO.Ref NonScalar) options name
         references.modify (·.push { module := mod.module, name, ref, value := (← ref.get) })
 
+/-- What will be initialized here after an import of these modules. -/
+private def initializedWith (levels : NameMap Nat) : BaseIO (NameMap Nat) :=
+  return levels.foldl (init := ← initialized.get) fun all mod level =>
+    if (all.find? mod).all (· < level) then all.insert mod level else all
+
 /--
 Notes what an import has initialized. `env` has the modules that `levels` names. Initializers can also change references
 of earlier modules. That isn't what `findChangedReferences` looks for: such a change belongs to the initializer, and
@@ -103,7 +108,7 @@ public def noteInitialized (env : Environment) (options : Options) (levels : Nam
   let new := levels.filter fun mod level => (before.find? mod).all (· < level)
   if new.isEmpty then
     return
-  initialized.set <| new.foldl (init := before) fun all mod level => all.insert mod level
+  initialized.set (← initializedWith levels)
   unsafe findReferences env options new.contains
   let now ← (← references.get).mapM fun reference => return { reference with value := ← reference.ref.get }
   references.set now

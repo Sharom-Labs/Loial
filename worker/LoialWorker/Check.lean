@@ -166,7 +166,9 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let options ← Language.Lean.reparseOptions worker.settings.options
   let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
     (headerStx? := header)
-  let check := finish request inputCtx header parserState messages env options report
+  let check := do
+    try finish request inputCtx header parserState messages env options report
+    finally releaseCaches env
   return (worker, checkingWithOthers setup.name state.sees check)
 where
   finish (request : CheckRequest) (inputCtx : Parser.InputContext) (header : HeaderSyntax)
@@ -200,6 +202,7 @@ where
     "recordings": $(recordingsOf recorded)
   }
   if hasErrors then
+    releaseCaches final.env
     return answer
   let axioms := (additionalAxioms final.env).map fun (name, axioms) => (name.toString, axioms.map toString)
   let answer := answer.mergeObj (json% { "axioms": $(axioms) })
@@ -217,6 +220,7 @@ where
   IO.FS.writeFile request.ilean (toJson ilean).compress
   let c ← Compiler.LCNF.emitC setup.name |>.toIO' { fileName := request.source.toString, fileMap := default } { env }
   IO.FS.writeFile request.c c
+  releaseCaches final.env
   return answer
 
 end Loial
