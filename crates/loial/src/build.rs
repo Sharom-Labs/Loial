@@ -10,7 +10,7 @@ use crate::header::Import;
 use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
 use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
-use crate::notes::{FORMAT, Note, read_notes, write_notes};
+use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::recordings::{Recording, RecordingFile};
@@ -85,6 +85,8 @@ pub struct Summary {
     pub workers: usize,
     /// Files that were checked by `lean` itself, because the worker couldn't.
     pub checked_by_lean: usize,
+    /// Why, with the number of files.
+    pub lean_reasons: BTreeMap<String, usize>,
 }
 
 impl Summary {
@@ -112,12 +114,19 @@ struct Kind {
 /// What a resident process keeps from one build to the next. Without one, a build starts with nothing.
 #[derive(Default)]
 pub struct Kept {
+    /// Whether there can be another build after this one.
+    stays: bool,
     cache: Arc<Cache>,
     plans: Plans,
     worker: Option<KeptWorker>,
 }
 
 impl Kept {
+    /// For a process that builds more than once.
+    pub fn for_many_builds() -> Kept {
+        Kept { stays: true, ..Kept::default() }
+    }
+
     /// How much memory belongs to the worker alone.
     pub fn private_bytes(&self) -> u64 {
         self.worker.as_ref().map_or(0, |kept| kept.worker.usage().private_bytes)
@@ -164,6 +173,8 @@ struct Running {
 struct Build<'request> {
     request: &'request BuildRequest,
     plan: Arc<Plan>,
+    /// Whether the next build can use the same worker.
+    keeps: bool,
     kept_worker: &'request mut Option<KeptWorker>,
     /// What each finished module shows to its importers.
     interfaces: Vec<Option<Interface>>,
@@ -258,6 +269,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         said: Instant::now(),
         stopped: None,
         plan,
+        keeps: kept.stays,
         kept_worker: &mut kept.worker,
     };
     // A kept worker still writes to this file.
@@ -868,7 +880,7 @@ impl Build<'_> {
                     (self.say)(&format!("code can change {state} so lean checks each file that sees it"));
                 }
                 if answers == 0 || unknown.is_some() || self.refused.contains(&check.module) {
-                    self.for_lean.push(check.module);
+                    self.leave_to_lean(check.module, reason);
                 } else {
                     refused.push(check.module);
                 }
@@ -909,11 +921,16 @@ impl Build<'_> {
         if let Err(problem) = result {
             // One of these can be the reason, and `lean` finds out which one.
             (self.say)(&format!("{problem}; its files are checked by lean now"));
-            self.for_lean.extend(running.iter().map(|check| check.module));
+            running.iter().for_each(|check| self.leave_to_lean(check.module, &problem));
         }
         self.refused.extend(&refused);
         self.ready.extend(refused);
         Ok(())
+    }
+
+    fn leave_to_lean(&mut self, module: usize, reason: &str) {
+        self.for_lean.push(module);
+        *self.summary.lean_reasons.entry(reason.into()).or_default() += 1;
     }
 
     /// Waits for the next answer, or until the build is to stop. Then `stopped` has the reason.
@@ -954,6 +971,8 @@ impl Build<'_> {
         module: usize,
         known: Option<Vec<Recording>>,
     ) -> Result<(Running, Value), String> {
+        // Without recordings, all proofs are to be searched.
+        let continues = self.keeps && known.is_none() && !self.request.fresh;
         // Without a readable file, everything is searched.
         let read = || RecordingFile::read(&self.recording_path(module)).map(|file| file.recordings).unwrap_or_default();
         let known = known.unwrap_or_else(|| if self.request.fresh { Vec::new() } else { read() });
@@ -967,6 +986,8 @@ impl Build<'_> {
             "ilean": new.join("M.ilean"),
             "c": new.join("M.c"),
             "recordings": known.iter().map(recording_to_json).collect::<Vec<_>>(),
+            "keeps": self.keeps,
+            "continues": continues,
         });
         Ok((Running { module, inputs: self.inputs(module)?, known, sent: Instant::now() }, request))
     }
@@ -992,6 +1013,9 @@ impl Build<'_> {
             replayed: details["replayed"].as_u64().unwrap_or(0),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
         };
+        if details["ok"] == true {
+            add_note(&self.request.root, self.name(module), &note)?;
+        }
         if !self.take_files(module, inputs, details["ok"] == true, messages)? {
             return Ok(());
         }

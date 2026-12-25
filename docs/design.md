@@ -626,6 +626,22 @@ A test sends 20 requests to one process, with changed proofs, changed definition
 with Lake's each time. After `--fresh`, all parts are equal. After a replay, the public part is, so importers aren't built
 again. The private part isn't: it has the recorded proofs, and Lean makes no helpers for them.
 
+**Commands before the first change don't run again.** A process that stays keeps the results of the last two files that it
+has built. If the header, the options, the versions of all imports, and the files read by `include_str` are the same, Lean's
+own incremental mode takes over all commands before the first changed one. Everything after it runs, with recordings, so
+nothing has to decide whether a later command could notice the change. The compiled files have the same bytes as Lake's in a
+test that also has a wrong proof in between, another version of an import, and another included file. Two things needed care:
+Lean's command line forgets the syntax of finished commands, so it stores no positions for linter warnings, and Loial leaves
+them out, too. And the option for this isn't part of a recording's fingerprint, because it changes no proof.
+
+**One process belongs to one environment.** The paths of `lean`, `lake`, and `git`, and the variables of elan, Lake, Lean, and
+Loial, are part of its name. Otherwise a process that was started with a wrong `PATH` would go on failing after a correction.
+
+**Files that `lean` checks.** A file that sees initializers with unknown state gets a `lean` process of its own. The last lines
+of a build say how many files that were, and why, because it is slow and otherwise easy to miss. To judge an initializer, the
+worker reads its code in the private part of the compiled file. Lake's setup files don't name that part for packages, and
+`loial experiment` had passed these lists on, so 96 of 100 files went to `lean`. `loial build` finds the parts itself.
+
 ## The experiment
 
 54 files of our library, chosen by a fixed rule: in each chapter, files at even steps of the sorted costs, two files of

@@ -154,8 +154,10 @@ impl Project {
     fn loial(&self, arguments: &[&str]) -> (i32, Value) {
         let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "--json"], arguments].concat());
         let text = String::from_utf8_lossy(&output.stdout);
-        let answer = serde_json::from_str(&text).unwrap_or_default();
+        let answer: Value = serde_json::from_str(&text).unwrap_or_default();
         eprintln!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        // No file here has a reason to need a process of its own.
+        assert!(answer.is_null() || answer["checkedByLean"] == 0, "{}", answer["checkedByLeanBecause"]);
         (output.status.code().unwrap(), answer)
     }
 
@@ -319,6 +321,31 @@ fn proofs_with_warnings_and_matches_are_replayed() {
     assert_eq!((code, replayed), (0, 2));
     let first = first[0]["message"].as_str().unwrap();
     assert_eq!(moved[0]["message"].as_str().unwrap(), first.replace(":3:", ":5:"));
+}
+
+/// What packages usually register can't tell a file anything about an earlier one, so their files share a process.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_with_ordinary_initializers_share_a_process() {
+    let project = Project::new("ordinary");
+    project.write_module(
+        "Registers",
+        "module\n\npublic meta import Lean\n\npublic meta section\n\nopen Lean\n\n\
+         register_option small.quick : Bool := { defValue := true }\n\
+         initialize registerTraceClass `small\n\
+         initialize marked : TagAttribute ← registerTagAttribute `marked \"marks something\"\n\
+         initialize names : SimplePersistentEnvExtension Name NameSet ←\n  \
+         registerSimplePersistentEnvExtension { addEntryFn := .insert, addImportedFn := fun _ => {} }\n",
+    );
+    for file in ["One", "Two", "Three"] {
+        let text = "module\n\nimport Small.Registers\n\n@[marked] theorem small : 1 + 1 = 2 := by decide\n";
+        project.write_module(file, &text.replace("small :", &format!("{} :", file.to_lowercase())));
+    }
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"], &answer["checkedByLean"]), (0, &8.into(), &0.into()));
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    assert!(!log.contains("\"refused\""), "{log}");
+    assert_same_as_lake(&project);
 }
 
 /// An importer that needs `Registers` only for its compiled code doesn't know the module of names in `Hidden` that aren't
@@ -503,6 +530,84 @@ fn many_requests_to_one_process_give_the_files_of_lake() {
         let output = ours.run("lake", &["build", "--no-build", "Small.Leaf"]);
         assert!(output.status.success(), "request {request}: {output:?}");
     }
+}
+
+/// Commands before the first change don't run again. The files have all the same bytes as if they had.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn commands_before_a_change_are_kept() {
+    let (ours, theirs) = (Project::new("kept-one"), Project::new("kept-two"));
+    let base = "module\n\npublic section\n\n@[expose] def before : Nat → Nat\n  | 0 => 7\n  | n + 1 => n\n";
+    let write = |name: &str, text: &str| [&ours, &theirs].iter().for_each(|project| project.write_module(name, text));
+    write("Base", base);
+    // A warning, `include_str`, and something for each linter that looks at the whole file.
+    let middle = format!(
+        "{MANY_PROOFS}\ntheorem warned (a b : Nat) (unused : a = a) : a + b = b + a := by omega\n\ntheorem end_ : before 1 = 0 := by rfl\n"
+    );
+    let middle = middle
+        .replace("theorem plain", "/-- Read. -/\ndef read : String := include_str \"../note.txt\"\n\ntheorem plain");
+    for project in [&ours, &theirs] {
+        project.write("note.txt", "one");
+    }
+    write("Middle", &middle);
+    ours.run("lake", &["build", "--no-build"]);
+    let build = |arguments: &[&str]| {
+        let (code, answer) = ours.loial(&[arguments, &["Small/Middle.lean"]].concat());
+        let log = std::fs::read_to_string(ours.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+        let entries = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let last = entries.filter(|entry| entry["module"] == "Small.Middle" && entry["step"] == "check").next_back();
+        (code, answer["warnings"].clone(), last.map_or(0, |entry| entry["commandsKept"].as_u64().unwrap()))
+    };
+    let assert_same = |what: &str| {
+        assert!(theirs.run("lake", &["build", "Small.Middle"]).status.success());
+        for part in ["olean", "olean.server", "olean.private", "ir", "ir.sig", "ilean"] {
+            let [a, b] = [&ours, &theirs].map(|project| {
+                let bytes = std::fs::read(project.folder.join(format!(".lake/build/lib/lean/Small/Middle.{part}")));
+                // Warnings are kept there with the path of the source. Both paths have the same length.
+                let bytes = bytes.unwrap();
+                let at = bytes.windows(8).enumerate().filter(|(_, text)| *text == b"kept-one" || *text == b"kept-two");
+                let places: Vec<usize> = at.map(|(place, _)| place).collect();
+                places.into_iter().fold(bytes, |mut bytes, place| {
+                    bytes[place..place + 8].copy_from_slice(b"the-same");
+                    bytes
+                })
+            });
+            assert!(a == b, "{what}: {part}");
+        }
+    };
+    let (code, warnings, kept) = build(&["--fresh"]);
+    assert_eq!((code, kept), (0, 0));
+    assert_same("first");
+    // The last proof changes, with a wrong one in between, and then goes back.
+    for (proof, expected) in [("by decide", 0), ("by exact nothing", 1), ("by simp [before]", 0), ("by rfl", 0)] {
+        write("Middle", &middle.replace("before 1 = 0 := by rfl", &format!("before 1 = 0 := {proof}")));
+        let (code, now, kept) = build(&[]);
+        assert_eq!(code, expected, "{proof}");
+        // All commands before the last one.
+        assert_eq!(kept, 11, "{proof}");
+        if code == 0 {
+            assert_eq!(now, warnings);
+            assert_same(proof);
+        }
+    }
+    // Another file that a kept command has read, and then another import.
+    for project in [&ours, &theirs] {
+        project.write("note.txt", "two");
+    }
+    let changed = middle.replace("by rfl\n", "by decide\n");
+    write("Middle", &changed);
+    let (code, _, kept) = build(&["--fresh"]);
+    assert_eq!((code, kept), (0, 0));
+    write("Base", &base.replace("0 => 7", "0 => 8"));
+    write("Middle", &middle);
+    let (code, _, kept) = build(&[]);
+    assert_eq!((code, kept), (0, 0));
+    for project in [&ours, &theirs] {
+        project.write("note.txt", "three");
+    }
+    write("Middle", &changed);
+    let (code, _, kept) = build(&[]);
+    assert_eq!((code, kept), (0, 0));
 }
 
 /// Agents use both. Neither builds again what the other one has built, and Loial sees new files although its process has

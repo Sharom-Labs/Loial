@@ -68,15 +68,6 @@ public def answer (value : Json) : IO Unit :=
 private partial def nameOfDeclaration? (stx : Syntax) : Option Syntax :=
   stx.find? (·.isOfKind ``Parser.Command.declId)
 
-private def allCommands (first : Language.Lean.CommandParsedSnapshot) : Array USize := Id.run do
-  let mut addresses := #[]
-  let mut current := some first
-  while true do
-    let some command := current | break
-    addresses := addresses.push (unsafe ptrAddrUnsafe command.elabSnap.resultSnap.task)
-    current := command.nextCmdSnap?.map (·.get)
-  return addresses
-
 private structure Finished where
   errors : Nat := 0
   last : Language.Lean.CommandParsedSnapshot

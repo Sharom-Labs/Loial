@@ -64,6 +64,8 @@ public structure Block where
   public position : String.Pos.Raw
   public stop : String.Pos.Raw
   public content : Nat ⊕ Recording
+  /-- For a block of a command that didn't run again: its recording. `content` then only says how it was proved. -/
+  public kept : Option Recording := none
 
 /--
 Whether a linter says that a tactic never ran, or did nothing. That says nothing about a proof that was replayed, because
@@ -112,6 +114,15 @@ public def startSession (file : Name) (text : String) (syntaxPrint : Fingerprint
 
 public def endSession (file : Name) : BaseIO Session :=
   sessions.modifyGet fun all => ((all.find? file).getD (Session.new "" default #[]), all.erase file)
+
+public def Session.withBlocks (session : Session) (blocks : Array Block) : Session :=
+  { session with blocks }
+
+/-- The recording that a block was replayed from, or that it has given. -/
+public def Session.recordingOf? (session : Session) (block : Block) : Option Recording :=
+  block.kept <|> match block.content with
+    | .inr recording => some recording
+    | .inl number => session.known.fold (init := none) fun found _ all => found <|> all.lookup number
 
 /-- Whether blocks of this file are recorded and replayed. -/
 public def isRecording (file : Name) : BaseIO Bool :=
@@ -413,7 +424,10 @@ private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
         print := print.mix (fingerprintExpr env info.sig.get.type)
   let mut options := #[]
   for (name, value) in ← getOptions do
-    if name ∉ [insideTheorem, commandStart, insideBlock] then
+    if name == internal.cmdlineSnapshots.name then
+      -- It only says what Lean keeps in memory, and a process that stays keeps more.
+      options := options.push s!"{name}=true"
+    else if name ∉ [insideTheorem, commandStart, insideBlock] then
       options := options.push s!"{name}={value}"
   return print.mix (fingerprintText (" ".intercalate (options.qsort (· < ·)).toList))
 

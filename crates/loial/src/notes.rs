@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A number for what Loial writes into compiled files. It goes up when a mistake there is corrected.
@@ -52,14 +53,36 @@ fn path_in(root: &Path) -> PathBuf {
     root.join(".lake/build/loial/files.json")
 }
 
+/// Notes of a build that hasn't ended, one line for each file. It can have been killed.
+fn journal_in(root: &Path) -> PathBuf {
+    root.join(".lake/build/loial/files.new.jsonl")
+}
+
 pub fn read_notes(root: &Path) -> BTreeMap<String, Note> {
     let text = std::fs::read_to_string(path_in(root)).ok();
-    text.and_then(|text| notes_from_json(&text)).unwrap_or_default()
+    let mut notes = text.and_then(|text| notes_from_json(&text)).unwrap_or_default();
+    let journal = std::fs::read_to_string(journal_in(root)).unwrap_or_default();
+    // The last line can be incomplete. Its file has no record then.
+    notes.extend(journal.lines().filter_map(notes_from_json).flatten());
+    notes
+}
+
+/// Writes one note down at once. This has to happen before the file gets its record.
+pub fn add_note(root: &Path, module: &str, note: &Note) -> Result<(), String> {
+    let path = journal_in(root);
+    let line = notes_to_json(&BTreeMap::from([(module.to_string(), note.clone())])) + "\n";
+    let file = std::fs::File::options().create(true).append(true).open(&path);
+    file.and_then(|mut file| file.write_all(line.as_bytes()))
+        .map_err(|problem| format!("{}: {problem}", path.display()))
 }
 
 pub fn write_notes(root: &Path, notes: &BTreeMap<String, Note>) -> Result<(), String> {
     let path = path_in(root);
-    std::fs::write(&path, notes_to_json(notes)).map_err(|problem| format!("{}: {problem}", path.display()))
+    let new = path.with_extension("json.new");
+    let written = std::fs::write(&new, notes_to_json(notes)).and_then(|()| std::fs::rename(&new, &path));
+    written.map_err(|problem| format!("{}: {problem}", path.display()))?;
+    let _ = std::fs::remove_file(journal_in(root));
+    Ok(())
 }
 
 /// Files of versions with a mistake, with their `Inputs::hash` at that time.

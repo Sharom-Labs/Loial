@@ -34,6 +34,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "peakPrivateMegabytes": summary.peak_private_bytes >> 20,
         "workers": summary.workers,
         "checkedByLean": summary.checked_by_lean,
+        "checkedByLeanBecause": summary.lean_reasons,
     });
     result.to_string()
 }
@@ -55,6 +56,9 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     }
     if let Some(first) = summary.waiting.first() {
         lines.push(format!("{} files wait for these, such as {first}", summary.waiting.len()));
+    }
+    for (reason, count) in &summary.lean_reasons {
+        lines.push(format!("slow: {count} files were checked by lean, with a process for each: {reason}"));
     }
     let failed = summary.unfinished.len();
     let state = match (failed, summary.unproved.len()) {

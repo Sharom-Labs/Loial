@@ -1073,4 +1073,19 @@ public def releaseCaches (env : Environment) : BaseIO Unit := do
   for (_, context) in env.localRealizationCtxMap do
     context.realizeMapRef.set {}
 
+/-- The same, but leaves out the caches that another environment also uses. -/
+public def releaseUnusedCaches (env : Environment) (next? : Option Environment) : BaseIO Unit := do
+  let mut used : Std.HashSet USize := {}
+  if let some next := next? then
+    if let some context := next.importRealizationCtx? then
+      used := used.insert (unsafe ptrAddrUnsafe context.realizeMapRef)
+    for (_, context) in next.localRealizationCtxMap do
+      used := used.insert (unsafe ptrAddrUnsafe context.realizeMapRef)
+  if let some context := env.importRealizationCtx? then
+    unless used.contains (unsafe ptrAddrUnsafe context.realizeMapRef) do
+      context.realizeMapRef.set {}
+  for (_, context) in env.localRealizationCtxMap do
+    unless used.contains (unsafe ptrAddrUnsafe context.realizeMapRef) do
+      context.realizeMapRef.set {}
+
 end Loial

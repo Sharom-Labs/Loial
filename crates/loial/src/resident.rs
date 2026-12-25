@@ -50,7 +50,7 @@ impl Place {
         if !data.is_dir() || data.uid() != user || data.mode() & 0o077 != 0 {
             return Err(format!("{} isn't a private folder of this user", folder.display()));
         }
-        // A new version of `loial` starts a new process.
+        // A new version of `loial` starts a new process, and so does a command that would find other programs.
         let program = std::env::current_exe().map_err(problem)?;
         let hash = |value: &dyn Fn(&mut DefaultHasher)| {
             let mut hasher = DefaultHasher::new();
@@ -58,17 +58,28 @@ impl Place {
             format!("{:016x}", hasher.finish())
         };
         let project = hash(&|hasher| root.hash(hasher));
-        let name = format!("{project}-{}", hash(&|hasher| crate::project::stamp(&program).hash(hasher)));
+        let name =
+            format!("{project}-{}", hash(&|hasher| (crate::project::stamp(&program), environment()).hash(hasher)));
         Ok(Place { folder, project, name })
+    }
+
+    /// The sockets of all processes for this project.
+    fn all_sockets(&self) -> Vec<PathBuf> {
+        let is_one = |path: &PathBuf| {
+            let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+            name.starts_with(&self.project) && name.ends_with(".sock")
+        };
+        let entries = std::fs::read_dir(&self.folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).filter(is_one).collect()
     }
 
     /// Asks the processes that other versions of `loial` have started for this project to end as soon as they have
     /// nothing to do. Each of them can hold a lot of memory.
     fn replace_others(&self) {
-        for entry in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_other = name.starts_with(&self.project) && name.ends_with(".sock") && !name.starts_with(&self.name);
-            if is_other && let Ok(mut stream) = UnixStream::connect(entry.path()) {
+        for socket in self.all_sockets() {
+            if socket != self.path("sock")
+                && let Ok(mut stream) = UnixStream::connect(socket)
+            {
                 let _ = writeln!(stream, "{}", json!({"command": "leave"}));
             }
         }
@@ -170,11 +181,32 @@ fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// Ends the process of a folder. It may also be that there is none.
+/// What decides which programs a process finds, and what they do. The whole `PATH` would be too much, because it often
+/// differs without a consequence.
+fn environment() -> Vec<String> {
+    let folders: Vec<PathBuf> = std::env::var_os("PATH").iter().flat_map(std::env::split_paths).collect();
+    let find = |name: &&str| folders.iter().map(|folder| folder.join(name)).find(|path| path.is_file());
+    let programs = ["lean", "lake", "git"].map(|name| format!("{name}: {:?}", find(&name)));
+    let is_relevant = |name: &str| {
+        ["ELAN", "LAKE", "LEAN", "LOIAL"].iter().any(|start| name.starts_with(start))
+            && ![crate::jobs::VARIABLE, "LEAN_NUM_THREADS"].contains(&name)
+    };
+    let variables = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value));
+    let mut found: Vec<String> = variables
+        .filter(|(name, _)| is_relevant(name) || name == "HOME")
+        .map(|(name, value)| format!("{name}={value:?}"))
+        .collect();
+    found.sort_unstable();
+    found.extend(programs);
+    found
+}
+
+/// Ends the processes of a folder. It may also be that there is none.
 pub fn stop(root: &Path) -> Result<(), String> {
-    let place = Place::of(root)?;
-    if let Ok(stream) = UnixStream::connect(place.path("sock")) {
-        talk(stream, &json!({"command": "stop"}))?;
+    for socket in Place::of(root)?.all_sockets() {
+        if let Ok(stream) = UnixStream::connect(socket) {
+            talk(stream, &json!({"command": "stop"}))?;
+        }
     }
     Ok(())
 }
@@ -261,7 +293,7 @@ pub fn serve(root: &Path) -> Result<(), String> {
     let shared = Shared {
         root: root.into(),
         service: Mutex::new(Service::new(root, &scratch)),
-        kept: Mutex::default(),
+        kept: Mutex::new(Kept::for_many_builds()),
         place,
         newest: Mutex::default(),
         next_number: AtomicU64::new(0),
