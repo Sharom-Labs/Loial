@@ -70,6 +70,10 @@ already: `lake exe cache get` gets Mathlib.
 - Exit code 0 means finished, 1 rejected by Lean or resting on `sorry` or an additional axiom, and 2 not checked.
 - `--fresh` replays no recorded proofs.
 
+Versions up to d6ed52d could write a wrong list of namespaces into compiled files. Lake doesn't notice, because its key
+doesn't say who has built a file. Newer versions of Loial know from their notes in `.lake/build/loial/files.json` which files
+these are, and build them again. If you want to use Lake alone, or if that file is gone, delete the project's `.lake/build`.
+
 ## For agents
 
 A line for a project's `AGENTS.md`:

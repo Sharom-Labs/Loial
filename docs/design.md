@@ -107,10 +107,33 @@ mean something else. A state that was extended has the added modules last, which
 
 So the worker knows the place that each module has in the file's own order. An extension's state is computed again in that
 order if both an added module and a kept one after it have entries, or if the kept ones with entries come in another
-order. Otherwise the state continues from where it was. The numbers of the modules stay as they are. Three extensions
-use the place of entries as the module's number (initializers, `indirectModUseExt`, and `exportedAxiomsExt`), and get
-their entries by number. We found them by reading all import functions in Lean and in the packages that our library uses.
-Another package could have a fourth one.
+order. Otherwise the state continues from where it was. The numbers of the modules stay as they are. Four extensions
+use the place of entries as the module's number (initializers, `indirectModUseExt`, `exportedAxiomsExt`, and
+`namespacesExt`), and get their entries by number.
+
+**What depends on how a module is imported.** A kept state can be used for a file that sees more of a module, for example
+because its import is public there. We went through all 341 extensions that Lean and the packages of our library register,
+and looked for functions that use the list of modules or their visibility:
+
+- *Import functions:* only the one for namespaces does. It notes for each namespace whether a public import has it. All
+  others only go through entries, by their order or by the module's number. Which entries there are depends on whether a
+  file sees a module's data, and then the state gets them.
+- *Export functions:* those of tag, parametric, and enumeration attributes, of `exportedAxiomsExt`, and of the four tables for
+  equations and `casesOn` leave out what isn't in the public set of constants, or has no public body. That set is extended
+  when an import becomes public. Scoped extensions, such as `simp`, leave out private names, whatever the imports are.
+- *Everything else* that asks for a module's visibility does so by its number in the list of modules, and that list has the
+  file's own view: the compiler's checks, `import all`, and `extraModUses`.
+
+Another package could have an extension of its own that does more.
+
+**A mistake that this list had.** Up to commit d6ed52d, the namespaces were missing in it. Their import function pairs
+modules with entries by position, but it got the entries in the file's order and the modules in the state's. And when only
+an import had become public, it wasn't called at all. So some compiled files had a namespace too few or too many. The
+kernel had checked all proofs, but an `open` in a later file could have missed a namespace. Lake said that everything is up
+to date, because it only compares keys. We found it when we compared the compiled files of 1,665 modules with Lake's: 163
+had another public part. Two tests now compare every byte with Lake's files:
+`namespaces_of_private_imports_are_registered_again`, and `each_way_to_import_gives_the_files_of_lake`, which imports the
+same module in every way and in both orders. Files of these versions don't count as finished, see `crates/loial/src/notes.rs`.
 
 **Checkpoints.** Files agree on the order of modules for a long way, and most differ only near the end. Scoped extensions
 (`simp`, instances, parsers, and most others with many entries) go through their entries one by one, and their states are
