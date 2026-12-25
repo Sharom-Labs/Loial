@@ -2,11 +2,10 @@ module
 
 public import Lean.Elab.Frontend
 import LoialWorker.Check
+import LoialWorker.Facts
 
 /-!
 # The worker: requests on standard input, answers on standard output
-
-This package has never been compiled. It was written from the sources of Lean v4.36.0.
 
 One JSON object per line. An answer starts with a mark; any other line is a message about the file being checked.
 -/
@@ -45,6 +44,13 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
     "buildMilliseconds": $(report.buildMilliseconds)
   })
 
+/-- Reads compiled files of one module, as different builds have written them. -/
+private def facts (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  let imports ← IO.ofExcept (request.getObjValAs? (Array Import) "imports")
+  let oleans ← IO.ofExcept (request.getObjValAs? (Array System.FilePath) "oleans")
+  let (state, _) ← exactState worker.settings worker.modules #[] imports
+  return (worker, json% { "facts": $(← oleans.mapM (factsOf state.env)) })
+
 private def answer (value : Json) : IO Unit := do
   let output ← IO.getStdout
   output.putStrLn s!"\x1eloial {value.compress}"
@@ -59,6 +65,7 @@ private partial def serve (options : Options) (worker? : Option Worker) : IO Uni
     match ← IO.ofExcept (request.getObjValAs? String "command"), worker? with
     | "load", _ => load options (← IO.ofExcept (fromJson? request))
     | "check", some worker => checkFile worker (← IO.ofExcept (fromJson? request))
+    | "facts", some worker => facts worker request
     | command, _ => throw <| IO.userError s!"can't do '{command}' now"
   match result with
   | .ok (worker, value) =>
@@ -70,6 +77,5 @@ private partial def serve (options : Options) (worker? : Option Worker) : IO Uni
 
 public def main (arguments : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  unsafe enableInitializersExecution
   serve (← arguments.foldlM addOption {}) none
   return 0

@@ -2,6 +2,7 @@ module
 
 public import Lean.Meta.Basic
 import Lean.Util.FoldConsts
+import Lean.PrivateName
 
 /-!
 # Fingerprints of goals and tactics
@@ -34,15 +35,24 @@ private def hexDigits (number : UInt64) : String :=
   let digits := String.ofList (Nat.toDigits 16 number.toNat)
   "".pushn '0' (16 - digits.length) ++ digits
 
-public instance : ToString Fingerprint where
-  toString hash := hexDigits hash.first ++ hexDigits hash.second
+public def Fingerprint.text (hash : Fingerprint) : String :=
+  hexDigits hash.first ++ hexDigits hash.second
 
-private structure State where
+public instance : ToString Fingerprint := ⟨Fingerprint.text⟩
+
+public structure State where
   /-- By address, so that shared parts are visited once. -/
   seen : Std.HashMap USize Fingerprint := {}
   constants : NameMap Fingerprint := {}
 
-private abbrev M := StateT State (ReaderT Environment Id)
+/-- How a constant is found. -/
+public abbrev FindConstant := Name → Option ConstantInfo
+
+public abbrev FingerprintM := StateT State (ReaderT FindConstant Id)
+
+/-- Whether Lean has made the name up. The mark of private names doesn't count. -/
+public def hasMadeUpName (name : Name) : Bool :=
+  (privateToUserName name).isInternalDetail
 
 private partial def ofLevel : Level → Fingerprint
   | .zero => seeded 10
@@ -52,7 +62,7 @@ private partial def ofLevel : Level → Fingerprint
   | .param name => (seeded 14).mix (ofString name.toString)
   | .mvar _ => seeded 15
 
-private unsafe def ofExprUnsafe (e : Expr) : M Fingerprint := do
+private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
   let address := ptrAddrUnsafe e
   if let some known := (← get).seen[address]? then
     return known
@@ -73,15 +83,15 @@ private unsafe def ofExprUnsafe (e : Expr) : M Fingerprint := do
   modify fun s => { s with seen := s.seen.insert address result }
   return result
 where
-  binder (tag : UInt64) (type body : Expr) : M Fingerprint :=
+  binder (tag : UInt64) (type body : Expr) : FingerprintM Fingerprint :=
     return (seeded tag).mix (← ofExprUnsafe type) |>.mix (← ofExprUnsafe body)
   /-- Names that Lean has made up, such as `match_1`, can change when something is added before them. -/
-  ofConstant (name : Name) : M Fingerprint := do
-    if !name.isInternalDetail then
+  ofConstant (name : Name) : FingerprintM Fingerprint := do
+    if !hasMadeUpName name then
       return ofString name.toString
     if let some known := (← get).constants.find? name then
       return known
-    let some info := (← read).find? name | return ofString name.toString
+    let some info := (← read) name | return ofString name.toString
     -- For constants that contain themselves.
     modify fun s => { s with constants := s.constants.insert name (seeded 29) }
     let mut result ← ofExprUnsafe info.type
@@ -91,9 +101,26 @@ where
     modify fun s => { s with constants := s.constants.insert name result }
     return result
 
+public def fingerprintExprM (e : Expr) : FingerprintM Fingerprint :=
+  unsafe ofExprUnsafe e
+
 /-- The fingerprint of a closed expression without metavariables. -/
 public def fingerprintExpr (env : Environment) (e : Expr) : Fingerprint :=
-  (unsafe ofExprUnsafe e).run' {} |>.run env
+  (fingerprintExprM e).run' {} |>.run env.find?
+
+/--
+What a declaration says: its statement, and for a definition also its value. A theorem's proof isn't part of it.
+-/
+public def fingerprintConstant (info : ConstantInfo) : FingerprintM Fingerprint := do
+  let kind : UInt64 := match info with
+    | .axiomInfo _ => 60 | .defnInfo _ => 61 | .thmInfo _ => 62 | .opaqueInfo _ => 63
+    | .quotInfo _ => 64 | .inductInfo _ => 65 | .ctorInfo _ => 66 | .recInfo _ => 67
+  let levels := info.levelParams.foldl (·.mix <| ofString ·.toString) (seeded kind)
+  let statement := levels.mix (← fingerprintExprM info.type)
+  match info with
+  | .defnInfo definition => return statement.mix (← fingerprintExprM definition.value)
+  | .opaqueInfo definition => return statement.mix (← fingerprintExprM definition.value)
+  | _ => return statement
 
 /-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
 public partial def fingerprintSyntax : Syntax → Fingerprint

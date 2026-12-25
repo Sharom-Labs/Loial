@@ -1,4 +1,5 @@
 use loial::experiment::{Configuration, Experiment, Method, Recordings};
+use loial::facts::write_facts;
 use loial::limits::describe_limits;
 use loial::module_graph::{ModuleGraph, ModuleIndex};
 use loial::plan::{Rounds, count_loaded, plan_same_imports, plan_shared_superset, visible_with};
@@ -15,7 +16,8 @@ usage:
                                                show how long a build takes at least, and what limits it
   loial experiment CONFIGURATION RUN METHOD [record | replay]
                                                check the files in one way, and write the results to OUTPUT/RUN
-  loial report CONFIGURATION REFERENCE RUN...  compare runs
+  loial facts CONFIGURATION RUN...             write down what the compiled files of runs say
+  loial report CONFIGURATION REFERENCE RUN...  compare what runs cost and, after `facts`, what they have proved
   loial show FILE                              print a file of recordings
 
 methods: standard, saved-header, worker-per-file, same-imports, shared-superset, exact-imports, kept-states";
@@ -52,6 +54,11 @@ fn run(arguments: &[&str]) -> Result<String, String> {
                 _ => return Err(USAGE.into()),
             };
             Experiment::run(&Configuration::read(Path::new(configuration))?, name, method, recordings)?;
+            Ok(String::new())
+        }
+        ["facts", configuration, runs @ ..] => {
+            let runs: Vec<String> = runs.iter().map(|name| name.to_string()).collect();
+            write_facts(&Configuration::read(Path::new(configuration))?, &runs)?;
             Ok(String::new())
         }
         ["report", configuration, reference, others @ ..] => {

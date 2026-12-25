@@ -119,7 +119,7 @@ public def proofOfText (text : String) : Except String Expr := do
       | "sort" => pure <| .expression (mkSort (← level 1))
       | "const" =>
         let levels ← (← (← field 2).getArr?).toList.mapM fun number => do
-          let some (.level value) := done[← number.getNat?]? | throw "a universe level is missing"
+          let some (Node.level value) := done[← number.getNat?]? | throw "a universe level is missing"
           return value
         pure <| .expression (mkConst (← name 1) levels)
       | "app" => pure <| .expression (mkApp (← expr 1) (← expr 2))

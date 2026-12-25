@@ -4,6 +4,7 @@ public import Lean.Environment
 import all Lean.Environment
 import all Lean.ScopedEnvExtension
 import Lean.Compiler.InitAttr
+import Lean.Compiler.ModPkgExt
 
 /-!
 # States after imports, without reading a file twice
@@ -103,7 +104,7 @@ private def orderedModules (state : ImportState) : Array ImportedModule :=
   state.moduleNames.filterMap (state.moduleNameMap[·]?)
 
 /-- Whether two files see the same of a module. -/
-private def ImportedModule.isSameAs (left right : ImportedModule) : Bool :=
+private def _root_.Lean.ImportedModule.isSameAs (left right : ImportedModule) : Bool :=
   left.module == right.module && left.importAll == right.importAll && left.isExported == right.isExported &&
     left.hasData == right.hasData && left.needsIRTrans == right.needsIRTrans && left.irPhases == right.irPhases
 
@@ -135,7 +136,8 @@ private def KeptState.fits (state : KeptState) (wanted : Array ImportedModule)
   let mut hasLeanOrder := true
   for mod in state.modules, number in 0...* do
     let some position := positions[mod.module]? | return none
-    if !mod.isSameAs wanted[position]! then
+    let some other := wanted[position]? | return none
+    if !mod.isSameAs other then
       return none
     isKept := isKept.set! position true
     hasLeanOrder := hasLeanOrder && position == number
@@ -177,6 +179,20 @@ private unsafe def addEntries (states : Array EnvExtensionState) (first : Nat) (
           { s with importedEntries := s.importedEntries.set! (first + offset) entries }
   return (states, changed)
 
+/-- As `addEntries`, for the entries that only running code needs. Extensions without any keep an empty array. -/
+private unsafe def addIREntries (states : Array EnvExtensionState) (first : Nat) (data : Array ModuleData) :
+    IO (Array EnvExtensionState) := do
+  let mut states := states
+  let extensions ← persistentEnvExtensionsRef.get
+  let numbers ← mkExtNameMap 0
+  for mod in data, offset in 0...* do
+    for (name, entries) in mod.entries do
+      if let some number := numbers[name]? then
+        states := extensions[number]!.toEnvExtension.modifyStateImpl states fun s =>
+          let missing := first + data.size - s.importedEntries.size
+          { s with importedEntries := (s.importedEntries ++ Array.replicate missing #[]).set! (first + offset) entries }
+  return states
+
 /-- Continues the import of a scoped extension with the entries of more modules. -/
 private def growScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
     (stack : ScopedEnvExtension.StateStack EnvExtensionEntry EnvExtensionEntry EnvExtensionState)
@@ -184,12 +200,12 @@ private def growScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvExte
     ImportM (ScopedEnvExtension.StateStack EnvExtensionEntry EnvExtensionEntry EnvExtensionState) := do
   let [top] := stack.stateStack | throw <| IO.userError "the kept state isn't at the start of a file"
   let mut state := top.state
-  let mut scoped := stack.scopedEntries
+  let mut scopedEntries := stack.scopedEntries
   for entry in entries.flatten do
     match entry with
     | .global entry => state := extension.descr.addEntry state (← extension.descr.ofOLeanEntry state entry)
-    | .scoped ns entry => scoped := scoped.insert ns (← extension.descr.ofOLeanEntry state entry)
-  return { stack with stateStack := [{ top with state }], scopedEntries := scoped }
+    | .scoped ns entry => scopedEntries := scopedEntries.insert ns (← extension.descr.ofOLeanEntry state entry)
+  return { stack with stateStack := [{ top with state }], scopedEntries }
 
 /--
 Adds modules to a kept state. An extension's state changes only if one of the modules has entries for it, and then its
@@ -213,15 +229,18 @@ private unsafe def growState (settings : ImportSettings) (state : KeptState) (im
     if settings.isModule && mod.isExported then
       if let some data := mod.publicModule? then
         publicConstants ← addConstants publicConstants data
-  let (extensions, changed) ← addEntries base.extensions first data
-  let (irBaseExts, _) ← addEntries base.irBaseExts first irData
+  -- Modules of other files can have registered extensions since the state was made.
+  let extensions ← EnvExtension.ensureExtensionsArraySize base.extensions
+  let extGens ← EnvExtension.ensureGensArraySize base.extGens
+  let (extensions, changed) ← addEntries extensions first data
+  let irBaseExts ← addIREntries (← EnvExtension.ensureExtensionsArraySize base.irBaseExts) first irData
   -- An initializer can register anything, so such modules are only loaded the usual way.
   if changed.contains `Lean.regularInitAttr then
     throw <| IO.userError "a new module has initializers"
   let privateBase : Kernel.Environment := { base with
     const2ModIdx := numbers
     constants := .fromHashMap privateConstants false
-    extensions, irBaseExts
+    extensions, irBaseExts, extGens
     header := {
       trustLevel := settings.trustLevel, imports, isModule := settings.isModule
       modules := modules.map (·.toEffectiveImport)
@@ -233,18 +252,20 @@ private unsafe def growState (settings : ImportSettings) (state : KeptState) (im
     serverBaseExts := extensions
     checked := .pure privateBase
     importRealizationCtx? := none }
-  let scoped ← scopedEnvExtensionsRef.get
+  let scopedExtensions ← scopedEnvExtensionsRef.get
   for extension in ← persistentEnvExtensionsRef.get do
     if changed.contains extension.name then
       let old := extension.toEnvExtension.getState (asyncMode := .sync) env
       let context := { env, opts := settings.options }
-      let newState ← match scoped.find? (·.ext.name == extension.name) with
-        | some scoped =>
-          let grown ← growScoped scoped (unsafeCast old.state) (unsafeCast (old.importedEntries.extract first)) context
+      let newState ← match scopedExtensions.find? (·.ext.name == extension.name) with
+        | some scopedExtension =>
+          let grown ← growScoped scopedExtension (unsafeCast old.state) (unsafeCast (old.importedEntries.extract first)) context
           pure (unsafeCast grown)
         | none => extension.addImportedFn old.importedEntries context
       env := extension.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
         { old with state := newState }
+  -- As Lean does after an import. Otherwise, all threads count references to the tables with atomic operations.
+  env ← Runtime.markPersistent env
   let context := { env := unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
   return { env := { env with importRealizationCtx? := some context }, modules }
 
@@ -256,10 +277,15 @@ public structure StateReport where
   public hasLeanOrder : Bool
   public resolveMilliseconds : Nat
   public buildMilliseconds : Nat
+  /-- Why the best kept state couldn't be extended, so that the state was built from the start. -/
+  public extensionProblem : String := ""
 
 /-- Builds a state with exactly these imports, from modules that were read before where possible. -/
 public def exactState (settings : ImportSettings) (modules : ReadModules) (kept : Array KeptState)
-    (imports : Array Import) : IO (KeptState × StateReport) := withImporting do
+    (imports : Array Import) : IO (KeptState × StateReport) := do
+  -- Lean takes this permission back after every import.
+  unsafe enableInitializersExecution
+  withImporting do
   let start ← IO.monoMsNow
   let resolved ← resolveImports modules settings.level imports
   let wanted := orderedModules resolved
@@ -272,15 +298,18 @@ public def exactState (settings : ImportSettings) (modules : ReadModules) (kept 
       if best.all fun (_, fewest, _) => missing.size < fewest.size then
         best := some (state, missing, hasLeanOrder)
   let resolvedAt ← IO.monoMsNow
-  let (state, addedModules, hasLeanOrder) ← match best with
-    | some (state, missing, hasLeanOrder) =>
-      try
-        pure (← unsafe growState settings state imports missing, missing.size, hasLeanOrder)
-      catch _ => pure (← buildState settings imports resolved, wanted.size, true)
+  let mut extensionProblem := if best.isNone then "no kept state fits" else ""
+  let mut extended : Option (KeptState × Nat × Bool) := none
+  if let some (state, missing, hasLeanOrder) := best then
+    try
+      extended := some (← unsafe growState settings state imports missing, missing.size, hasLeanOrder)
+    catch problem => extensionProblem := toString problem
+  let (state, addedModules, hasLeanOrder) ← match extended with
+    | some result => pure result
     | none => pure (← buildState settings imports resolved, wanted.size, true)
   let builtAt ← IO.monoMsNow
   return (state, {
-    addedModules, hasLeanOrder
+    addedModules, hasLeanOrder, extensionProblem
     resolveMilliseconds := resolvedAt - start
     buildMilliseconds := builtAt - resolvedAt })
 
@@ -294,6 +323,6 @@ public def KeptState.startFile (state : KeptState) (setup : ModuleSetup) (import
   let env := { env with checked := .pure env.base.private }
   let env := env.setMainModule setup.name |>.setModulePackage setup.package?
   let realizeMapRef ← IO.mkRef {}
-  return { env with importRealizationCtx? := env.importRealizationCtx?.map ({ · with realizeMapRef }) }
+  return { env with importRealizationCtx? := env.importRealizationCtx?.map fun context => { context with realizeMapRef } }
 
 end Loial

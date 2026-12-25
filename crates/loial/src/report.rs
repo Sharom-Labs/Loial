@@ -1,13 +1,10 @@
-//! Compares the runs of an experiment: what they cost, and whether they wrote the same files.
+//! Compares the runs of an experiment: what they cost, and whether they proved the same.
 
-use crate::module_graph::relative_module_path;
+use crate::facts::{compare as compare_facts, read_facts};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
-
-/// Everything that a check writes. Not every file has every part.
-const PARTS: [&str; 8] = ["olean", "olean.server", "olean.private", "ir.sig", "ir", "ilean", "c", "messages"];
 
 struct Run {
     name: String,
@@ -79,26 +76,26 @@ fn compare(folder: &Path, reference: &Run, run: &Run) -> Result<String, String> 
     if reference.modules() != run.modules() {
         return Err(format!("{} and {} checked different files", reference.name, run.name));
     }
-    for part in PARTS {
-        let mut equal = 0;
-        let mut different = Vec::new();
-        for module in run.modules() {
-            let relative = relative_module_path(module, part);
-            let read = |run: &Run| std::fs::read(folder.join(&run.name).join(&relative)).ok();
-            match (read(reference), read(run)) {
-                (None, None) => {}
-                (left, right) if left == right => equal += 1,
-                _ => different.push(module),
+    let mut declarations = 0;
+    let mut missing = Vec::new();
+    let mut lines = String::new();
+    for module in reference.modules() {
+        let facts = |run: &Run| read_facts(folder, &run.name, module);
+        let (Some(left), Some(right)) = (facts(reference), facts(run)) else {
+            missing.push(module);
+            continue;
+        };
+        let difference = compare_facts(&left, &right);
+        declarations += difference.declarations;
+        for (what, names) in [("declarations", &difference.changed), ("numbers of entries", &difference.entries)] {
+            if !names.is_empty() {
+                lines.push_str(&format!("- {module}: {} different {what}: {}\n", names.len(), names.join(", ")));
             }
         }
-        if equal + different.len() == 0 {
-            continue;
-        }
-        text.push_str(&format!("- .{part}: {equal} equal"));
-        if !different.is_empty() {
-            text.push_str(&format!(", {} different or missing ({})", different.len(), different.join(", ")));
-        }
-        text.push('\n');
+    }
+    text.push_str(&format!("- {declarations} declarations compared\n{lines}"));
+    if !missing.is_empty() {
+        text.push_str(&format!("- no facts for {}\n", missing.join(", ")));
     }
     for problem in run.results.iter().filter(|result| result["problem"].is_string()) {
         let field = |name: &str| problem[name].as_str().unwrap_or_default();

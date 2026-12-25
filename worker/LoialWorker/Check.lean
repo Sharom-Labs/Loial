@@ -6,6 +6,7 @@ public import LoialWorker.Imports
 public import LoialWorker.Recording
 import Lean.Compiler.LCNF.EmitC
 import Lean.ExtraModUses
+import all Lean.ExtraModUses
 import Lean.Util.FoldConsts
 
 /-!
@@ -65,7 +66,7 @@ private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSynta
       processedSnap := .finished header {
         diagnostics := .empty
         metaSnap := .finished header { diagnostics, infoTree? := some tree }
-        result? := some { cmdState := state, firstCmdSnap := { stx? := none, task := commands } } } } }
+        result? := some { cmdState := state, firstCmdSnap := { stx? := none, cancelTk? := none, task := commands } } } } }
 
 /--
 The modules that a file used, in the way in which `lake shake` finds them: those of all constants in its declarations,
@@ -126,7 +127,8 @@ public def checkFile (worker : Worker) (request : CheckRequest) : IO (Worker × 
       worker := { worker with kept := kept.extract (kept.size - keptStatesLimit) }
   let env ← state.startFile setup imports
   let options ← Language.Lean.reparseOptions worker.settings.options
-  let messages := checkDeprecatedImports env imports options inputCtx header.startPos messages (headerStx? := header)
+  let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
+    (headerStx? := header)
   session.set (if request.record then some (Session.new request.recordings) else none)
   let snapshot ← startCommands inputCtx header parserState messages env options
   let snapshots := Language.toSnapshotTree snapshot
@@ -141,6 +143,7 @@ public def checkFile (worker : Worker) (request : CheckRequest) : IO (Worker × 
     "hasLeanOrder": $(report.hasLeanOrder),
     "resolveMilliseconds": $(report.resolveMilliseconds),
     "buildMilliseconds": $(report.buildMilliseconds),
+    "extensionProblem": $(report.extensionProblem),
     "replayed": $((recorded.blocks.filter (·.content matches .inl _)).size),
     "searched": $((recorded.blocks.filter (·.content matches .inr _)).size),
     "failedReplays": $(recorded.failedReplays),

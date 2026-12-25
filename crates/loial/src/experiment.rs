@@ -70,15 +70,29 @@ impl Configuration {
             directory,
         })
     }
+
+    /// A program that runs in the project with its paths and options.
+    pub fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(&self.directory);
+        command.env("LEAN_PATH", &self.lean_path);
+        command.env("LEAN_NUM_THREADS", self.threads.to_string());
+        if let Some(system_root) = self.lean.parent().and_then(Path::parent) {
+            command.env("LEAN_SYSROOT", system_root);
+        }
+        command.args(&self.arguments);
+        command
+    }
 }
 
 /// What a worker says about its work, copied into the results: how it made the state for the file, and how many blocks
 /// it replayed, couldn't replay, and searched.
-const WORKER_DETAILS: [&str; 7] = [
+const WORKER_DETAILS: [&str; 8] = [
     "addedModules",
     "hasLeanOrder",
     "resolveMilliseconds",
     "buildMilliseconds",
+    "extensionProblem",
     "replayed",
     "failedReplays",
     "searched",
@@ -221,19 +235,6 @@ impl Experiment<'_> {
         Ok((path, setup))
     }
 
-    fn command(&self, program: &Path) -> Command {
-        let configuration = self.configuration;
-        let mut command = Command::new(program);
-        command.current_dir(&configuration.directory);
-        command.env("LEAN_PATH", &configuration.lean_path);
-        command.env("LEAN_NUM_THREADS", configuration.threads.to_string());
-        if let Some(system_root) = configuration.lean.parent().and_then(Path::parent) {
-            command.env("LEAN_SYSROOT", system_root);
-        }
-        command.args(&configuration.arguments);
-        command
-    }
-
     /// Runs `lean` and writes what it cost, as a result of the given kind.
     fn run_lean(&mut self, step: &str, file: ModuleIndex, mut command: Command) -> Result<bool, String> {
         let messages_path = self.output_path(file, "messages")?;
@@ -261,7 +262,7 @@ impl Experiment<'_> {
     /// Runs `lean` with the arguments that Lake gives it, and with `saved_header` if there is one.
     fn check_standard(&mut self, file: ModuleIndex, saved_header: Option<&Path>) -> Result<bool, String> {
         let (setup, _) = self.write_setup(file)?;
-        let mut command = self.command(&self.configuration.lean);
+        let mut command = self.configuration.command(&self.configuration.lean);
         command.arg(&self.graph.modules[file].source);
         for (flag, extension) in [("-o", "olean"), ("-i", "ilean"), ("-c", "c")] {
             command.arg(flag).arg(self.output_path(file, extension)?);
@@ -289,7 +290,7 @@ impl Experiment<'_> {
             let header = self.output_path(first, "header.lean")?;
             write_file(&header, text.as_bytes())?;
             let saved = self.output_path(first, "header.saved")?;
-            let mut command = self.command(&self.configuration.lean);
+            let mut command = self.configuration.command(&self.configuration.lean);
             command.arg(&header).arg("--setup").arg(setup).arg("--json").arg("--incr-header-save").arg(&saved);
             let is_saved = self.run_lean("load", first, command)?;
             for file in files {
@@ -349,7 +350,7 @@ impl Experiment<'_> {
         let merged = self.output_path(group.files[0], "group.setup.json")?;
         write_file(&merged, merge_setups(&setups)?.to_string().as_bytes())?;
         let start = Instant::now();
-        let mut worker = Worker::start(self.command(&self.configuration.worker))?;
+        let mut worker = Worker::start(self.configuration.command(&self.configuration.worker))?;
         let request = json!({
             "command": "load",
             "setup": merged,
@@ -460,7 +461,7 @@ fn allows(sight: Visibility, in_statement: bool, in_running_code: bool) -> bool 
 }
 
 /// The field names are those of `Lean.Import`.
-fn import_to_json(import: &Import) -> Value {
+pub fn import_to_json(import: &Import) -> Value {
     json!({
         "module": import.module,
         "isExported": import.is_exported,
@@ -674,8 +675,7 @@ done
         steps(&project, "shared", Method::SharedSuperset, Recordings::Off);
         let text = report(&project.configuration.output, "standard", &["shared".into()]).unwrap();
         assert!(text.contains("shared"), "{text}");
-        // The fake worker writes no `.ilean` files for the two files that it checks completely.
-        assert!(text.contains(".olean: 4 equal"), "{text}");
-        assert!(text.contains(".ilean: 2 equal, 2 different or missing (First, Second)"), "{text}");
+        // `loial facts` hasn't run.
+        assert!(text.contains("no facts for Broken, First"), "{text}");
     }
 }
