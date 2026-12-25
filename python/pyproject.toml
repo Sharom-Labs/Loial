@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loial"
+version = "0.0.1a0"
+description = "A build tool for large Lean 4 projects (early development)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+keywords = ["lean", "lean4", "build", "theorem-proving"]
+classifiers = ["Development Status :: 1 - Planning", "Topic :: Software Development :: Build Tools"]
+
+[project.urls]
+Repository = "https://github.com/Sharom-Labs/Loial"
+
+[project.scripts]
+loial = "loial:main"
