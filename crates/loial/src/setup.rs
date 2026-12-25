@@ -8,6 +8,22 @@ pub fn read_setup(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|problem| format!("{}: {problem}", path.display()))
 }
 
+/// Adds the parts for `import all` to those that Lake lists for other imports.
+///
+/// The worker reads them to judge what initializers do. Without them, it doesn't know the code, and checks nothing in a
+/// process that several files share. They change nothing that a file sees.
+pub fn add_private_parts(setup: &mut Value) {
+    for files in setup["importArts"].as_object_mut().into_iter().flat_map(Map::values_mut) {
+        let Some(parts) = files[0].as_array_mut() else { continue };
+        if let [Value::String(first), Value::String(_)] = &parts[..] {
+            let private = format!("{first}.private");
+            if Path::new(&private).is_file() {
+                parts.push(private.into());
+            }
+        }
+    }
+}
+
 /// One setup for loading the imports of several modules at once.
 ///
 /// Fails if the modules need different options, plugins, or libraries: Lean has these once per process.
@@ -80,5 +96,22 @@ mod tests {
         assert!(merge_setups(&[one.clone(), two]).unwrap_err().contains("compiled files of B"));
         let other_options = setup(json!({}), json!({"autoImplicit": false}));
         assert!(merge_setups(&[one, other_options]).unwrap_err().contains("options"));
+    }
+
+    #[test]
+    fn private_parts_are_added_only_if_they_exist() {
+        let folder = std::env::temp_dir().join(format!("loial-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("b.olean.private"), "").unwrap();
+        let path = |name: &str| folder.join(name).display().to_string();
+        let parts = |name: &str| json!([[path(name), path(&format!("{name}.server"))], []]);
+        let mut found =
+            setup(json!({"B": parts("b.olean"), "C": parts("c.olean"), "D": [[path("b.olean")]]}), json!({}));
+        let before = found.clone();
+        add_private_parts(&mut found);
+        assert_eq!(found["importArts"]["B"][0][2], path("b.olean.private"));
+        assert_eq!(found["importArts"]["C"], before["importArts"]["C"]);
+        assert_eq!(found["importArts"]["D"], before["importArts"]["D"]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

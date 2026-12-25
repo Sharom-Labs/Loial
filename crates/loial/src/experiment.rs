@@ -8,7 +8,7 @@ use crate::jobs::{Jobs, VARIABLE};
 use crate::lake::{Trace, source_hash};
 use crate::module_graph::{ModuleGraph, ModuleIndex, relative_module_path};
 use crate::recordings::{Fingerprint, Kind, Recording, RecordingFile};
-use crate::setup::{merge_setups, read_setup};
+use crate::setup::{add_private_parts, merge_setups, read_setup};
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Worker};
 use serde_json::{Value, json};
@@ -283,7 +283,10 @@ impl Experiment<'_> {
 
     /// Files that a worker had when it failed are checked by `lean`, and a new worker goes on with the others.
     fn check_with_worker(&self, files: &[ModuleIndex]) -> Result<(), String> {
-        let setups = files.iter().map(|&file| Ok(self.write_setup(file)?.1)).collect::<Result<Vec<Value>, String>>()?;
+        let mut setups =
+            files.iter().map(|&file| Ok(self.write_setup(file)?.1)).collect::<Result<Vec<Value>, String>>()?;
+        setups.iter_mut().for_each(add_private_parts);
+        let mut refused = Vec::new();
         let mut waiting: VecDeque<Check> = files
             .iter()
             .zip(&setups)
@@ -320,9 +323,9 @@ impl Experiment<'_> {
                     let loading = worker.usage().processor_time;
                     let result = groups.iter_mut().try_for_each(|group| {
                         let mut group_waiting = VecDeque::from(std::mem::take(group));
-                        let result = self
-                            .prepare_group(&mut worker, &group_waiting)
-                            .and_then(|()| self.use_worker(&mut worker, &mut group_waiting, &mut running));
+                        let result = self.prepare_group(&mut worker, &group_waiting).and_then(|()| {
+                            self.use_worker(&mut worker, &mut group_waiting, &mut running, &mut refused)
+                        });
                         *group = group_waiting.into();
                         result
                     });
@@ -346,7 +349,7 @@ impl Experiment<'_> {
                 self.check_standard(check.file)?;
             }
         }
-        Ok(())
+        self.check_all_standard(refused)
     }
 
     /// Checks files until none is left. The worker has at most as many files at once as it has threads; their proofs
@@ -356,6 +359,7 @@ impl Experiment<'_> {
         worker: &mut Worker,
         waiting: &mut VecDeque<Check>,
         running: &mut Vec<Check>,
+        refused: &mut Vec<ModuleIndex>,
     ) -> Result<(), String> {
         loop {
             while running.len() < self.configuration.jobs.count()
@@ -378,7 +382,7 @@ impl Experiment<'_> {
                 // It could notice what other files have left in the process. So it gets a process of its own.
                 let module = self.name(check.file);
                 self.write_result(&json!({"step": "refused", "module": module, "problem": reason}))?;
-                self.check_standard(check.file)?;
+                refused.push(check.file);
                 continue;
             }
             // A file that has to be checked again is the next one.
