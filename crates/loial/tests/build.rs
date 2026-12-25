@@ -256,6 +256,24 @@ fn proofs_with_warnings_and_matches_are_replayed() {
     assert_eq!(moved[0]["message"].as_str().unwrap(), first.replace(":3:", ":5:"));
 }
 
+/// An importer that needs `Registers` only for its compiled code doesn't know the module of names in `Hidden` that aren't
+/// compiled, such as projections. That is no reason to think that the initializer may do anything.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn initializers_can_call_what_importers_dont_see() {
+    let project = Project::new("hidden");
+    project.write_module("Hidden", "module\n\npublic structure Flags where\n  quick : Bool\n");
+    let act = "def act (flags : Flags) : IO Unit := if flags.quick then pure () else throw (.userError \"slow\")";
+    project.write_module("Registers", &format!("module\n\nimport Small.Hidden\n\n{act}\n\ninitialize act ⟨true⟩\n"));
+    project.write_module("Uses", "module\n\nmeta import Small.Registers\n\ntheorem one : 1 = 1 := rfl\n");
+    // Each in a process of its own, because one that has checked `Registers` knows `Hidden` already.
+    assert_eq!(project.loial(&["Small/Registers.lean"]).0, 0);
+    let (code, answer) = project.loial(&["Small/Uses.lean"]);
+    assert_eq!((code, &answer["built"]), (0, &1.into()));
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    assert!(log.contains("Small.Uses") && !log.contains("\"refused\""), "{log}");
+}
+
 /// Everything above a file gets another key if a single byte differs.
 #[test]
 #[ignore = "needs Lean and a built worker"]

@@ -145,7 +145,9 @@ For our 3,617 files, with modules added to the best state that has nothing the f
 - **State that initializers create** can be changed by any code later, and the next file would see that. The worker
   doesn't try to notice each change. It judges what an initializer declares: if the type of the value can hold a
   reference, seen through definitions, structures, and the state of extensions, or if the initializer or a function
-  that it calls creates one, that is unknown state. A type or a function that isn't visible counts, too. A file that
+  that it calls creates one, that is unknown state. A type or a function that isn't visible counts, too.
+  Whether Lean knows a name's module depends on the other imports of a file, so such names are looked up in what the
+  initializer's own module imports. Otherwise harmless initializers look dangerous for some orders of files. A file that
   sees unknown state gets a process that no other file uses, before or after it. In a build, plain `lean` checks it.
 - **What was reviewed** doesn't count as unknown. The list (`reviewed` in `worker/LoialWorker/Initializers.lean`) has tables
   that only initializers write, and state of linters and interactive commands, which decides about messages but not about

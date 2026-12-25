@@ -745,7 +745,7 @@ private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (m
   let own ← modules.ownModules.get
   let (entries, names) := unsafe syntaxIn (← modules.get mod)
   let find? := texts.find? mod
-  let isOutside (name : Name) := (texts.moduleOf? name).any (!own.contains ·)
+  let isOutside (name : Name) := return (← texts.moduleOf? mod name).any (!own.contains ·)
   let (_, called, _) ← (names.forM (findCalled texts.env find? isOutside)).run ({}, none)
   let infos ← called.toArray.filterMapM find?
   let table : NameMap ConstantInfo := infos.foldl (init := {}) fun all info => all.insert info.name info
@@ -758,7 +758,7 @@ private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (m
   let mut outside : NameSet := {}
   for info in infos do
     for name in info.getUsedConstantsAsSet do
-      if let some other := texts.moduleOf? name then
+      if let some other ← texts.moduleOf? mod name then
         if !own.contains other && !isLeanModule other then
           outside := outside.insert other
   for other in outside.toArray.qsort (·.toString < ·.toString) do

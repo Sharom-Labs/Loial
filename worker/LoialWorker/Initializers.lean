@@ -251,11 +251,11 @@ public initialize unknownState : IO.Ref (NameMap (Array UnknownState)) ← IO.mk
 The functions of packages and the project that a function runs, and why it can create state, if so: it, or one of them, calls
 one of `creators`. A function whose text isn't visible counts, too.
 -/
-public partial def findCalled (env : Environment) (find? : Name → IO (Option ConstantInfo)) (isOfLean : Name → Bool)
+public partial def findCalled (env : Environment) (find? : Name → IO (Option ConstantInfo)) (isOfLean : Name → IO Bool)
     (function : Name) : StateT (NameSet × Option String) IO Unit := do
   if creators.contains function then
     modify fun (seen, _) => (seen, some s!"calls {function}")
-  if isOfLean function || (← get).1.contains function then
+  if (← get).1.contains function || (← isOfLean function) then
     return
   modify fun (seen, creates) => (seen.insert function, creates)
   let some info ← find? function | modify fun (seen, _) => (seen, some s!"uses {function}, whose text isn't visible")
@@ -292,24 +292,26 @@ public structure Texts where
   private read : IO.Ref (NameMap (NameMap ConstantInfo))
   /-- All of a module, if it can be read. -/
   private ownData : Name → IO (Option ModuleData)
+  /-- Modules of names that `env` doesn't know, by the module that uses them. -/
+  private found : IO.Ref (Std.HashMap (Name × Name) (Option Name))
 
 public def Texts.new (env : Environment) (ownData : Name → IO (Option ModuleData)) : IO Texts :=
   return {
     env := env.setExporting false
     imported := env.header.modules.foldl (init := {}) fun all mod => all.insert mod.module
-    read := ← IO.mkRef {}, ownData }
+    read := ← IO.mkRef {}, found := ← IO.mkRef {}, ownData }
 
-public partial def Texts.moduleOf? (texts : Texts) (name : Name) : Option Name :=
+private partial def Texts.visibleModuleOf? (texts : Texts) (name : Name) : Option Name :=
   if let some number := texts.env.getModuleIdxFor? name then
     some texts.env.header.modules[number]!.module
   else match name with
     | .anonymous => none
     -- Names that Lean makes, such as `f.match_1`, are in the module of `f`.
-    | .str parent _ => texts.moduleOf? parent
+    | .str parent _ => texts.visibleModuleOf? parent
     -- Importers don't see private names, but these contain their module: `_private.Module.0.f`.
     | .num parent _ =>
       let mod := parent.replacePrefix privateHeader .anonymous
-      if texts.imported.contains mod then some mod else texts.moduleOf? parent
+      if texts.imported.contains mod then some mod else texts.visibleModuleOf? parent
 
 public def Texts.constantsOf (texts : Texts) (mod : Name) : IO (NameMap ConstantInfo) := do
   if let some constants := (← texts.read.get).find? mod then
@@ -320,11 +322,35 @@ public def Texts.constantsOf (texts : Texts) (mod : Name) : IO (NameMap Constant
   texts.read.modify (·.insert mod constants)
   return constants
 
+/--
+The module of a name that `mod` uses. If a module was imported only for its compiled code, `env` doesn't know its names that
+aren't compiled, such as projections, and whether it was depends on the other imports of a file. So such names are looked up
+in what `mod` itself imports.
+-/
+public partial def Texts.moduleOf? (texts : Texts) (mod name : Name) : IO (Option Name) := do
+  if let some known := texts.visibleModuleOf? name then
+    return some known
+  if let some known := (← texts.found.get)[(mod, name)]? then
+    return known
+  let known ← search #[mod] 0 {}
+  texts.found.modify (·.insert (mod, name) known)
+  return known
+where
+  /-- Nearest imports first. -/
+  search (queue : Array Name) (next : Nat) (seen : NameSet) : IO (Option Name) := do
+    let some current := queue[next]? | return none
+    if seen.contains current then
+      return ← search queue (next + 1) seen
+    let some data ← texts.ownData current | search queue (next + 1) (seen.insert current)
+    if data.constNames.contains name then
+      return some current
+    search (queue ++ data.imports.map (·.module)) (next + 1) (seen.insert current)
+
 /-- The declaration that `mod` means by this name. -/
 public def Texts.find? (texts : Texts) (mod name : Name) : IO (Option ConstantInfo) := do
   if let some info := (← texts.constantsOf mod).find? name then
     return some info
-  match texts.moduleOf? name with
+  match ← texts.moduleOf? mod name with
   | some other => return ((← texts.constantsOf other).find? name).or (texts.env.find? name)
   | none => return texts.env.find? name
 
@@ -345,7 +371,8 @@ private def findUnknownState (env : Environment) (isNew : Name → Bool) (ownDat
     let own ← texts.constantsOf mod.module
     let find? (name : Name) := (own.find? name).or (env.find? name)
     let findText? := texts.find? mod.module
-    let isOfLean (name : Name) := !own.contains name && (texts.moduleOf? name).any isLeanModule
+    let isOfLean (name : Name) : IO Bool :=
+      if own.contains name then return false else return (← texts.moduleOf? mod.module name).any isLeanModule
     for (name, initializer) in entries do
       -- `initialize do ...` has only an action, and no value.
       let action := if initializer.isAnonymous then name else initializer
