@@ -7,7 +7,7 @@ use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
-use crate::plan::{Plan, Plans};
+use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::settings::Settings;
 use crate::usage::Usage;
@@ -285,6 +285,14 @@ impl Service {
     }
 
     fn check_target(&mut self, check: &mut Check, target: usize) -> Result<(), Problem> {
+        if self.running.is_none() {
+            // A new process has read none of these small files, and there are thousands of them.
+            let (plan, cache) = (&check.seen.plan, &self.cache);
+            let modules: Vec<usize> = (0..plan.modules.len()).collect();
+            in_parallel(&modules, check.request.settings.jobs.count(), |&module| {
+                plan.record(module, None, cache).and_then(|record| plan.locate(module, None, &record, cache)).is_some()
+            });
+        }
         for module in 0..check.seen.plan.modules.len() {
             if module != target {
                 self.resolve(check, module)?;

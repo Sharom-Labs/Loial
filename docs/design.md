@@ -580,7 +580,9 @@ and compares only the files' metadata. On a file with 4 declarations, one run ea
 After these requests, the worker had 0.46 GB of its own. A further 1.4 GB were Mathlib's compiled files, mapped into
 memory, which all processes share that use the same folder of packages.
 
-The first request after the start took 4.7 s and 10.6 s. One run of Lean over the whole file took 3.6 s and 17.1 s.
+The first request after the start took 8 to 13 s with this library. About 2 s of it are Loial reading records, and the
+worker needs the rest to load Mathlib. For the two files of the first table, it took 4.7 s
+and 10.6 s, and one run of Lean over the whole file took 3.6 s and 17.1 s.
 
 ## The experiment
 
