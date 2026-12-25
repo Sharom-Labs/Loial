@@ -188,7 +188,7 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let imports := setup.imports?.getD (headerToImports header)
   if (HeaderSyntax.isModule header) != worker.settings.isModule then
     throw <| IO.userError s!"{request.source} and this worker don't both use the module system"
-  worker.modules.addOrigins (request.origins?.getD #[])
+  worker.modules.addOrigins (areOwn := true) (request.origins?.getD #[])
   let (state, report) ← match ← makeState (wantsSyntaxPrint := true) worker.settings worker.modules
       (worker.shared ++ worker.kept) imports with
     | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })

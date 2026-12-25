@@ -80,15 +80,23 @@ public structure ReadModules where
   private sources : IO.Ref (Std.HashMap Name ModuleSource)
   /-- For modules that the driver knows, a hash of everything that they were made from. -/
   private origins : IO.Ref (Std.HashMap Name String)
+  /-- What `syntaxPrintOf` has found for modules of the project, with their origins. -/
+  private syntaxPrints : IO.Ref (Std.HashMap Name (String × Fingerprint))
+  /-- The modules of the project. The others belong to its dependencies. -/
+  private ownModules : IO.Ref NameSet
 
-public def ReadModules.addOrigins (modules : ReadModules) (origins : Array (String × String)) : BaseIO Unit :=
+public def ReadModules.addOrigins (modules : ReadModules) (origins : Array (String × String)) (areOwn : Bool) :
+    BaseIO Unit := do
+  if areOwn then
+    modules.ownModules.modify fun known => origins.foldl (init := known) (·.insert ·.1.toName)
   modules.origins.modify fun known => origins.foldl (init := known) fun known (name, origin) =>
     known.insert name.toName origin
 
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
   return {
     artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
-    sources := ← IO.mkRef {}, origins := ← IO.mkRef {} }
+    sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxPrints := ← IO.mkRef {}
+    ownModules := ← IO.mkRef {} }
 
 public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit := do
   -- A module can have another key now, or none.
@@ -687,25 +695,104 @@ public def resolve (settings : ImportSettings) (modules : ReadModules) (imports 
     placeOfId := placeOfId.set! id (position + 1)
   return { modules := wanted, facts, views := wanted.map viewOf, placeOfId, positions, initializing }
 
+private def ReadModules.originOf (modules : ReadModules) (mod : Name) : IO String := do
+  if let some origin := (← modules.origins.get)[mod]? then
+    return origin
+  let read ← modules.get mod
+  let mut content : UInt64 := 0
+  for (_, region) in read.parts ++ read.irParts do
+    content := mixHash content (hash (← IO.FS.readBinFile region.filePath))
+  let origin := toString content
+  modules.origins.modify (·.insert mod origin)
+  return origin
+
+/-- What a module adds to `syntaxExtensions`, and the declarations that this uses. -/
+private unsafe def syntaxIn (read : ReadModule) : Array String × Array Name := Id.run do
+  let mut texts := #[]
+  let mut names := #[]
+  for (data, _) in read.parts ++ read.irParts do
+    for (extension, entries) in data.entries do
+      if !syntaxExtensions.contains extension then
+        continue
+      for entry in entries do
+        if extension == Parser.parserExtension.ext.name then
+          let (place, entry) := placeOf (unsafeCast entry : ScopedEnvExtension.Entry Parser.ParserExtension.OLeanEntry)
+          match entry with
+          | .token token => texts := texts.push s!"{place} token {token}"
+          | .kind kind => texts := texts.push s!"{place} kind {kind}"
+          | .category category name behavior =>
+            texts := texts.push s!"{place} category {category} {name} {repr behavior}"
+          | .parser category name priority =>
+            texts := texts.push s!"{place} parser {category} {name} {priority}"
+            names := names.push name
+        else
+          let (place, entry) := placeOf (unsafeCast entry : ScopedEnvExtension.Entry KeyedDeclsAttribute.OLeanEntry)
+          texts := texts.push s!"{place} {extension} {entry.key} {entry.declName}"
+          names := names.push entry.declName
+  return (texts, names)
+where
+  /-- The namespace that has to be open. -/
+  placeOf {α : Type} : ScopedEnvExtension.Entry α → String × α
+    | .global entry => ("everywhere", entry)
+    | .scoped space entry => (s!"in {space}", entry)
+
 /--
-Stands for all syntax, macros, and elaborators that a file sees. What a macro does can depend on everything that its
-module was made from, so this takes the origins of whole modules, but only of those that have any syntax.
+Stands for the syntax, macros, and elaborators of a module of the project: what they are for, their code, and the code of all
+functions of the project that they call. Everything that the module was made from would be too much: then a change of any
+definition at the bottom of a project would make all recordings above useless.
 -/
-private def ReadModules.syntaxPrint (modules : ReadModules) (wanted : WantedModules) : IO Fingerprint := do
+private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (mod : Name) : IO Fingerprint := do
+  let own ← modules.ownModules.get
+  let (entries, names) := unsafe syntaxIn (← modules.get mod)
+  let find? := texts.find? mod
+  let isOutside (name : Name) := (texts.moduleOf? name).any (!own.contains ·)
+  let (_, called, _) ← (names.forM (findCalled texts.env find? isOutside)).run ({}, none)
+  let infos ← called.toArray.filterMapM find?
+  let table : NameMap ConstantInfo := infos.foldl (init := {}) fun all info => all.insert info.name info
+  let mut print := entries.foldl (init := default) fun print text => print.mix (fingerprintText text)
+  let infos := infos.qsort fun a b => a.name.toString < b.name.toString
+  let prints : FingerprintM Fingerprint := infos.foldlM (init := print) fun print info =>
+    return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
+  print := prints.run' {} |>.run fun name => (table.find? name).or (texts.env.find? name)
+  -- Functions of dependencies count with their whole modules.
+  let mut outside : NameSet := {}
+  for info in infos do
+    for name in info.getUsedConstantsAsSet do
+      if let some other := texts.moduleOf? name then
+        if !own.contains other && !isLeanModule other then
+          outside := outside.insert other
+  for other in outside.toArray.qsort (·.toString < ·.toString) do
+    print := print.mix (fingerprintText s!"{other} {← modules.originOf other}")
+  return print
+
+/--
+Stands for all syntax, macros, and elaborators that a file sees. Modules of dependencies count as a whole, because they
+rarely change.
+-/
+private def ReadModules.syntaxPrint (modules : ReadModules) (wanted : WantedModules) (env : Environment) :
+    IO Fingerprint := do
   let mut print := fingerprintText ""
+  let mut texts? : Option Texts := none
+  let own ← modules.ownModules.get
   for mod in wanted.modules, facts in wanted.facts do
-    if facts.definesSyntax then
-      let origin ← match (← modules.origins.get)[mod.module]? with
-        | some origin => pure origin
-        | none =>
-          let read ← modules.get mod.module
-          let mut content : UInt64 := 0
-          for (_, region) in read.parts ++ read.irParts do
-            content := mixHash content (hash (← IO.FS.readBinFile region.filePath))
-          let origin := toString content
-          modules.origins.modify (·.insert mod.module origin)
-          pure origin
+    if !facts.definesSyntax then
+      continue
+    let origin ← modules.originOf mod.module
+    if !own.contains mod.module then
       print := print.mix (fingerprintText s!"{mod.module} {origin}")
+      continue
+    let known := (← modules.syntaxPrints.get)[mod.module]?.filter (·.1 == origin)
+    let found ← match known with
+      | some (_, found) => pure found
+      | none =>
+        let texts ← match texts? with
+          | some texts => pure texts
+          | none => Texts.new env fun name => return (← modules.get name).parts.back?.map (·.1)
+        texts? := some texts
+        let found ← modules.syntaxPrintOf texts mod.module
+        modules.syntaxPrints.modify (·.insert mod.module (origin, found))
+        pure found
+    print := print.mix (fingerprintText mod.module.toString) |>.mix found
   return print
 
 /-- Why a file with these imports can't be checked in this process, if so. -/
@@ -843,7 +930,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     | none => pure (← stateOf false settings modules imports wanted.modules wanted.facts, wanted.modules.size, 0)
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
-    syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted else pure default
+    syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted state.env else pure default
     resolveMilliseconds := resolvedAt - start
     buildMilliseconds := (← IO.monoMsNow) - resolvedAt })
 

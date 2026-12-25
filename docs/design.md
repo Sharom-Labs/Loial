@@ -369,9 +369,17 @@ order in the file.
   The names of hypotheses count, because tactics can refer to them.
 - **The tactic** counts by its words and symbols, without spaces and comments, by what the names in it stand for today,
   with their statements, and by the options.
-- **The syntax** that is active: a fingerprint of the files of all imports that define syntax, macros, or elaborators, and of
-  the text above in the same file, without theorems. The same words can mean something else after a new macro. Comments
-  above count, too, because telling them from the content of strings would need Lean's parser.
+- **The syntax** that is active: a fingerprint of the syntax, macros, and elaborators of all imports, and of the text above in
+  the same file, without theorems. The same words can mean something else after a new macro. For a module of the project,
+  that is what its entries are for, their code, and the code of all functions of the project that they call. For a module
+  of a dependency, it is everything that the module was made from, because these rarely change. Comments above count, too,
+  because telling them from the content of strings would need Lean's parser.
+  At first, modules of the project counted as a whole, too. Then one changed definition at the bottom of our library made
+  nearly all recordings useless: every file above was searched again. The finer fingerprint doesn't see what an elaborator
+  reads from tables, such as lists of theorems with an attribute, or how a name in a macro's result is understood.
+  That is a question of speed and of honest reporting, not of correctness. The statement is always elaborated anew, and
+  the kernel checks the recorded proof against exactly this goal in the current environment. Only then does it count. So
+  what the fingerprint misses can only leave a text that no longer proves its theorem by itself, and `--fresh` finds that.
 - A recording of the same declaration is tried first. One from another declaration can be used, too: its goal and text
   are the same, and the proof is checked in its new place.
 

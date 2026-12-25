@@ -248,10 +248,10 @@ public instance : ToString UnknownState where
 public initialize unknownState : IO.Ref (NameMap (Array UnknownState)) ← IO.mkRef {}
 
 /--
-The functions of packages and the project that a function runs, or `none` if it can create state: it, or one of them, calls
+The functions of packages and the project that a function runs, and why it can create state, if so: it, or one of them, calls
 one of `creators`. A function whose text isn't visible counts, too.
 -/
-private partial def findCalled (env : Environment) (find? : Name → IO (Option ConstantInfo)) (isOfLean : Name → Bool)
+public partial def findCalled (env : Environment) (find? : Name → IO (Option ConstantInfo)) (isOfLean : Name → Bool)
     (function : Name) : StateT (NameSet × Option String) IO Unit := do
   if creators.contains function then
     modify fun (seen, _) => (seen, some s!"calls {function}")
@@ -285,46 +285,67 @@ private def printOf (find? : Name → Option ConstantInfo) (own : NameMap Consta
     return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
   (prints.run' {} |>.run find?).text
 
+/-- Finds declarations with everything in them, also what importers don't see. -/
+public structure Texts where
+  public env : Environment
+  private imported : NameSet
+  private read : IO.Ref (NameMap (NameMap ConstantInfo))
+  /-- All of a module, if it can be read. -/
+  private ownData : Name → IO (Option ModuleData)
+
+public def Texts.new (env : Environment) (ownData : Name → IO (Option ModuleData)) : IO Texts :=
+  return {
+    env := env.setExporting false
+    imported := env.header.modules.foldl (init := {}) fun all mod => all.insert mod.module
+    read := ← IO.mkRef {}, ownData }
+
+public partial def Texts.moduleOf? (texts : Texts) (name : Name) : Option Name :=
+  if let some number := texts.env.getModuleIdxFor? name then
+    some texts.env.header.modules[number]!.module
+  else match name with
+    | .anonymous => none
+    -- Names that Lean makes, such as `f.match_1`, are in the module of `f`.
+    | .str parent _ => texts.moduleOf? parent
+    -- Importers don't see private names, but these contain their module: `_private.Module.0.f`.
+    | .num parent _ =>
+      let mod := parent.replacePrefix privateHeader .anonymous
+      if texts.imported.contains mod then some mod else texts.moduleOf? parent
+
+public def Texts.constantsOf (texts : Texts) (mod : Name) : IO (NameMap ConstantInfo) := do
+  if let some constants := (← texts.read.get).find? mod then
+    return constants
+  let constants := match ← texts.ownData mod with
+    | some data => data.constants.foldl (init := {}) fun all info => all.insert info.name info
+    | none => {}
+  texts.read.modify (·.insert mod constants)
+  return constants
+
+/-- The declaration that `mod` means by this name. -/
+public def Texts.find? (texts : Texts) (mod name : Name) : IO (Option ConstantInfo) := do
+  if let some info := (← texts.constantsOf mod).find? name then
+    return some info
+  match texts.moduleOf? name with
+  | some other => return ((← texts.constantsOf other).find? name).or (texts.env.find? name)
+  | none => return texts.env.find? name
+
+public def isLeanModule (mod : Name) : Bool :=
+  [`Init, `Std, `Lean, `Lake].contains mod.getRoot
+
 /-- `ownData` has everything in a module, also what importers don't see. -/
 private def findUnknownState (env : Environment) (isNew : Name → Bool) (ownData : Name → IO (Option ModuleData)) :
     IO Unit := do
-  let env := env.setExporting false
-  let isLeanModule (mod : Name) := [`Init, `Std, `Lean, `Lake].contains mod.getRoot
-  let imported := env.header.modules.foldl (init := ({} : NameSet)) fun all mod => all.insert mod.module
-  let rec moduleOf? (name : Name) : Option Name :=
-    if let some number := env.getModuleIdxFor? name then
-      some env.header.modules[number]!.module
-    else match name with
-      | .anonymous => none
-      -- Names that Lean makes, such as `f.match_1`, are in the module of `f`.
-      | .str parent _ => moduleOf? parent
-      -- Importers don't see private names, but these contain their module: `_private.Module.0.f`.
-      | .num parent _ =>
-        let mod := parent.replacePrefix privateHeader .anonymous
-        if imported.contains mod then some mod else moduleOf? parent
-  let read : IO.Ref (NameMap (NameMap ConstantInfo)) ← IO.mkRef {}
-  let constantsOf (mod : Name) : IO (NameMap ConstantInfo) := do
-    if let some constants := (← read.get).find? mod then
-      return constants
-    let constants := match ← ownData mod with
-      | some data => data.constants.foldl (init := {}) fun all info => all.insert info.name info
-      | none => {}
-    read.modify (·.insert mod constants)
-    return constants
+  let texts ← Texts.new env ownData
+  let env := texts.env
   for mod in env.header.modules, number in 0...* do
     if !isNew mod.module || isLeanModule mod.module then
       continue
     let entries := regularInitAttr.ext.getModuleEntries env number ++ regularInitAttr.ext.getModuleIREntries env number
     if entries.isEmpty then
       continue
-    let own ← constantsOf mod.module
+    let own ← texts.constantsOf mod.module
     let find? (name : Name) := (own.find? name).or (env.find? name)
-    let findText? (name : Name) : IO (Option ConstantInfo) := do
-      match own.find? name, moduleOf? name with
-      | some info, _ => return some info
-      | none, some other => return ((← constantsOf other).find? name).or (env.find? name)
-      | none, none => return env.find? name
-    let isOfLean (name : Name) := !own.contains name && (moduleOf? name).any isLeanModule
+    let findText? := texts.find? mod.module
+    let isOfLean (name : Name) := !own.contains name && (texts.moduleOf? name).any isLeanModule
     for (name, initializer) in entries do
       -- `initialize do ...` has only an action, and no value.
       let action := if initializer.isAnonymous then name else initializer

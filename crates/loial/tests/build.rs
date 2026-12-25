@@ -162,6 +162,55 @@ fn lake_accepts_the_result() {
     assert!(project.lake_agrees());
 }
 
+/// A tactic's words mean the same as before if no code of a macro has changed, whatever else has.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn recordings_survive_changes_below_a_macro() {
+    let project = Project::new("macros");
+    let helper = |tactic: &str| {
+        format!("import Small.Base\ndef closing : Lean.MacroM (Lean.TSyntax `tactic) := `(tactic| {tactic})\n")
+    };
+    project.write_module("Helper", &helper("omega"));
+    project.write_module("Tactics", "import Small.Helper\nmacro \"finish\" : tactic => closing\n");
+    project.write_module("User", "import Small.Tactics\ntheorem user (a b : Nat) (h : a < b) : a ≤ b := by finish\n");
+    assert_eq!(project.loial(&[]).0, 0);
+    let user = ["Small/User.lean"];
+    // Everything above `Base` is checked again, with the recordings.
+    project.write_module("Base", &BASE.replace("two : Nat := 2", "two : Nat := 5\n\ndef more : Nat := 1"));
+    let (code, answer) = project.loial(&user);
+    assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &4.into(), &1.into()));
+    // The macro is the same, but not a function that it calls.
+    project.write_module("Helper", &helper("first | omega | rfl"));
+    let (code, answer) = project.loial(&user);
+    assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &3.into(), &0.into()));
+    project.write_module("Helper", &helper("exact nothing"));
+    let (code, answer) = project.loial(&user);
+    assert_eq!((code, names(&answer["unfinished"])), (1, vec!["Small.User"]));
+}
+
+/// The recorded proof uses a theorem that has another name now. Only a search finds that one.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_failed_replay_becomes_a_search() {
+    let project = Project::new("fallback");
+    let base = |name: &str| {
+        let theorem = format!("@[simp] theorem {name} (n : Nat) : twice n = n + n := Nat.two_mul n");
+        format!("def twice (n : Nat) : Nat := 2 * n\n{theorem}\n")
+    };
+    project.write_module("Base", &base("first"));
+    let statement = "theorem middle (n : Nat) : twice n = n + n";
+    project.write_module("Middle", &format!("import Small.Base\n{statement} := by simp\n"));
+    let middle = ["Small/Middle.lean"];
+    assert_eq!(project.loial(&middle).0, 0);
+    project.write_module("Base", &base("second"));
+    let (code, answer) = project.loial(&middle);
+    assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &0.into()));
+    // The new recording counts from then on.
+    project.write_module("Base", &format!("{}def six : Nat := 6\n", base("second")));
+    let (code, answer) = project.loial(&middle);
+    assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
+}
+
 /// Everything above a file gets another key if a single byte differs.
 #[test]
 #[ignore = "needs Lean and a built worker"]
