@@ -526,6 +526,8 @@ about the crate replaces the comparison with a clean build.
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.
 
 - **One resident process per project folder**, started by the first request. It ends after ten idle minutes.
+- **Initializers.** Lean runs those of a module once in a process. So a worker that has imported a module with initializers
+  isn't used for another version of it.
 - **The edited declaration comes first.** Commands before the edit are kept with their results, as in an editor. Its
   answer comes as soon as it has one, with the time that it took itself and the time that Loial added.
 - **The rest of the file** is elaborated again, with the proofs of unchanged theorems from the last version.
@@ -583,6 +585,44 @@ memory, which all processes share that use the same folder of packages.
 The first request after the start took 8 to 13 s with this library. About 2 s of it are Loial reading records, and the
 worker needs the rest to load Mathlib. For the two files of the first table, it took 4.7 s
 and 10.6 s, and one run of Lean over the whole file took 3.6 s and 17.1 s.
+
+## Building chosen files
+
+`loial build FILE` and `loial build --since COMMIT` go through the same resident process, which has a second worker for them.
+That worker keeps Mathlib and the states of the last files, so a changed proof costs little more than running that file
+again with its other proofs replayed. A build of everything, or one with `--importers`, runs on its own: it can need all the
+memory that a build may have.
+
+**What is kept** is only a matter of speed. Each request compares the metadata of all sources and records with those from
+the last time, reads what has changed, and computes Lake's hashes from that. The worker names each module of the project
+together with its version: a hash of what it was made from, and one of its files. If either changes, whoever has built it,
+the module is read again, and states that contain another version aren't used.
+
+**The worker is replaced** if anything changes that is fixed when it starts: its own program, the version of Lean, the
+lakefile, the manifest, the options, the number of cores, or a compiled file of a package that it has read. It is also
+replaced for a file that it refuses, for example because a module with an initializer has another version now, and after a
+request that nobody waits for anymore.
+
+**Memory.** While nothing runs, the two workers of a folder together have no more than `megabytes` (2,000 by default), not
+counting mapped files. Otherwise, one of them is ended.
+
+**Many files.** A kept worker is used only if few files are left. For more, a new one with a plan for all of them is better.
+
+One changed proof in our library, with the same single file asked from both tools, on a busy laptop. Loial had 3 threads.
+Lake's times are one run each, without the time that it waited for a free slot, and one of them shows how much they vary:
+
+| File | Lake, whole command | Loial, first change | Loial, later changes | Loial's own part |
+|---|--:|--:|--:|--:|
+| small leaf, 4 declarations | not measured | 4.5 s | 1.1 to 1.2 s | 0.2 s |
+| large leaf, 6 recorded blocks | 15.2 s | 22.7 s | 4.8 to 5.2 s | 0.2 to 0.3 s |
+| near the bottom, 19 blocks | 6.5 s and 21.0 s | 4.3 s | 1.2 to 1.3 s | 0.2 s |
+
+The first change includes loading Mathlib and searching all proofs of the file, because there were no recordings yet. In the
+large leaf, the changed proof alone took 3.4 to 3.7 s.
+
+A test sends 20 requests to one process, with changed proofs, changed definitions below, and errors, and compares the files
+with Lake's each time. After `--fresh`, all parts are equal. After a replay, the public part is, so importers aren't built
+again. The private part isn't: it has the recorded proofs, and Lean makes no helpers for them.
 
 ## The experiment
 

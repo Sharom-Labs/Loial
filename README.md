@@ -65,7 +65,8 @@ build-since REF: setup-loial
 and writes compiled files where Lake expects them, so `lake build` goes on from there. Downloaded packages have to be there
 already: `lake exe cache get` gets Mathlib.
 
-- `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import.
+- `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import. The process stays for
+  ten minutes, so the next request needn't load anything again. `loial stop` ends it.
 - A file with an error stops only what depends on it. The next run goes on with what isn't finished.
 - Exit code 0 means finished, 1 rejected by Lean or resting on `sorry` or an additional axiom, and 2 not checked.
 - `--fresh` replays no recorded proofs.
