@@ -66,6 +66,39 @@ const OLD: &str = "import Small.Base
 theorem old (a b : Nat) (h : a < b) (unused : a = a) : a ≤ b := by omega
 ";
 
+/// Proofs for which Lean makes helpers of its own.
+const MANY_PROOFS: &str = "module
+
+public import Small.Base
+
+public section
+
+theorem plain (a b : Nat) (h : a < b) : a ≤ b := by omega
+
+theorem Space.cases (n : Nat) : n = 0 ∨ 0 < n := by
+  exact match n with
+    | 0 => .inl rfl
+    | n + 1 => .inr (Nat.succ_pos n)
+
+theorem Other.unfolds (g : Nat → Nat) (n : Nat) : g (before (n + 1)) = g n := by rw [before]
+
+theorem Third.simplifies (a b : Nat) : a + 0 = a ∧ b * 1 = b := by simp
+
+theorem Fourth.decides : ∀ a : Fin 4, a.val < 4 := by decide
+
+private theorem Fifth.hidden (a b c : Nat) (h : a < b) : a + c < b + c := by
+  have first : c ≤ c := by omega
+  induction c with
+  | zero => simpa using h
+  | succ c step => omega
+
+def Sixth.uses (n : Nat) (h : 0 < n) : Fin n := ⟨0, by omega⟩
+
+theorem Seventh.last (n : Nat) (h : 0 < n) : (Sixth.uses n h).val = 0 := by
+  obtain ⟨m, rfl⟩ : ∃ m, n = m + 1 := ⟨n - 1, by omega⟩
+  grind [Sixth.uses]
+";
+
 struct Project {
     folder: PathBuf,
 }
@@ -396,6 +429,25 @@ fn files_of_versions_with_a_mistake_dont_count() {
     std::fs::write(&notes, old.to_string()).unwrap();
     assert_eq!(project.loial(&["Small/Leaf.lean"]).1["built"], 1);
     assert_eq!(project.loial(&["Small/Leaf.lean"]).1["built"], 0);
+}
+
+/// What importers see after a replay is what they saw before, so they aren't built again.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_replay_leaves_the_public_part_as_it_was() {
+    let project = Project::new("public");
+    let base = "module\n\npublic section\n\n@[expose] def before : Nat → Nat\n  | 0 => 7\n  | n + 1 => n\n";
+    project.write_module("Base", base);
+    project.write_module("Middle", MANY_PROOFS);
+    let read = || std::fs::read(project.folder.join(".lake/build/lib/lean/Small/Middle.olean")).unwrap();
+    assert_eq!(project.loial(&["Small/Middle.lean"]).0, 0);
+    let first = read();
+    project.write_module("Base", &format!("{base}\ndef six : Nat := 6\n"));
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["built"], answer["replayed"].as_u64().unwrap() > 3), (0, &2.into(), true));
+    let second = read();
+    // Only the private part differs, because Lean makes no helpers for a finished proof.
+    assert!(first == second);
 }
 
 /// Everything above a file gets another key if a single byte differs.

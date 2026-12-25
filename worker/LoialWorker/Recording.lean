@@ -198,16 +198,24 @@ private structure BlockMessage where
 private structure Effects where
   uses : Array ModuleUse
   messages : Array BlockMessage
+  /--
+  Theorems such as `f.eq_1` that Lean has derived because a tactic asked for them. Importers see them, also if the proof
+  doesn't need them, so a replay has to derive them, too.
+  -/
+  derived : Array Json
   deriving ToJson, FromJson
 
-/-- Without messages, only the module uses are written. -/
-private def Effects.toText (effects : Effects) : String :=
-  (if effects.messages.isEmpty then toJson effects.uses else toJson effects).compress
+/-- The parts of a name. As one text, names with numbers couldn't be read again. -/
+private def nameToJson : Name → Json
+  | .anonymous => .arr #[]
+  | .str parent text => (nameToJson parent).getArr?.toOption.elim .null fun parts => .arr (parts.push text)
+  | .num parent number => (nameToJson parent).getArr?.toOption.elim .null fun parts => .arr (parts.push number)
 
-private def Effects.ofText (text : String) : Except String Effects := do
-  match ← Json.parse text with
-  | .arr uses => return { uses := ← fromJson? (.arr uses), messages := #[] }
-  | object => fromJson? object
+private def nameOfJson (parts : Json) : Except String Name := do
+  (← parts.getArr?).foldlM (init := .anonymous) fun name part =>
+    match part with
+    | .str text => return .str name text
+    | part => return .num name (← part.getNat?)
 
 /-- The messages from a number on, or `none` if one can't be printed again: errors, and those of other files. -/
 private def newMessages (stx : Syntax) (first : Nat) : CoreM (Option (Array BlockMessage)) := do
@@ -299,10 +307,14 @@ private def extensionsOfMatches : List Name :=
 private def isDetail (env : Environment) (name : Name) : Bool :=
   (privateToUserName name).isInternalDetail || isReservedName env name
 
+/-- The declarations that a block has added, from the first to the last. -/
+private def addedNames (before after : Environment) : List Name :=
+  let (old, new) := (before.asyncConstsMap.private, after.asyncConstsMap.private)
+  (new.revList.take (new.size - old.size)).reverse.map (·.constInfo.name)
+
 /-- Whether everything that a block has added is a detail. Later declarations could mean the others. -/
 private def addsOnlyDetails (before after : Environment) : Bool :=
-  let (old, new) := (before.asyncConstsMap.private, after.asyncConstsMap.private)
-  (new.revList.take (new.size - old.size)).all (isDetail after ·.constInfo.name)
+  (addedNames before after).all (isDetail after ·)
 
 /-- The same for what a block says about unfolding definitions. -/
 private def unfoldsOnlyDetails (before after : Environment) : Bool :=
@@ -342,15 +354,16 @@ private def changedExtensions (before after : Environment) : IO (Array Name) := 
 
 private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
   let [effects, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
-  let .ok { uses, messages } := Effects.ofText effects
-    | return .error "not replayed: the recording is broken"
+  let effects : Except String Effects := Json.parse effects >>= fromJson?
+  let .ok { uses, messages, derived } := effects
+    | return .error "not replayed: recorded by an earlier version"
+  let .ok derived := derived.mapM nameOfJson | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
-  -- Theorems such as `f.eq_1` exist only when a tactic has asked for them.
-  for name in proof.getUsedConstants do
+  for name in derived ++ proof.getUsedConstants do
     if !(← getEnv).contains name && isReservedName (← getEnv) name then
       try executeReservedNameAction name catch _ => pure ()
   let env ← getEnv
-  if !proof.getUsedConstants.all (env.contains ·) then
+  if !(derived ++ proof.getUsedConstants).all (env.contains ·) then
     return .error "not replayed: something that the proof uses is gone"
   if hasAdditionalAxiom env proof then
     return .error "not replayed: the proof uses an additional axiom"
@@ -382,7 +395,9 @@ private def record (goal : MVarId) (locals : Array Expr) (before : Environment) 
   let old := usedModules before
   let uses := (usedModules (← getEnv)).toList.toArray.filter (!old.contains ·)
   let uses := uses.map fun use => { use with : ModuleUse }
-  return (← proofToText proof |> pure).map ({ uses, messages : Effects }.toText ++ "\n" ++ ·)
+  let derived := (addedNames before (← getEnv)).toArray.filter (isReservedName (← getEnv) ·)
+  let effects : Effects := { uses, messages, derived := derived.map nameToJson }
+  return (← proofToText proof |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
 
 /--
 The fingerprint of a block: its text, what is above it, what the names in it stand for, and the options. If the text would mean something
