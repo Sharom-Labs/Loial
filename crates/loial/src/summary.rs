@@ -1,0 +1,84 @@
+//! What `loial build` says in the end.
+
+use crate::build::{Summary, Unfinished};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// How many errors of a file, files, and lines of an error are shown. `--json` has all of them.
+const ERRORS: usize = 3;
+const FILES: usize = 20;
+const LINES: usize = 12;
+
+pub fn summary_to_json(summary: &Summary) -> String {
+    let unfinished = summary.unfinished.iter().map(|file| {
+        json!({
+            "module": file.module,
+            "file": file.file,
+            "status": if file.reason.is_some() { "not checked" } else { "rejected" },
+            "reason": file.reason,
+            "messages": file.messages,
+        })
+    });
+    let result = json!({
+        "ok": summary.exit_code() == 0,
+        "files": summary.files,
+        "finishedBefore": summary.finished_before,
+        "built": summary.built,
+        "unfinished": unfinished.collect::<Vec<_>>(),
+        "waiting": summary.waiting,
+        "warnings": summary.warnings,
+        "elapsedMilliseconds": summary.elapsed.as_millis() as u64,
+        "processorMilliseconds": summary.processor_time.as_millis() as u64,
+        "peakPrivateMegabytes": summary.peak_private_bytes >> 20,
+        "workers": summary.workers,
+        "checkedByLean": summary.checked_by_lean,
+    });
+    result.to_string()
+}
+
+pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
+    let mut lines = Vec::new();
+    for file in summary.unfinished.iter().take(FILES) {
+        describe(file, here, &mut lines);
+    }
+    let hidden = summary.unfinished.len().saturating_sub(FILES);
+    if hidden > 0 {
+        lines.push(format!("{hidden} more files failed; --json lists them"));
+    }
+    if let Some(first) = summary.waiting.first() {
+        lines.push(format!("{} files wait for these, such as {first}", summary.waiting.len()));
+    }
+    let failed = summary.unfinished.len();
+    let state = if failed == 0 { "finished".to_string() } else { format!("{failed} failed") };
+    let warnings = if summary.warnings == 0 { String::new() } else { format!(", {} warnings", summary.warnings) };
+    lines.push(format!(
+        "{state}: {} files, {} built, {} up to date{warnings}; {:.1} s, {:.1} s of processor time, {:.1} GB",
+        summary.files,
+        summary.built,
+        summary.finished_before,
+        summary.elapsed.as_secs_f64(),
+        summary.processor_time.as_secs_f64(),
+        summary.peak_private_bytes as f64 / 1e9,
+    ));
+    lines.join("\n")
+}
+
+fn describe(file: &Unfinished, here: &Path, lines: &mut Vec<String>) {
+    let path = file.file.strip_prefix(here).unwrap_or(&file.file).display();
+    if let Some(reason) = &file.reason {
+        lines.push(format!("{path}: {reason}"));
+        return;
+    }
+    let errors: Vec<&Value> = file.messages.iter().filter(|message| message["severity"] == "error").collect();
+    for error in errors.iter().take(ERRORS) {
+        let (line, column) = (&error["pos"]["line"], &error["pos"]["column"]);
+        let text: Vec<&str> = error["data"].as_str().unwrap_or_default().trim().lines().collect();
+        lines.push(format!("{path}:{line}:{column}: {}", text[..text.len().min(LINES)].join("\n")));
+        if text.len() > LINES {
+            lines.push(format!("  ({} more lines)", text.len() - LINES));
+        }
+    }
+    if errors.len() > ERRORS {
+        lines.push(format!("{path}: {} more errors", errors.len() - ERRORS));
+    }
+}

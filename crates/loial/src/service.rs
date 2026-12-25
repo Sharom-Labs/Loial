@@ -578,7 +578,9 @@ impl Service {
         let is_module = check.project.sources[module].header.is_module;
         let jobs = settings.jobs.count();
         let packages = package_folders(&self.root, &manifest);
-        let stamps: Vec<_> = packages.iter().chain([&settings.worker]).map(|path| stamp(path)).collect();
+        let asker = std::cell::RefCell::new(&mut *check.asker);
+        let worker = settings.worker(&self.root, &|line| asker.borrow_mut().say(line))?;
+        let stamps: Vec<_> = packages.iter().chain([&worker]).map(|path| stamp(path)).collect();
         let arguments = &settings.arguments;
         let key = json!([toolchain, manifest, setup, is_module, jobs, arguments, format!("{stamps:?}")]).to_string();
         if self.running.as_ref().is_some_and(|running| running.key == key) {
@@ -587,14 +589,7 @@ impl Service {
         self.stop_worker();
         check.asker.say(&format!("starting a worker for up to {jobs} cores"));
         let system_root = self.find_system_root(&toolchain)?;
-        let mut command = match settings.run_with.split_first() {
-            Some((program, arguments)) => {
-                let mut command = Command::new(program);
-                command.args(arguments).arg(&settings.worker);
-                command
-            }
-            None => Command::new(&settings.worker),
-        };
+        let mut command = settings.command(&worker);
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);
         command.env("LEAN_SYSROOT", &system_root).env("LEAN_NUM_THREADS", jobs.to_string());

@@ -1,0 +1,197 @@
+//! `loial build` in a small project, from the command line. Lake has to agree each time.
+//!
+//! This needs a built worker, and `lean` and `lake` on the path: `cargo test --test build -- --ignored`.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BASE: &str = "module
+
+public section
+
+def two : Nat := 2
+
+@[expose] def three : Nat := 3
+";
+
+const MIDDLE: &str = "module
+
+public import Small.Base
+
+public section
+
+theorem three_eq : three = 3 := by rfl
+";
+
+const LEAF: &str = "module
+
+import Small.Middle
+
+theorem uses : three + 0 = 3 := by
+  rw [Nat.add_zero]
+  exact three_eq
+";
+
+/// Without the module system.
+const OLD: &str = "import Small.Base
+
+/-- Unused, so that there is a warning. -/
+theorem old (a b : Nat) (h : a < b) (unused : a = a) : a ≤ b := by omega
+";
+
+struct Project {
+    folder: PathBuf,
+}
+
+impl Project {
+    fn new(name: &str) -> Project {
+        let folder = std::env::temp_dir().join(format!("loial-build-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("Small")).unwrap();
+        let project = Project { folder: folder.canonicalize().unwrap() };
+        let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+        let toolchain = std::fs::read_to_string(worker_folder.join("lean-toolchain")).unwrap();
+        project.write("lean-toolchain", &toolchain);
+        let library =
+            "[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\nweakLeanArgs = [\"-DmaxHeartbeats=300000\"]\n";
+        let options = "[leanOptions]\nautoImplicit = false\nweak.linter.unusedVariables = true\n";
+        let head = "name = \"small\"\nversion = \"0.2.0\"\ndefaultTargets = [\"Small\"]\n";
+        project.write("lakefile.toml", &format!("{head}{options}{library}"));
+        project.write(".gitignore", ".lake\n");
+        let settings = format!("{{\"worker\": {:?}}}", worker_folder.join(".lake/build/bin/loial-worker"));
+        std::fs::write(project.settings(), settings).unwrap();
+        for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Old", OLD)] {
+            project.write_module(file, text);
+        }
+        project
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.folder.with_extension("settings.json")
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.folder.join(name), text).unwrap();
+    }
+
+    fn write_module(&self, name: &str, text: &str) {
+        self.write(&format!("Small/{name}.lean"), text);
+    }
+
+    fn run(&self, program: &str, arguments: &[&str]) -> Output {
+        let mut command = Command::new(program);
+        // Another cache could answer for Lake.
+        command.env("LAKE_CACHE_DIR", self.folder.join(".lake/artifacts")).env_remove("LAKE_ARTIFACT_CACHE");
+        command.env("LOIAL_SETTINGS", self.settings()).args(arguments).current_dir(&self.folder).output().unwrap()
+    }
+
+    fn loial(&self, arguments: &[&str]) -> (i32, Value) {
+        let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "-j", "2", "--json"], arguments].concat());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let answer = serde_json::from_str(&text).unwrap_or_default();
+        eprintln!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        (output.status.code().unwrap(), answer)
+    }
+
+    /// Whether Lake finds nothing to do.
+    fn lake_agrees(&self) -> bool {
+        let output = self.run("lake", &["build", "--no-build"]);
+        eprintln!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        output.status.success()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.folder);
+            let _ = std::fs::remove_file(self.settings());
+        }
+    }
+}
+
+fn names(list: &Value) -> Vec<&str> {
+    let name = |entry: &'_ Value| entry.as_str().or(entry["module"].as_str()).map(String::from);
+    let mut names: Vec<String> = list.as_array().unwrap().iter().filter_map(name).collect();
+    names.sort_unstable();
+    names.into_iter().map(|name| &*name.leak()).collect()
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn lake_accepts_the_result() {
+    let project = Project::new("lake");
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"], &answer["warnings"]), (0, &4.into(), &1.into()));
+    assert!(project.lake_agrees());
+    // Nothing is left to do for either.
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &0.into(), &4.into()));
+    // Loial goes on from what Lake has built.
+    project.write_module("Base", &format!("{BASE}\ndef four := 4\n"));
+    assert!(project.run("lake", &["build", "Small.Base"]).status.success());
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &3.into(), &1.into()));
+    assert!(project.lake_agrees());
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn errors_stop_only_what_depends_on_them() {
+    let project = Project::new("errors");
+    project.write_module("Middle", &MIDDLE.replace("= 3 := by rfl", "= 4 := by rfl"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!(code, 1);
+    assert_eq!(names(&answer["unfinished"]), ["Small.Middle"]);
+    assert_eq!(names(&answer["waiting"]), ["Small.Leaf"]);
+    assert_eq!(answer["built"], 2);
+    assert!(!project.lake_agrees());
+    project.write_module("Middle", MIDDLE);
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &2.into(), &2.into()));
+    assert!(project.lake_agrees());
+    // A comment changes nothing for importers.
+    project.write_module("Base", &BASE.replace("public section", "/- A comment. -/ public section"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["finishedBefore"]), (0, &(4 - answer["built"].as_u64().unwrap()).into()));
+    assert!(project.lake_agrees());
+    // Times say nothing, and a missing file is noticed.
+    project.write_module("Leaf", LEAF);
+    assert_eq!(project.loial(&[]).1["built"], 0);
+    std::fs::remove_file(project.folder.join(".lake/build/lib/lean/Small/Leaf.olean.private")).unwrap();
+    assert_eq!(project.loial(&[]).1["built"], 1);
+    // The options of the project count, too.
+    let lakefile = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &lakefile.replace("autoImplicit = false", "autoImplicit = true"));
+    assert_eq!(project.loial(&[]).1["built"], 4);
+    assert!(project.lake_agrees());
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn chosen_files_and_changes_since_a_commit() {
+    let project = Project::new("chosen");
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["built"]), (0, &2.into()));
+    let git = |arguments: &[&str]| {
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
+        assert!(project.run("git", &[&identity[..], arguments].concat()).status.success());
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "all"]);
+    let (code, answer) = project.loial(&["--since", "HEAD"]);
+    assert_eq!((code, &answer["files"]), (0, &0.into()));
+    project.write_module("Middle", &format!("{MIDDLE}\ntheorem more : 1 = 1 := rfl\n"));
+    project.write_module("New", "module\n\ntheorem new : 2 = 2 := rfl\n");
+    let (code, answer) = project.loial(&["--since", "HEAD"]);
+    assert_eq!((code, &answer["files"], &answer["built"]), (0, &3.into(), &2.into()));
+    let (code, answer) = project.loial(&["--since", "HEAD", "--importers"]);
+    assert_eq!((code, &answer["files"], &answer["built"]), (0, &4.into(), &1.into()));
+    // Problems with the request aren't results.
+    assert_eq!(project.loial(&["Small/Absent.lean"]).0, 2);
+    assert_eq!(project.loial(&["--since", "nonsense"]).0, 2);
+    project.write_module("New", "module\n\nimport Small.Bose\n");
+    assert_eq!(project.loial(&["Small/New.lean"]).0, 2);
+}

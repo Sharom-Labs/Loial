@@ -1,0 +1,315 @@
+//! What Lake knows about a project: its packages, their libraries, and the options of each.
+//!
+//! Lake is asked once, and its answer is kept until something changes that it depends on.
+
+use crate::lake::hash_of_text;
+use crate::module_graph::relative_module_path;
+use crate::project::{find_sources, module_name};
+use crate::settings::Settings;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Runs in Lean, with Lake's own code.
+const DESCRIBE: &str = include_str!("../lake/describe.lean");
+
+/// Files in a package's folder that decide what Lake says about it.
+const CONFIGURATION_FILES: [&str; 4] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"];
+
+/// Which modules belong to a library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Glob {
+    One(String),
+    /// `A.+`
+    Below(String),
+    /// `A.*`
+    From(String),
+}
+
+fn is_below(root: &str, module: &str) -> bool {
+    module.strip_prefix(root).is_some_and(|rest| rest.starts_with('.'))
+}
+
+impl Glob {
+    fn parse(text: &str) -> Glob {
+        match (text.strip_suffix(".+"), text.strip_suffix(".*")) {
+            (Some(root), _) => Glob::Below(root.into()),
+            (_, Some(root)) => Glob::From(root.into()),
+            _ => Glob::One(text.into()),
+        }
+    }
+
+    fn matches(&self, module: &str) -> bool {
+        match self {
+            Glob::One(name) => name == module,
+            Glob::Below(root) => is_below(root, module),
+            Glob::From(root) => root == module || is_below(root, module),
+        }
+    }
+}
+
+pub struct Library {
+    pub name: String,
+    /// The number of its package.
+    pub package: usize,
+    pub source: PathBuf,
+    roots: Vec<String>,
+    globs: Vec<Glob>,
+    /// Names, values, and how Lake writes the values on a command line, in Lake's order.
+    pub options: Vec<(String, Value, String)>,
+    pub arguments: Vec<String>,
+    /// These don't count for whether a file is out of date.
+    pub weak_arguments: Vec<String>,
+    pub platform_independent: Option<bool>,
+    /// Its files are loaded as machine code, so other files that import them need a linked library.
+    pub is_precompiled: bool,
+    /// It depends on something that isn't a Lean file.
+    pub has_targets: bool,
+}
+
+impl Library {
+    fn has(&self, module: &str) -> bool {
+        let is_chosen = |module: &str| self.globs.iter().any(|glob| glob.matches(module));
+        is_chosen(module) || self.roots.iter().any(|root| (root == module || is_below(root, module)) && is_chosen(root))
+    }
+
+    /// The modules that Lake builds for the library itself.
+    pub fn modules(&self) -> Vec<String> {
+        let mut modules = Vec::new();
+        for glob in &self.globs {
+            if let Glob::One(root) | Glob::From(root) = glob {
+                modules.push(root.clone());
+            }
+            if let Glob::Below(root) | Glob::From(root) = glob {
+                let folder = relative_module_path(root, "lean").with_extension("");
+                let mut files = Vec::new();
+                find_sources(&self.source, &folder, &mut files);
+                files.sort_unstable();
+                modules.extend(files.iter().map(|file| module_name(file)));
+            }
+        }
+        modules
+    }
+}
+
+pub struct Package {
+    pub name: String,
+    pub id: Value,
+    /// How Lake writes the identifier, and its hash.
+    pub id_text: String,
+    pub id_hash: u64,
+    pub folder: PathBuf,
+    /// Where the compiled files are, and where the C files are.
+    pub compiled: PathBuf,
+    pub code: PathBuf,
+    default_targets: Vec<String>,
+}
+
+pub struct Workspace {
+    pub root: PathBuf,
+    pub lean_version: String,
+    /// How Lake names the version of Lean, and the hash of that.
+    pub lean_text: String,
+    pub lean_hash: u64,
+    pub system_root: PathBuf,
+    /// Lake's cache of compiled files, which are named by their hashes.
+    pub artifacts: PathBuf,
+    /// The first one is the project itself.
+    pub packages: Vec<Package>,
+    pub libraries: Vec<Library>,
+}
+
+impl Workspace {
+    pub fn read(root: &Path, settings: &Settings, say: &(dyn Fn(&str) + Sync)) -> Result<Workspace, String> {
+        let packages = package_folders(root)?;
+        if let Some((name, folder)) = packages.iter().find(|(_, folder)| !folder.is_dir()) {
+            let command = if packages.iter().any(|(name, _)| name == "mathlib") {
+                "lake exe cache get"
+            } else {
+                "lake update --keep-toolchain"
+            };
+            return Err(format!("the package {name} isn't in {}. Get it with `{command}`.", folder.display()));
+        }
+        let key = key_of(root, packages.iter().map(|(_, folder)| folder.as_path()));
+        let path = root.join(".lake/build/loial/project.json");
+        let known: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+        if let Some(known) = known.filter(|known| known["key"] == key)
+            && let Some(workspace) = parse(root, &known["description"])
+        {
+            return Ok(workspace);
+        }
+        say("asking Lake about the project");
+        let description = ask_lake(root, settings)?;
+        let workspace = parse(root, &description).ok_or("Lake's description of the project is incomplete")?;
+        let text = json!({"key": key, "description": description}).to_string();
+        let folder = path.parent().unwrap_or(root);
+        std::fs::create_dir_all(folder)
+            .and_then(|()| std::fs::write(&path, text))
+            .map_err(|problem| format!("{}: {problem}", path.display()))?;
+        Ok(workspace)
+    }
+
+    /// The library of a module, as Lake chooses it. Modules of Lean itself have none.
+    pub fn library_of(&self, module: &str) -> Option<usize> {
+        let numbers = 0..self.libraries.len();
+        let find = |package: usize| {
+            let mut own = numbers.clone().rev().filter(|&number| self.libraries[number].package == package);
+            own.find(|&number| self.libraries[number].has(module))
+        };
+        (0..self.packages.len()).find_map(find)
+    }
+
+    /// What `lake build` builds without arguments.
+    pub fn default_modules(&self) -> Result<Vec<String>, String> {
+        let targets = &self.packages[0].default_targets;
+        if targets.is_empty() {
+            return Err("the project has no default targets. Name the files to build.".into());
+        }
+        let mut modules = Vec::new();
+        for target in targets {
+            let library = self.libraries.iter().find(|library| library.package == 0 && library.name == *target);
+            let library =
+                library.ok_or_else(|| format!("the default target {target} isn't a library of Lean files"))?;
+            modules.extend(library.modules());
+        }
+        Ok(modules)
+    }
+
+    /// The module of a source file.
+    pub fn module_of(&self, file: &Path) -> Option<String> {
+        self.libraries.iter().filter(|library| library.package == 0).find_map(|library| {
+            let module = module_name(file.strip_prefix(&library.source).ok()?);
+            library.has(&module).then_some(module)
+        })
+    }
+
+    /// All modules of the project's own libraries.
+    pub fn own_modules(&self) -> Vec<String> {
+        self.libraries.iter().filter(|library| library.package == 0).flat_map(Library::modules).collect()
+    }
+}
+
+/// The folders of all packages that the manifest names.
+fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let path = root.join("lake-manifest.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
+    let manifest: Value = serde_json::from_str(&text).map_err(|problem| format!("{}: {problem}", path.display()))?;
+    let packages = root.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
+    let folder = |package: &Value| {
+        let name = package["name"].as_str()?;
+        let folder = match package["type"].as_str() {
+            Some("path") => root.join(package["dir"].as_str()?),
+            _ => packages.join(name),
+        };
+        Some((name.to_string(), folder))
+    };
+    Ok(manifest["packages"].as_array().into_iter().flatten().filter_map(folder).collect())
+}
+
+/// Says the same as long as Lake would say the same.
+fn key_of<'a>(root: &'a Path, packages: impl Iterator<Item = &'a Path>) -> Value {
+    let mut parts = vec![json!(DESCRIBE), json!(root)];
+    for folder in std::iter::once(root).chain(packages) {
+        let texts = CONFIGURATION_FILES.map(|name| std::fs::read_to_string(folder.join(name)).ok());
+        parts.push(json!([folder.canonicalize().ok(), texts]));
+    }
+    for (name, value) in std::env::vars() {
+        if name.starts_with("LAKE") || name.starts_with("ELAN") {
+            parts.push(json!([name, value]));
+        }
+    }
+    parts.sort_by_key(Value::to_string);
+    format!("{:016x}", hash_of_text(&Value::from(parts).to_string())).into()
+}
+
+fn ask_lake(root: &Path, settings: &Settings) -> Result<Value, String> {
+    let run = |command: &mut Command| {
+        let program = command.get_program().to_string_lossy().into_owned();
+        let output = command.current_dir(root).stdin(std::process::Stdio::null()).output();
+        let output = output.map_err(|problem| {
+            format!("can't run {program}: {problem}. Lean is installed with https://lean-lang.org/install.")
+        })?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() {
+            return Ok(text);
+        }
+        Err(format!("{program}: {}\n{text}", String::from_utf8_lossy(&output.stderr).trim()))
+    };
+    let system_root = run(Command::new("lean").arg("--print-prefix"))?;
+    let folder = std::env::temp_dir().join(format!("loial-describe-{}", std::process::id()));
+    let script = folder.join("describe.lean");
+    std::fs::create_dir_all(&folder)
+        .and_then(|()| std::fs::write(&script, DESCRIBE))
+        .map_err(|problem| format!("{}: {problem}", script.display()))?;
+    let library = format!("{}Lake_shared{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    let mut command = settings.command(Path::new("lake"));
+    command.args(["env", "lean"]).arg(format!("--plugin={system_root}/lib/lean/{library}")).arg("--run").arg(&script);
+    let answer = run(&mut command);
+    let _ = std::fs::remove_dir_all(&folder);
+    let answer = answer?;
+    let last = answer.lines().last().unwrap_or_default();
+    serde_json::from_str(last).map_err(|_| format!("unreadable answer from Lake: {answer}"))
+}
+
+fn texts(value: &Value) -> Option<Vec<String>> {
+    value.as_array()?.iter().map(|text| text.as_str().map(String::from)).collect()
+}
+
+fn parse(root: &Path, description: &Value) -> Option<Workspace> {
+    let text = |value: &Value| value.as_str().map(String::from);
+    let path = |value: &Value| value.as_str().map(PathBuf::from);
+    let hash = |value: &Value| u64::from_str_radix(value.as_str()?, 16).ok();
+    let mut packages = Vec::new();
+    let mut libraries = Vec::new();
+    for (number, package) in description["packages"].as_array()?.iter().enumerate() {
+        packages.push(Package {
+            name: text(&package["name"])?,
+            id: package["id"].clone(),
+            id_text: text(&package["idText"])?,
+            id_hash: hash(&package["idHash"])?,
+            folder: path(&package["folder"])?,
+            compiled: path(&package["compiled"])?,
+            code: path(&package["code"])?,
+            default_targets: texts(&package["defaultTargets"])?,
+        });
+        for library in package["libraries"].as_array()? {
+            let option = |option: &Value| Some((text(&option[0])?, option[1].clone(), text(&option[2])?));
+            libraries.push(Library {
+                name: text(&library["name"])?,
+                package: number,
+                source: path(&library["source"])?,
+                roots: texts(&library["roots"])?,
+                globs: texts(&library["globs"])?.iter().map(|glob| Glob::parse(glob)).collect(),
+                options: library["options"].as_array()?.iter().map(option).collect::<Option<_>>()?,
+                arguments: texts(&library["arguments"])?,
+                weak_arguments: texts(&library["weakArguments"])?,
+                platform_independent: library["platformIndependent"].as_bool(),
+                is_precompiled: library["isPrecompiled"].as_bool()?,
+                has_targets: library["hasTargets"].as_bool()?,
+            });
+        }
+    }
+    (!packages.is_empty()).then_some(Workspace {
+        root: root.into(),
+        lean_version: text(&description["leanVersion"])?,
+        lean_text: text(&description["leanText"])?,
+        lean_hash: hash(&description["leanHash"])?,
+        system_root: path(&description["sysroot"])?,
+        artifacts: path(&description["artifacts"])?,
+        packages,
+        libraries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Glob;
+
+    #[test]
+    fn globs_are_those_of_lake() {
+        let matches = |glob: &str| ["A", "A.B", "A.B.C", "AB"].map(|module| Glob::parse(glob).matches(module));
+        assert_eq!(matches("A"), [true, false, false, false]);
+        assert_eq!(matches("A.+"), [false, true, true, false]);
+        assert_eq!(matches("A.*"), [true, true, true, false]);
+    }
+}

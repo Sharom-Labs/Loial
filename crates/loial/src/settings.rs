@@ -1,9 +1,11 @@
 //! What a project and a machine set for `loial check`.
 
+use crate::install::worker_for;
 use crate::jobs::{Jobs, VARIABLE};
 use crate::setup::read_setup;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The project's own file. All of it is optional.
 pub const PROJECT_FILE: &str = "loial.json";
@@ -13,6 +15,9 @@ pub const MACHINE_FILE_VARIABLE: &str = "LOIAL_SETTINGS";
 
 const DEFAULT_MEGABYTES: u64 = 2000;
 
+/// A build keeps several files in memory at once.
+const DEFAULT_BUILD_MEGABYTES: u64 = 6000;
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub jobs: Jobs,
@@ -20,11 +25,14 @@ pub struct Settings {
     pub arguments: Vec<String>,
     /// Other folders in which Lake has built a version of the project. Only their compiled files are read.
     pub compiled: Vec<PathBuf>,
-    pub worker: PathBuf,
+    /// Otherwise, the worker for the project's version of Lean is built when it is needed.
+    pub worker: Option<PathBuf>,
     /// A command that starts the worker, for machines that limit how much runs at once.
     pub run_with: Vec<String>,
     /// The worker is replaced once more memory than this belongs to it alone.
     pub megabytes: u64,
+    /// The same for `loial build`.
+    pub build_megabytes: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
 }
@@ -48,16 +56,32 @@ impl Settings {
             None => Ok(default),
             Some(value) => value.as_u64().ok_or_else(|| format!("\"{key}\" has to be a number")),
         };
-        let beside = std::env::current_exe().map(|path| path.with_file_name("loial-worker")).unwrap_or_default();
         Ok(Settings {
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &project["jobs"])?,
             arguments: texts(&project, "arguments")?,
             compiled: texts(&machine, "compiled")?.into_iter().map(PathBuf::from).collect(),
-            worker: machine["worker"].as_str().map_or(beside, PathBuf::from),
+            worker: machine["worker"].as_str().map(PathBuf::from),
             run_with: texts(&machine, "run_with")?,
             megabytes: number(&machine, "megabytes", number(&project, "megabytes", DEFAULT_MEGABYTES)?)?,
+            build_megabytes: number(
+                &machine,
+                "build_megabytes",
+                number(&project, "build_megabytes", DEFAULT_BUILD_MEGABYTES)?,
+            )?,
             busy_workers: number(&machine, "busy_workers", 0)?,
         })
+    }
+
+    pub fn worker(&self, root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
+        self.worker.clone().map_or_else(|| worker_for(root, say), Ok)
+    }
+
+    /// A command that is started as this machine wants it.
+    pub fn command(&self, program: &Path) -> Command {
+        let Some((first, arguments)) = self.run_with.split_first() else { return Command::new(program) };
+        let mut command = Command::new(first);
+        command.args(arguments).arg(program);
+        command
     }
 }
 

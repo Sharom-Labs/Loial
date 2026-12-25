@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 const FACTOR: u64 = 0xc6a4_a793_5bd1_e995;
 
 /// Lean's hash of a string (MurmurHash64A).
-fn string_hash(text: &[u8]) -> u64 {
+pub fn string_hash(text: &[u8]) -> u64 {
     let mut hash = 11 ^ (text.len() as u64).wrapping_mul(FACTOR);
     let (blocks, rest) = text.as_chunks::<8>();
     for block in blocks {
@@ -24,7 +24,7 @@ fn string_hash(text: &[u8]) -> u64 {
 }
 
 /// `mixHash` (`lean_uint64_mix_hash` in `lean.h`).
-fn mix(hash: u64, other: u64) -> u64 {
+pub fn mix(hash: u64, other: u64) -> u64 {
     let mut other = other.wrapping_mul(FACTOR);
     other ^= other >> 47;
     other ^= FACTOR;
@@ -32,11 +32,25 @@ fn mix(hash: u64, other: u64) -> u64 {
 }
 
 /// Lake starts every combined hash with this number (`Hash.nil`).
-const START: u64 = 1723;
+pub const START: u64 = 1723;
+
+pub fn mix_all(hashes: impl Iterator<Item = u64>) -> u64 {
+    hashes.fold(START, mix)
+}
+
+/// Lake's hash of a text (`Hash.ofString`).
+pub fn hash_of_text(text: &str) -> u64 {
+    hash_of_bytes(text.as_bytes())
+}
+
+/// Lake's hash of a file that isn't a text (`Hash.ofByteArray`).
+pub fn hash_of_bytes(bytes: &[u8]) -> u64 {
+    mix(START, string_hash(bytes))
+}
 
 /// Lake's hash of a source file (`Hash.ofText`).
 pub fn source_hash(text: &str) -> u64 {
-    mix(START, string_hash(text.replace("\r\n", "\n").as_bytes()))
+    if text.contains('\r') { hash_of_text(&text.replace("\r\n", "\n")) } else { hash_of_text(text) }
 }
 
 /// The record that Lake keeps beside a compiled module.

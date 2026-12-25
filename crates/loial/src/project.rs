@@ -208,7 +208,8 @@ impl Project {
     }
 }
 
-fn find_sources(root: &Path, folder: &Path, found: &mut Vec<PathBuf>) {
+/// Lean files below a folder of the project, as paths from its root.
+pub fn find_sources(root: &Path, folder: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root.join(folder)) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();

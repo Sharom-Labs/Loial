@@ -596,7 +596,7 @@ pub fn import_to_json(import: &Import) -> Value {
     })
 }
 
-fn recording_to_json(recording: &Recording) -> Value {
+pub fn recording_to_json(recording: &Recording) -> Value {
     json!({
         "declaration": recording.declaration,
         "goal": recording.goal.to_string(),
@@ -609,7 +609,7 @@ fn recording_to_json(recording: &Recording) -> Value {
 }
 
 /// The worker names a recording that it has replayed by its number in the request, so that the text isn't sent again.
-fn recordings_from_answer(answer: &Value, known: Vec<Recording>) -> Result<Vec<Recording>, String> {
+pub fn recordings_from_answer(answer: &Value, known: Vec<Recording>) -> Result<Vec<Recording>, String> {
     let read = |entry: &Value| -> Option<Recording> {
         if let Some(number) = entry.as_u64() {
             return known.get(usize::try_from(number).ok()?).cloned();

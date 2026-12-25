@@ -1,19 +1,28 @@
 use loial::answer::Style;
-use loial::experiment::{Configuration, Experiment, Method};
+use loial::build::{BuildRequest, Targets, build};
+use loial::experiment::{Configuration, Experiment, Method, Recorded};
 use loial::facts::write_facts;
 use loial::jobs::take_argument;
 use loial::limits::describe_limits;
 use loial::recordings::RecordingFile;
 use loial::report::report;
 use loial::resident::{self, Question};
-use loial::settings::project_root;
+use loial::settings::{Settings, project_root};
+use loial::summary::{summary_to_json, summary_to_text};
 use loial_decide::schedule::Machine;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
 usage:
+  loial build [OPTIONS] [FILE...]              build a Lake project from any of its folders, or only these files and what
+                                               they import. Lake accepts the result.
+      --since COMMIT                           build the files that differ from a commit, and what they import
+      --importers                              also build what imports the files
+      --recordings proofs | searches           as for `experiment`
+      --json                                   for programs
+                                               Exit code: 0 finished, 1 rejected by Lean, 2 not checked
   loial check [OPTIONS] [FILE...]              check files that are being edited, and the files that import them and name
                                                something that has changed. Without files: all that differ from the
                                                last commit.
@@ -55,9 +64,44 @@ fn main() -> ExitCode {
     }
 }
 
+fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
+    let (mut files, mut since, mut importers, mut recordings) = (Vec::new(), None, false, None);
+    let mut json = false;
+    let mut arguments = arguments.iter();
+    while let Some(&argument) = arguments.next() {
+        let mut value = || arguments.next().copied().ok_or_else(|| format!("{argument} needs a value"));
+        match argument {
+            "--since" => since = Some(value()?.to_string()),
+            "--recordings" => recordings = Some(value()?),
+            "--importers" => importers = true,
+            "--json" => json = true,
+            _ if argument.starts_with('-') => return Err(format!("unknown option {argument}")),
+            _ => files.push(PathBuf::from(argument)),
+        }
+    }
+    let here = std::env::current_dir().map_err(|problem| problem.to_string())?;
+    // A given file says which project is meant.
+    let start = files.first().map_or_else(|| here.join("file"), |file| here.join(file));
+    let root = project_root(&start)?.canonicalize().map_err(|problem| problem.to_string())?;
+    let targets = match (since, files.is_empty()) {
+        (Some(_), false) => return Err("name files or a commit, not both".into()),
+        (Some(commit), true) => Targets::Since(commit),
+        (None, false) => Targets::Files(files),
+        (None, true) => Targets::Default,
+    };
+    let settings = Settings::read(&root, jobs)?;
+    let recordings = Recorded::choose(recordings)?;
+    let request = BuildRequest { root, targets, importers, recordings, settings };
+    let summary = build(&request, &|line| eprintln!("loial: {line}"))?;
+    let text = if json { summary_to_json(&summary) } else { summary_to_text(&summary, &here) };
+    println!("{text}");
+    Ok(summary.exit_code())
+}
+
 fn run(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     match arguments {
         ["check", arguments @ ..] => Ok(resident::check(&question(arguments, jobs)?)),
+        ["build", arguments @ ..] => build_command(arguments, jobs),
         ["stop"] => run(&["stop", "."], jobs),
         ["stop", folder] => {
             let folder = Path::new(folder).canonicalize().map_err(|problem| format!("{folder}: {problem}"))?;

@@ -1,0 +1,241 @@
+//! Lake's record of a compiled module: a hash of everything that the module was made from, and hashes of what was made.
+//!
+//! Loial computes the same as Lake, so each accepts the compiled files of the other.
+
+use crate::header::{Header, Import};
+use crate::lake::{START, hash_of_text, mix, mix_all};
+use crate::module_graph::relative_module_path;
+use crate::workspace::{Library, Workspace};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// The compiled files of a module: `.olean`, and in the module system also `.olean.server`, `.olean.private`, `.ir.sig`,
+/// and `.ir`.
+pub const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
+
+/// What a compiled module shows to those that import it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    /// The hashes of `PARTS`.
+    pub parts: Vec<u64>,
+    imports: Imported,
+}
+
+/// Lake's hashes of everything that a module's imports show, for each way to import the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Imported {
+    public: u64,
+    meta: u64,
+    all: u64,
+    /// For files without `module`.
+    legacy: u64,
+}
+
+/// How a file sees an import.
+#[derive(Clone, Copy)]
+enum View {
+    Public,
+    Meta,
+    All,
+    Legacy,
+}
+
+impl Interface {
+    fn is_module(&self) -> bool {
+        self.parts.len() == PARTS.len()
+    }
+
+    /// What Lake calls the hash of the import's own files, and that of its imports.
+    fn seen(&self, view: View) -> [(&'static str, u64); 2] {
+        let of = |numbers: &[usize]| mix_all(numbers.iter().filter_map(|&number| self.parts.get(number)).copied());
+        let all: &[usize] = if self.is_module() { &[0, 1, 2, 3, 4] } else { &[0] };
+        match view {
+            View::Public => [(" transitive imports (public)", self.imports.public), (":importArts", of(&[0]))],
+            View::Meta => [(" transitive imports (meta)", self.imports.meta), (":importArts (meta)", of(&[0, 3, 4]))],
+            View::All => [(" transitive imports (all)", self.imports.all), (":importAllArts", of(all))],
+            View::Legacy => [(" transitive imports (legacy)", self.imports.legacy), (":importAllArts", of(all))],
+        }
+    }
+}
+
+fn hex(hash: u64) -> String {
+    format!("{hash:016x}")
+}
+
+/// Everything that a module is made from, for Lake.
+pub struct Inputs {
+    pub hash: u64,
+    /// The parts of the hash, as Lake writes them down.
+    pub parts: Value,
+    imported: Imported,
+}
+
+impl Inputs {
+    /// `imports` has the header's imports that belong to a package, in their order.
+    pub fn new(
+        workspace: &Workspace,
+        library: &Library,
+        module: &str,
+        source: (&Path, u64),
+        header: &Header,
+        imports: &[(&Import, &Interface)],
+    ) -> Inputs {
+        let package = &workspace.packages[library.package];
+        let mut imported = Imported { public: START, meta: START, all: START, legacy: START };
+        let mut direct = Vec::new();
+        for (import, interface) in imports {
+            let add = |hash: &mut u64, view: View| {
+                *hash = interface.seen(view).iter().fold(*hash, |hash, (_, part)| mix(hash, *part));
+            };
+            let own = if import.is_meta { View::Meta } else { View::Public };
+            let view = match (header.is_module, import.import_all) {
+                (false, _) => View::Legacy,
+                (_, true) => View::All,
+                _ => own,
+            };
+            direct.extend(interface.seen(view).map(|(name, hash)| (format!("{}{name}", import.module), hash)));
+            add(&mut imported.legacy, View::Legacy);
+            add(&mut imported.all, if import.import_all { View::All } else { own });
+            add(&mut imported.meta, View::Meta);
+            if import.is_exported {
+                add(&mut imported.public, own);
+            }
+        }
+        let nothing = |name: &str| (name.to_string(), START);
+        let arguments = format!("Module.leanArgs: #[{}]", library.arguments.join(", "));
+        let options = library.options.iter().map(|(name, _, value)| format!("-D{name}={value}"));
+        let is_module = if header.is_module { 11 } else { 13 };
+        let tree = [
+            Tree::Node(
+                "deps".into(),
+                vec![
+                    Tree::Node(
+                        format!("{}/{}:extraDep", package.name, library.name),
+                        vec![Tree::Leaf(nothing(&format!("@{}:extraDep", package.name)))],
+                    ),
+                    Tree::Node("imports".into(), direct.into_iter().map(Tree::Leaf).collect()),
+                ],
+            ),
+            Tree::Node(
+                "libs".into(),
+                ["import dynlibs", "package external libraries", "module dynlibs", "module plugins"]
+                    .map(|name| Tree::Leaf(nothing(name)))
+                    .into(),
+            ),
+            Tree::Leaf((workspace.lean_text.clone(), workspace.lean_hash)),
+            Tree::Leaf((source.0.display().to_string(), source.1)),
+            Tree::Node(
+                "options".into(),
+                options.map(|option| Tree::Leaf((option.clone(), hash_of_text(&option)))).collect(),
+            ),
+            Tree::Leaf((format!("isModule: {}", header.is_module), mix(START, is_module))),
+            Tree::Leaf((format!("Module.name: {module}"), mix(START, name_hash(module)))),
+            Tree::Leaf((format!("Package.id?: {}", package.id_text), package.id_hash)),
+            Tree::Leaf((arguments, mix_all(library.arguments.iter().map(|argument| hash_of_text(argument))))),
+        ];
+        let hash = mix_all(tree.iter().map(Tree::hash));
+        Inputs { hash, parts: tree.iter().map(Tree::to_json).collect(), imported }
+    }
+
+    /// What importers see after the module was made.
+    pub fn interface(&self, parts: Vec<u64>) -> Interface {
+        Interface { parts, imports: self.imported }
+    }
+}
+
+enum Tree {
+    Leaf((String, u64)),
+    Node(String, Vec<Tree>),
+}
+
+impl Tree {
+    fn hash(&self) -> u64 {
+        match self {
+            Tree::Leaf((_, hash)) => *hash,
+            Tree::Node(_, parts) => mix_all(parts.iter().map(Tree::hash)),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        match self {
+            Tree::Node(name, parts) if !parts.is_empty() => {
+                json!([name, parts.iter().map(Tree::to_json).collect::<Vec<_>>()])
+            }
+            Tree::Leaf((name, _)) | Tree::Node(name, _) => json!([name, hex(self.hash())]),
+        }
+    }
+}
+
+/// Lean's hash of a name.
+fn name_hash(name: &str) -> u64 {
+    let path = relative_module_path(name, "");
+    // The path ends with the dot of the missing extension.
+    let path = path.to_string_lossy();
+    let parts = path.strip_suffix('.').unwrap_or(&path).split('/');
+    parts.fold(START, |hash, part| mix(hash, crate::lake::string_hash(part.as_bytes())))
+}
+
+/// Hashes of a module's compiled files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outputs {
+    pub parts: Vec<u64>,
+    pub ilean: u64,
+    pub c: u64,
+}
+
+/// What Lake or Loial has written down beside the compiled files.
+pub struct Record {
+    /// `Inputs::hash` at that time.
+    pub inputs: u64,
+    pub outputs: Outputs,
+}
+
+impl Record {
+    pub fn read(path: &Path) -> Option<Record> {
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        let hash = |value: &Value| u64::from_str_radix(value.as_str()?.split('.').next()?, 16).ok();
+        let outputs = &record["outputs"];
+        let mut parts = outputs["o"].as_array()?.iter().map(hash).collect::<Option<Vec<_>>>()?;
+        if outputs["m"] == true {
+            parts.extend([hash(&outputs["rs"])?, hash(&outputs["r"])?]);
+        }
+        (parts.len() == 1 || parts.len() == PARTS.len()).then_some(())?;
+        let outputs = Outputs { parts, ilean: hash(&outputs["i"])?, c: hash(&outputs["c"])? };
+        Some(Record { inputs: hash(&record["depHash"])?, outputs })
+    }
+
+    /// The record in Lake's format. `log` has what Lake shows when it meets the module again.
+    pub fn to_json(inputs: &Inputs, outputs: &Outputs, log: &[Value]) -> Value {
+        let name = |hash: u64, extension: &str| format!("{}.{extension}", hex(hash));
+        let is_module = outputs.parts.len() == PARTS.len();
+        let names: Vec<String> = outputs.parts.iter().zip(PARTS).map(|(hash, part)| name(*hash, part)).collect();
+        let mut described = json!({
+            "m": is_module,
+            "o": names.iter().take(3).collect::<Vec<_>>(),
+            "i": name(outputs.ilean, "ilean"),
+            "c": name(outputs.c, "c"),
+        });
+        if let [_, _, _, signature, code] = &names[..] {
+            described["rs"] = signature.clone().into();
+            described["r"] = code.clone().into();
+        }
+        json!({
+            "schemaVersion": "2025-09-10",
+            "depHash": hex(inputs.hash),
+            "inputs": inputs.parts,
+            "outputs": described,
+            "log": log,
+            "synthetic": false,
+        })
+    }
+}
+
+/// Where the compiled file with a hash is: in the package's folder, or in Lake's cache.
+pub fn locate(folder: &Path, artifacts: &Path, module: &str, extension: &str, hash: u64) -> Option<PathBuf> {
+    let local = folder.join(relative_module_path(module, extension));
+    if local.is_file() {
+        return Some(local);
+    }
+    let cached = artifacts.join(format!("{}.{extension}", hex(hash)));
+    cached.is_file().then_some(cached)
+}
