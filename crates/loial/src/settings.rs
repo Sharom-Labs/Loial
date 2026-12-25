@@ -96,5 +96,8 @@ fn read_optional(path: &Path) -> Result<Value, String> {
 pub fn project_root(file: &Path) -> Result<PathBuf, String> {
     let is_root = |folder: &&Path| ["lakefile.toml", "lakefile.lean"].iter().any(|name| folder.join(name).is_file());
     let root = file.ancestors().skip(1).find(is_root);
-    root.map(Path::to_path_buf).ok_or_else(|| format!("{} is in no project with a lakefile", file.display()))
+    root.map(Path::to_path_buf).ok_or_else(|| {
+        let folder = file.parent().unwrap_or(file);
+        format!("{} is in no Lake project: there is no lakefile there or above", folder.display())
+    })
 }
