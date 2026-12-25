@@ -174,7 +174,7 @@ private def runSearch : Tactic := fun stx => do
   for (number, recording) in sameTheorem ++ elsewhere do
     let result ← match recording.kind with
       | .replacement => runReplacement stx others recording.text recording.remaining
-      | .proof => goal.withContext (replay goal locals recording)
+      | .proof => goal.withContext (replay stx goal locals recording)
     match result with
     | .ok () =>
       if recording.kind == .proof then
@@ -225,7 +225,7 @@ private def runSearch : Tactic := fun stx => do
   if remaining != nothingLeft then
     countReason "not recorded: no short form, and goals are left"
     return
-  match ← goal.withContext (record goal locals before) with
+  match ← goal.withContext (record goal locals before #[]) with
   | .ok text => addBlock stx (.inr { recording with text, kind := .proof })
   | .error reason => countReason reason
 

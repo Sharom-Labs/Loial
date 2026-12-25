@@ -401,8 +401,15 @@ Two things that no tactic does in a replay have to be made up for:
 - Theorems such as `f.eq_1` exist only after a tactic has asked for them. A replay asks Lean for those that the proof uses.
   Without that, 2,999 of about 41,000 blocks of our library were searched again although nothing had changed.
 - Linters that watch tactics say of a replayed proof that its tactics never ran. Loial drops these messages. It also has no
-  true ones about replayed proofs, such as "unused tactic" or "`tac1; tac2` would suffice". `--fresh` shows them. They
-  could be recorded, too, if anybody misses them.
+  true ones about replayed proofs, such as "unused tactic" or "`tac1; tac2` would suffice". `--fresh` shows them.
+
+Two kinds of blocks weren't recorded at first, although they were among the most expensive ones:
+
+- Blocks with warnings. Messages that the tactics themselves print are now recorded, with their places relative to the
+  block, and printed again.
+- Blocks with a `match`. Lean makes a definition for it, and the recorded proof has its content. That is only right if
+  nothing later can mean this definition. So a block may add nothing except for names that Lean has made up. If a block
+  adds a definition `t.base` to a theorem `t`, a later theorem `t.u` can use it as `base`; such a block is never recorded.
 
 ### Files
 

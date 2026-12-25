@@ -9,6 +9,8 @@ import all Lean.Util.CollectAxioms
 import all Lean.ScopedEnvExtension
 import all Lean.ExtraModUses
 import all Lean.Environment
+import all Lean.Namespace
+import all Lean.ReducibilityAttrs
 import Lean.Elab.Tactic.BuiltinTactic
 import all Lean.DeclarationRange
 
@@ -25,7 +27,7 @@ change what is said, because it decides which section variables become arguments
 
 Not recorded: goals that aren't propositions, goals with metavariables or `let` variables, blocks that leave
 something open, proofs that need a new inductive type or rest on an additional axiom, and blocks that do more than to
-prove something: messages, or changes that later declarations could notice.
+prove something: changes that later declarations could notice. Warnings are recorded with the proof and printed again.
 -/
 
 namespace Loial
@@ -183,6 +185,56 @@ private structure ModuleUse where
   isMeta : Bool
   deriving ToJson, FromJson
 
+/-- A message that a block has printed. Its place counts from the start of the block, in bytes. -/
+private structure BlockMessage where
+  start : Nat
+  stop : Option Nat
+  severity : MessageSeverity
+  kind : Name
+  text : String
+  deriving ToJson, FromJson
+
+/-- What a block does besides proving: the first line of a recording's text. -/
+private structure Effects where
+  uses : Array ModuleUse
+  messages : Array BlockMessage
+  deriving ToJson, FromJson
+
+/-- Without messages, only the module uses are written. -/
+private def Effects.toText (effects : Effects) : String :=
+  (if effects.messages.isEmpty then toJson effects.uses else toJson effects).compress
+
+private def Effects.ofText (text : String) : Except String Effects := do
+  match ← Json.parse text with
+  | .arr uses => return { uses := ← fromJson? (.arr uses), messages := #[] }
+  | object => fromJson? object
+
+/-- The messages from a number on, or `none` if one can't be printed again: errors, and those of other files. -/
+private def newMessages (stx : Syntax) (first : Nat) : CoreM (Option (Array BlockMessage)) := do
+  let some start := stx.getPos? | return none
+  let fileMap ← getFileMap
+  let mut found := #[]
+  for message in (← Core.getMessageLog).toArray.toSubarray first do
+    let position := fileMap.ofPosition message.pos
+    if message.severity matches .error || message.fileName != (← getFileName) || position < start then
+      return none
+    if message.data.hasTag (· == `hasSorry) || message.isSilent || !message.caption.isEmpty then
+      return none
+    found := found.push {
+      start := position.byteIdx - start.byteIdx
+      stop := message.endPos.map fun stop => (fileMap.ofPosition stop).byteIdx - start.byteIdx
+      severity := message.severity, kind := message.kind, text := ← message.data.toString }
+  return some found
+
+private def printAgain (stx : Syntax) (messages : Array BlockMessage) : CoreM Unit := do
+  let fileMap ← getFileMap
+  let start := (stx.getPos?.getD 0).byteIdx
+  let place (offset : Nat) := fileMap.toPosition ⟨start + offset⟩
+  for message in messages do
+    logMessage {
+      fileName := ← getFileName, pos := place message.start, endPos := message.stop.map place
+      severity := message.severity, data := .tagged message.kind (.ofFormat (.text message.text)) }
+
 private def usedModules (env : Environment) : PHashSet ExtraModUse :=
   extraModUses.getState (asyncMode := .local) env
 
@@ -236,8 +288,27 @@ private def hasAdditionalAxiom (env : Environment) (proof : Expr) : Bool :=
       -- A real axiom rests on itself.
       && (known.find? env name).all (·.contains name)
 
-/-- Extensions that change when a proof is found, but only remember what Lean can work out again. -/
-private def harmlessExtensions : List Name := []
+/--
+Extensions that change when Lean makes a definition for a `match` in a proof: how it is compiled, what it matches, and its
+name as a namespace. Its content is in the recorded proof, and later declarations then get such definitions of their own.
+-/
+private def extensionsOfMatches : List Name :=
+  [namespacesExt.name, Compiler.inlineAttrs.ext.name, Match.Extension.extension.name]
+
+/-- Whether Lean made up this name, so that no text means it. -/
+private def isDetail (env : Environment) (name : Name) : Bool :=
+  (privateToUserName name).isInternalDetail || isReservedName env name
+
+/-- Whether everything that a block has added is a detail. Later declarations could mean the others. -/
+private def addsOnlyDetails (before after : Environment) : Bool :=
+  let (old, new) := (before.asyncConstsMap.private, after.asyncConstsMap.private)
+  (new.revList.take (new.size - old.size)).all (isDetail after ·.constInfo.name)
+
+/-- The same for what a block says about unfolding definitions. -/
+private def unfoldsOnlyDetails (before after : Environment) : Bool :=
+  let stateOf (env : Environment) : NameMap ReducibilityStatus := reducibilityCoreExt.getState (asyncMode := .local) env
+  let old := stateOf before
+  (stateOf after).all fun name status => isDetail after name || old.find? name == some status
 
 /--
 Whether the state of a scoped extension is as before. `classical`, for example, opens a scope, adds an instance, and
@@ -262,15 +333,16 @@ private def changedExtensions (before after : Environment) : IO (Array Name) := 
   for extension in ← persistentEnvExtensionsRef.get do
     let index := extension.toEnvExtension.idx
     if let (some old, some new) := ((states before)[index]?, (states after)[index]?) then
-      if extension.name != extraModUses.name && !harmlessExtensions.contains extension.name then
+      if extension.name != extraModUses.name && !extensionsOfMatches.contains extension.name then
         let isScoped := scopedExtensions.any (·.ext.name == extension.name)
         if unsafe !ptrEq old new && !(isScoped && isSameScoped old new) then
-          changed := changed.push extension.name
+          if extension.name != reducibilityCoreExt.name || !unfoldsOnlyDetails before after then
+            changed := changed.push extension.name
   return changed
 
-private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
-  let [uses, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
-  let .ok uses := Json.parse uses >>= fromJson? (α := Array ModuleUse)
+private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
+  let [effects, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
+  let .ok { uses, messages } := Effects.ofText effects
     | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
   -- Theorems such as `f.eq_1` exist only when a tactic has asked for them.
@@ -287,10 +359,12 @@ private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording)
   goal.assign (mkAppN proof locals).headBeta
   for use in uses do
     modifyEnv (extraModUses.addEntry · { use with })
+  printAgain stx messages
   return .ok ()
 
 /-- The text of a recording, or why there is none. -/
-private def record (goal : MVarId) (locals : Array Expr) (before : Environment) : TacticM (Except String String) := do
+private def record (goal : MVarId) (locals : Array Expr) (before : Environment) (messages : Array BlockMessage) :
+    TacticM (Except String String) := do
   let proof ← instantiateMVars (.mvar goal)
   if proof.hasExprMVar then
     return .error "not recorded: the proof isn't complete"
@@ -300,13 +374,15 @@ private def record (goal : MVarId) (locals : Array Expr) (before : Environment) 
     return .error "not recorded: the proof isn't closed"
   if hasAdditionalAxiom before proof then
     return .error "not recorded: the proof uses `sorry` or an additional axiom"
+  if !addsOnlyDetails before (← getEnv) then
+    return .error "not recorded: the block adds a declaration with a name of its own"
   let changed ← changedExtensions before (← getEnv)
   if !changed.isEmpty then
     return .error s!"not recorded: the block changes {changed}"
   let old := usedModules before
   let uses := (usedModules (← getEnv)).toList.toArray.filter (!old.contains ·)
   let uses := uses.map fun use => { use with : ModuleUse }
-  return (← proofToText proof |> pure).map ((toJson uses).compress ++ "\n" ++ ·)
+  return (← proofToText proof |> pure).map ({ uses, messages : Effects }.toText ++ "\n" ++ ·)
 
 /--
 The fingerprint of a block: its text, what is above it, what the names in it stand for, and the options. If the text would mean something
@@ -370,7 +446,7 @@ private def runBlock : Tactic := fun stx => do
   if candidates.isEmpty then
     countReason "searched: no recording for this goal and text"
   for (number, recording) in candidates.filter (·.2.kind == .proof) do
-    match ← goal.withContext (replay goal locals recording) with
+    match ← goal.withContext (replay stx goal locals recording) with
     | .ok () =>
       addBlock stx (.inl number)
       setGoals []
@@ -379,19 +455,18 @@ private def runBlock : Tactic := fun stx => do
       return
     | .error reason => countReason reason
   let start ← IO.monoNanosNow
-  -- `trace "..."` becomes a message only at the end of the command.
-  let countMessages : TacticM Nat := return (← Core.getMessageLog).toArray.size + (← getTraceState).traces.size
-  let messages ← countMessages
+  let messages := (← Core.getMessageLog).toArray.size
+  let traces := (← getTraceState).traces.size
   -- With snapshots for an editor, the messages would go there, and couldn't be counted.
   Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
   let microseconds := ((← IO.monoNanosNow) - start) / 1000
   unless (← getUnsolvedGoals).isEmpty do
     countReason "not recorded: goals are left"
     return
-  if (← countMessages) != messages then
-    countReason "not recorded: the block has messages"
-    return
-  match ← goal.withContext (record goal locals before) with
+  -- `trace "..."` becomes a message only at the end of the command.
+  let messages? ← if (← getTraceState).traces.size != traces then pure none else newMessages stx messages
+  let some messages := messages? | countReason "not recorded: the block has messages that can't be kept"
+  match ← goal.withContext (record goal locals before messages) with
   | .ok text =>
     addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds, kind := .proof, remaining := nothingLeft })
   | .error reason => countReason reason

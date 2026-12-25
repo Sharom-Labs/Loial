@@ -1,0 +1,8 @@
+{
+ "about": "a tactic adds a definition with a name that a later statement uses; Lean doesn't show it there, and Loial must not either",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

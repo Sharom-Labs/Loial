@@ -227,6 +227,35 @@ fn a_replay_finds_equation_theorems() {
     assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
 }
 
+/// A warning from inside a block is recorded with the proof. A `match` makes a definition that nobody else needs.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_with_warnings_and_matches_are_replayed() {
+    let project = Project::new("warnings");
+    let old = "@[deprecated Nat.le_refl (since := \"2020-01-01\")] theorem old (n : Nat) : n ≤ n := Nat.le_refl n";
+    let cases = "theorem cases (n : Nat) : n = 0 ∨ 0 < n := by\n  exact match n with\n    | 0 => .inl rfl\n    | n + 1 => .inr (Nat.succ_pos n)";
+    let base = format!("{old}\n");
+    project.write_module("Base", &base);
+    let middle = format!("import Small.Base\ntheorem warns : 3 ≤ 3 := by\n  exact old 3\n{cases}\n");
+    project.write_module("Middle", &middle);
+    let build = |changed: &str, middle: &str| {
+        project.write_module("Base", &format!("{base}{changed}"));
+        project.write_module("Middle", middle);
+        let (code, answer) = project.loial(&["Small/Middle.lean"]);
+        let trace = std::fs::read_to_string(project.folder.join(".lake/build/lib/lean/Small/Middle.trace")).unwrap();
+        let trace: Value = serde_json::from_str(&trace).unwrap();
+        (code, answer["replayed"].as_u64().unwrap(), trace["log"].clone())
+    };
+    let (code, replayed, first) = build("", &middle);
+    assert_eq!((code, replayed, first.as_array().unwrap().len()), (0, 0, 1), "{first}");
+    assert_eq!(build("def six : Nat := 6\n", &middle), (0, 2, first.clone()));
+    // Two lines further down.
+    let (code, replayed, moved) = build("def six : Nat := 6\n", &middle.replace("theorem warns", "\n\ntheorem warns"));
+    assert_eq!((code, replayed), (0, 2));
+    let first = first[0]["message"].as_str().unwrap();
+    assert_eq!(moved[0]["message"].as_str().unwrap(), first.replace(":3:", ":5:"));
+}
+
 /// Everything above a file gets another key if a single byte differs.
 #[test]
 #[ignore = "needs Lean and a built worker"]
