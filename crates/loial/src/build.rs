@@ -501,18 +501,32 @@ impl Build<'_> {
         places.max_by_key(|&place| self.chains[self.ready[place]])
     }
 
-    /// Where a file can be checked. A file that nothing is known about can be tried anywhere.
-    fn turn(&self, module: usize) -> (usize, usize) {
-        self.turns.get(&module).copied().unwrap_or_default()
+    /// Where a file can be checked, if a worker has planned for it.
+    fn turn(&self, module: usize) -> Option<(usize, usize)> {
+        self.turns.get(&module).copied()
+    }
+
+    /// The files that a new worker has to plan for: none, if the plan has all that are ready. If only a few are, these are
+    /// often the only ones: a changed proof usually changes nothing for importers. Else, all that are left.
+    fn files_to_plan(&self, kind: &Kind) -> Vec<usize> {
+        let ready: Vec<usize> = self.ready.iter().copied().filter(|&module| self.kind(module) == *kind).collect();
+        if ready.iter().all(|&module| self.turn(module).is_some()) {
+            Vec::new()
+        } else if self.summary.workers == 0 && ready.len() <= 2 * self.request.settings.jobs.count() {
+            ready
+        } else {
+            self.open_files(kind)
+        }
     }
 
     fn is_for(&self, kind: &Kind, turn: (usize, usize)) -> impl Fn(usize) -> bool {
-        move |module| self.turn(module) == turn && self.kind(module) == *kind
+        move |module| self.turn(module) == Some(turn) && self.kind(module) == *kind
     }
 
     /// The next turn that has something to do in a process, or in any if there is none yet.
     fn next_turn(&self, kind: &Kind, after: Option<(usize, usize)>) -> Option<(usize, usize)> {
-        let ready = self.ready.iter().filter(|&&module| self.kind(module) == *kind).map(|&module| self.turn(module));
+        let ready =
+            self.ready.iter().filter(|&&module| self.kind(module) == *kind).filter_map(|&module| self.turn(module));
         ready.filter(|turn| after.is_none_or(|after| turn.0 == after.0 && turn.1 > after.1)).min()
     }
 
@@ -562,10 +576,12 @@ impl Build<'_> {
         let printed = at(File::options().create(true).append(true).open(&printed_path), &printed_path)?;
         command.stderr(printed);
         let mut worker = Worker::start(command)?;
-        // All files of this kind that are left, by what they import from packages.
+        // By what they import from packages.
         let mut same: HashMap<Vec<Import>, Vec<usize>> = HashMap::new();
-        for module in self.open_files(kind).into_iter().filter(|module| !self.turns.contains_key(module)) {
+        for module in self.files_to_plan(kind) {
             same.entry(self.package_imports(module)).or_default().push(module);
+            // The plan has another place for most.
+            self.turns.insert(module, (0, 0));
         }
         let (lists, files): (Vec<_>, Vec<_>) = same.into_iter().unzip();
         let lists: Vec<Value> = lists.iter().map(|list| list.iter().map(import_to_json).collect()).collect();
@@ -632,7 +648,8 @@ impl Build<'_> {
     /// What some of the files that are left import from packages, directly or through files of the project. The latter
     /// aren't all compiled yet.
     fn sample(&self, kind: &Kind, turn: (usize, usize)) -> Value {
-        let files: Vec<usize> = self.open_files(kind).into_iter().filter(|&file| self.turn(file) == turn).collect();
+        let files: Vec<usize> =
+            self.open_files(kind).into_iter().filter(|&file| self.turn(file) == Some(turn)).collect();
         let step = files.len().div_ceil(SAMPLE).max(1);
         let mut lists: Vec<Value> = Vec::new();
         for &file in files.iter().step_by(step) {

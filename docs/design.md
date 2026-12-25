@@ -448,6 +448,28 @@ work is the limit, not the order. These are calculated times, not measured ones.
 within a file. One worker checks up to N files at once. Each check is a task in Lean's pool of N threads, in which the
 proofs run, too, so files and proofs share the threads without a plan for each file. The driver waits meanwhile.
 
+### Measured on a whole library
+
+Our library has 3,618 files on top of Mathlib. Each line is one run with four files at a time, on a laptop with other work,
+so elapsed times are provisional.
+
+| What changed | Files checked | Blocks replayed | Elapsed | Processor | Memory |
+|---|---|---|---|---|---|
+| everything, without recordings | 3,617 | 0 | 7,760 s | 25,015 s | 7.8 GB |
+| a definition at the bottom | 3,589 | 41,156 | 1,521 s | 4,988 s | 6.8 GB |
+| a proof at the bottom | 1 | 18 | 10.9 s | 3.5 s | 0.6 GB |
+| a proof in a leaf | 2 | 13 | 24.9 s | 12.1 s | 0.9 GB |
+| nothing | 0 | 0 | 4 s | 0 s | 0 GB |
+
+In the second line, no block with a recording was searched. About 16,000 blocks can't be recorded, and ran as always. The
+first line isn't a comparison with Lake: that needs processor times of plain `lean` for the same files.
+
+In samples from the second line's run, the kernel took about 38% of the time, linters 11%, making states 9%, writing files
+8%, and Loial's own part of the replays 12%.
+
+A worker first plans only for the files that are ready, if they are few. Often no others follow, because a changed proof
+changes nothing for importers. Planning for the whole library took 12 s of the 17 s that the third line needed before.
+
 ## Trust
 
 - The kernel checks every proof, also with recordings.
