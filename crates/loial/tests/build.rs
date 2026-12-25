@@ -554,8 +554,8 @@ fn commands_before_a_change_are_kept() {
     let build = |arguments: &[&str]| {
         let (code, answer) = ours.loial(&[arguments, &["Small/Middle.lean"]].concat());
         let log = std::fs::read_to_string(ours.folder.join(".lake/build/loial/log.jsonl")).unwrap();
-        let entries = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
-        let last = entries.filter(|entry| entry["module"] == "Small.Middle" && entry["step"] == "check").next_back();
+        let mut entries = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let last = entries.rfind(|entry| entry["module"] == "Small.Middle" && entry["step"] == "check");
         (code, answer["warnings"].clone(), last.map_or(0, |entry| entry["commandsKept"].as_u64().unwrap()))
     };
     let assert_same = |what: &str| {

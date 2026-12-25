@@ -413,6 +413,7 @@ impl Experiment<'_> {
     ) -> Result<(Worker, Groups), String> {
         let start = Instant::now();
         let mut worker = Worker::start(self.configuration.command(&self.configuration.worker))?;
+        worker.limit_threads(self.configuration.jobs.count());
         let header = &self.graph.modules[first].header;
         let request = json!({
             "command": "load",

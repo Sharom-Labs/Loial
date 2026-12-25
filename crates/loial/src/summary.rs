@@ -31,6 +31,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "warnings": summary.warnings,
         "elapsedMilliseconds": summary.elapsed.as_millis() as u64,
         "processorMilliseconds": summary.processor_time.as_millis() as u64,
+        "averageCores": summary.average_cores(),
         "peakPrivateMegabytes": summary.peak_private_bytes >> 20,
         "workers": summary.workers,
         "checkedByLean": summary.checked_by_lean,
@@ -68,12 +69,13 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     };
     let warnings = if summary.warnings == 0 { String::new() } else { format!(", {} warnings", summary.warnings) };
     lines.push(format!(
-        "{state}: {} files, {} built, {} up to date{warnings}; {:.1} s, {:.1} s of processor time, {:.1} GB",
+        "{state}: {} files, {} built, {} up to date{warnings}; {:.1} s, {:.1} s of processor time ({:.1} cores), {:.1} GB",
         summary.files,
         summary.built,
         summary.finished_before,
         summary.elapsed.as_secs_f64(),
         summary.processor_time.as_secs_f64(),
+        summary.average_cores(),
         summary.peak_private_bytes as f64 / 1e9,
     ));
     lines.join("\n")

@@ -473,6 +473,29 @@ work is the limit, not the order. These are calculated times, not measured ones.
 within a file. One worker checks up to N files at once. Each check is a task in Lean's pool of N threads, in which the
 proofs run, too, so files and proofs share the threads without a plan for each file. The driver waits meanwhile.
 
+That alone doesn't keep the limit. When a thread of the pool waits for a task, Lean lets a further thread run, and when the
+wait ends, both go on until one of them has finished its task. In a build of 100 files of our library with `-j 4`, 5.2 cores
+were busy over 5 seconds, and up to 6 over one second. Checking a file starts no threads outside the pool, except for
+`bv_decide` and other tactics that start programs.
+
+So the driver counts the busy threads of the worker every 10 ms. If two counts in a row are above N, it tells the worker how
+many threads are too many. That many wait at the next place where a piece of work begins: a theorem, a tactic block, or a
+search. They go on as soon as fewer than N are busy. Only busy threads count, so when the others wait for one that has been
+held back, it may go on, and nothing waits forever. We don't pause processes, because that would also stop a thread that the
+others need, and we don't check fewer files at once, because that would leave cores idle most of the time.
+
+With the limit, the same build had at most 4.2 cores over 5 seconds. About 3.9 cores were busy whenever there was
+enough work. That was one run each, with other work on the machine, so their times don't show what the limit costs. The average of a whole build is lower, because starting the worker is mostly serial.
+
+What the limit doesn't cover exactly:
+
+- A long piece without a new beginning, such as one `decide`, isn't interrupted. The excess lasts until it ends.
+- Files that plain `lean` has to check run in processes of their own, with one thread in each pool. Such a process still uses
+  more than one core at times. The driver measures them, and starts the next one only if a core is free.
+- `loial check` and `loial build` in one folder have a worker each, and each of them has its own limit. So do two worktrees.
+
+Every build prints the average number of cores that it has used.
+
 ### Measured on a whole library
 
 Our library has 3,618 files on top of Mathlib. Each line is one run with four files at a time, on a laptop with other work,

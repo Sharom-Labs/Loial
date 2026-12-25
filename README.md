@@ -119,9 +119,10 @@ By default, Loial records finished proofs, which replay fastest and take much ro
 a file share N threads. Without it, `LOIAL_JOBS` counts, then `"jobs"` in the configuration, and otherwise all cores
 are used. Anything but a number from 1 up is an error.
 
-A test counts the threads of a worker that are running, many times during a run, and compares them with N
-(`crates/loial/tests/busy_threads.rs`). A few samples are above N: if a proof waits for another one, Lean starts a further
-thread, and both can run for a moment.
+Each command prints how many cores it has used on average. A test samples the processor time of a worker during a run, and
+fails if it uses more than N + 0.3 cores over any 5 seconds (`crates/loial/tests/busy_threads.rs`). For less than a second,
+it can be more: Loial holds a thread back only where the next proof or part of a proof begins. `loial check` and
+`loial build` have separate limits if they run at the same time.
 
 The design, with its open questions, is in [docs/design.md](docs/design.md).
 

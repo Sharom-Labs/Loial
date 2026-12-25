@@ -4,6 +4,7 @@ public import Lean.Elab.Frontend
 import LoialWorker.Check
 import LoialWorker.Facts
 import LoialWorker.Initializers
+import LoialWorker.Places
 import LoialWorker.Quick
 import LoialWorker.Recording
 
@@ -93,12 +94,16 @@ A quick check can be stopped while it runs, so it goes on beside this thread, an
 private partial def serve (options : Options) (worker : Task (Except IO.Error (Option Worker))) : IO Unit := do
   let line ← (← IO.getStdin).getLine
   if line.isEmpty then
+    endWaiting
     return
   let request ← IO.ofExcept (Json.parse line)
   let id := request.getObjValD "id"
   let command ← IO.ofExcept (request.getObjValAs? String "command")
   if command == "stop" then
     stopRequested.set true
+    return ← serve options worker
+  if command == "busy" then
+    setBusy (← IO.ofExcept (request.getObjValAs? Nat "busy")) (← IO.ofExcept (request.getObjValAs? Nat "limit"))
     return ← serve options worker
   let worker? ← IO.ofExcept (← IO.wait worker)
   let run (prio : Task.Priority) (act : IO (Worker × Json)) : IO (Task (Except IO.Error (Option Worker))) :=

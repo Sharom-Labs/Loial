@@ -13,6 +13,7 @@ pub mod lake;
 pub mod limits;
 pub mod module_graph;
 pub mod notes;
+pub mod places;
 pub mod plan;
 pub mod project;
 pub mod recordings;

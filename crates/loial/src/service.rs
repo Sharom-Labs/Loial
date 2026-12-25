@@ -786,6 +786,7 @@ impl Service {
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);
         command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());
         let mut worker = Worker::start(command)?;
+        worker.limit_threads(jobs);
         let setup = json!({
             "name": "_loial", "package": null, "isModule": true, "options": {}, "plugins": [], "dynlibs": [],
             "importArts": {},

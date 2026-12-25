@@ -2,6 +2,7 @@ module
 
 public import Lean.Elab.Tactic.Basic
 public import LoialWorker.Fingerprint
+import LoialWorker.Places
 import LoialWorker.ProofText
 import Lean.ExtraModUses
 import Lean.ReservedNameAction
@@ -448,6 +449,7 @@ public initialize recordsProofs : IO.Ref Bool ← IO.mkRef true
 
 /-- Runs in place of Lean's elaborator for a sequence of tactics. -/
 private def runBlock : Tactic := fun stx => do
+  takePlace
   unless ← recordsProofs.get do
     throwUnsupportedSyntax
   let some current := (← sessions.get).find? (← getEnv).mainModule | throwUnsupportedSyntax

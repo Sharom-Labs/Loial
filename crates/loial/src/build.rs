@@ -11,6 +11,7 @@ use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
 use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
+use crate::places::Processes;
 use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::recordings::{Recording, RecordingFile};
@@ -90,6 +91,10 @@ pub struct Summary {
 }
 
 impl Summary {
+    pub fn average_cores(&self) -> f64 {
+        self.processor_time.as_secs_f64() / self.elapsed.as_secs_f64().max(0.001)
+    }
+
     pub fn exit_code(&self) -> u8 {
         let is_rejected = |file: &Unfinished| file.reason.is_none();
         if !self.unproved.is_empty() || self.unfinished.iter().any(is_rejected) {
@@ -670,6 +675,7 @@ impl Build<'_> {
         let printed = at(File::options().create(true).append(true).open(&printed_path), &printed_path)?;
         command.stderr(printed);
         let mut worker = Worker::start(command)?;
+        worker.limit_threads(jobs);
         // By what they import from packages.
         let mut same: HashMap<Vec<Import>, Vec<usize>> = HashMap::new();
         for module in self.files_to_plan(kind) {
@@ -870,6 +876,8 @@ impl Build<'_> {
                     // That can come from earlier builds, and a new worker decides.
                     (self.say)(&format!("the worker is replaced: {reason}"));
                     self.ready.push(check.module);
+                    // The new one makes its own plan.
+                    self.turns.clear();
                     is_full = true;
                     continue;
                 }
@@ -1166,7 +1174,8 @@ impl Build<'_> {
         let packages: Vec<usize> = (0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect();
         let artifacts = self.artifacts(&packages);
         let jobs = self.request.settings.jobs.count();
-        let results = in_parallel(&modules, jobs, |&module| self.run_lean(module, &artifacts, jobs));
+        let processes = Processes::new(jobs);
+        let results = in_parallel(&modules, jobs, |&module| self.run_lean(module, &artifacts, &processes));
         for (module, result) in modules.into_iter().zip(results) {
             let (is_accepted, messages, usage) = result?;
             self.summary.checked_by_lean += 1;
@@ -1188,7 +1197,7 @@ impl Build<'_> {
         &self,
         module: usize,
         artifacts: &Value,
-        jobs: usize,
+        processes: &Processes,
     ) -> Result<(bool, Vec<Value>, crate::usage::Usage), String> {
         let kind = self.kind(module);
         let new = self.new_folder(module)?;
@@ -1202,9 +1211,14 @@ impl Build<'_> {
             command.arg(flag).arg(new.join(format!("M.{extension}")));
         }
         command.arg("--setup").arg(&setup).arg("--json").stdin(Stdio::null()).stdout(output);
-        self.set_environment(&mut command, if jobs > 1 { 1 } else { jobs });
-        let mut process = command.spawn().map_err(|problem| format!("can't start lean: {problem}"))?;
-        let (status, usage) = wait_with_usage(&mut process).map_err(|problem| problem.to_string())?;
+        self.set_environment(&mut command, 1);
+        let mut process = processes.start(|| {
+            let process = command.spawn().map_err(|problem| format!("can't start lean: {problem}"))?;
+            Ok((process.id(), process))
+        })?;
+        let result = wait_with_usage(&mut process);
+        processes.end(process.id());
+        let (status, usage) = result.map_err(|problem| problem.to_string())?;
         let text = at(std::fs::read(&output_path), &output_path)?;
         let text = String::from_utf8_lossy(&text);
         let messages = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();

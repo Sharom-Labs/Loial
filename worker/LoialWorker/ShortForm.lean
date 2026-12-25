@@ -2,6 +2,7 @@ module
 
 public import LoialWorker.Recording
 import all LoialWorker.Recording
+import all LoialWorker.Places
 import all Lean.Elab.Tactic.Simp
 import all Lean.Elab.Tactic.Grind.Main
 import Lean.Elab.Tactic.Simpa
@@ -155,6 +156,7 @@ private def microsecondsSince (start : Nat) : BaseIO Nat :=
 
 /-- Runs before the elaborators that a tactic has. -/
 private def runSearch : Tactic := fun stx => do
+  takePlace
   let options ← getOptions
   if options.getBool insideSearch || options.getBool insideBlock || !isInProof stx options || debug.skipKernelTC.get options
       || tactic.simp.trace.get options then
