@@ -71,6 +71,24 @@ already: `lake exe cache get` gets Mathlib.
 - Exit code 0 means finished, 1 rejected by Lean or resting on `sorry` or an additional axiom, and 2 not checked.
 - `--fresh` replays no recorded proofs.
 
+### Using Lake and Loial together
+
+Both can be used in the same folder, in any order. Neither builds again what the other one has built, because Lake's records
+don't say who has built a file.
+
+**So `lake build` doesn't check what Loial has built.** That holds also in other folders if Lake's artifact cache can be
+written: Lake then copies every file there that its record calls up to date, whoever has built it. Other worktrees, and a
+separate final check, get Loial's files from the cache instead of compiling. Loial can't prevent that: Lake stores each file
+that it accepts.
+
+- In a folder where Loial builds, set `LAKE_ARTIFACT_CACHE=false` for Lake. `.lake/build/loial/log.jsonl` exists as soon as
+  Loial has begun to build there, so a script can look for it. `loial check` writes nothing that Lake sees.
+- To have Lake really compile everything, delete the project's `.lake/build`, or use a new worktree, and run
+  `LAKE_ARTIFACT_CACHE=false lake build`.
+- `enableArtifactCache` in a package's lakefile is stronger than this variable. If it is set to `true`, also set
+  `LAKE_CACHE_DIR` to a new, empty folder.
+- If Loial's files are in the cache already, the variable is enough to ignore them. Deleting the cache folder removes them.
+
 Versions up to d6ed52d could write a wrong list of namespaces into compiled files. Lake doesn't notice, because its key
 doesn't say who has built a file. Newer versions of Loial know from their notes in `.lake/build/loial/files.json` which files
 these are, and build them again. If you want to use Lake alone, or if that file is gone, delete the project's `.lake/build`.
