@@ -8,15 +8,15 @@ use crate::axioms::{KnownFindings, refusal, request_for};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
 use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
-use crate::lake::{hash_of_bytes, source_hash, string_hash};
+use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, read_notes, write_notes};
-use crate::plan::{Plan, in_parallel};
-use crate::project::Cache;
+use crate::plan::{Plan, Plans, in_parallel};
+use crate::project::{Cache, stamp};
 use crate::recordings::{Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::usage::wait_with_usage;
-use crate::worker::Worker;
+use crate::worker::{Answer, Event, Worker};
 use crate::workspace::Workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
-/// A file has no time limit of its own. Lean limits its proofs by `maxHeartbeats`.
-const FOREVER: Duration = Duration::from_secs(1_000_000);
+/// How often a build looks whether it is still wanted. A file has no time limit: Lean limits its proofs by `maxHeartbeats`.
+const LOOK_INTERVAL: Duration = Duration::from_millis(100);
 /// How many files the worker looks at to find out what most of them import.
 const SAMPLE: usize = 60;
 /// Without any known costs: milliseconds for each kilobyte of source.
@@ -109,6 +109,50 @@ struct Kind {
     arguments: Vec<String>,
 }
 
+/// What a resident process keeps from one build to the next. Without one, a build starts with nothing.
+#[derive(Default)]
+pub struct Kept {
+    cache: Arc<Cache>,
+    plans: Plans,
+    worker: Option<KeptWorker>,
+}
+
+impl Kept {
+    /// How much memory belongs to the worker alone.
+    pub fn private_bytes(&self) -> u64 {
+        self.worker.as_ref().map_or(0, |kept| kept.worker.usage().private_bytes)
+    }
+
+    pub fn stop_worker(&mut self) {
+        if let Some(kept) = self.worker.take() {
+            kept.worker.stop();
+        }
+    }
+}
+
+struct KeptWorker {
+    worker: Worker,
+    kind: Kind,
+    /// Everything else that is fixed when a worker starts.
+    key: String,
+    /// The modules of packages that it can have in memory, with the hashes of what they were made from.
+    packages: HashMap<String, u64>,
+    /// The project's modules that it can have in memory. The text stands for one version.
+    told: HashMap<String, String>,
+    /// What it had used when this build got it.
+    used_before: Duration,
+    /// Whether this build has got it from an earlier one.
+    is_old: bool,
+}
+
+/// The one who wants the build.
+pub struct Asker<'a> {
+    /// Hears what is going on.
+    pub say: &'a (dyn Fn(&str) + Sync),
+    /// A reason to stop, for example because nobody waits anymore.
+    pub stop_reason: &'a (dyn Fn() -> Option<String> + Sync),
+}
+
 /// A file that the worker has.
 struct Running {
     module: usize,
@@ -119,7 +163,8 @@ struct Running {
 
 struct Build<'request> {
     request: &'request BuildRequest,
-    plan: Plan,
+    plan: Arc<Plan>,
+    kept_worker: &'request mut Option<KeptWorker>,
     /// What each finished module shows to its importers.
     interfaces: Vec<Option<Interface>>,
     /// How many of a module's imports aren't finished.
@@ -131,7 +176,7 @@ struct Build<'request> {
     findings: KnownFindings,
     /// The project's modules that have an interface, in the order in which they got it.
     finished: Vec<usize>,
-    cache: Cache,
+    cache: Arc<Cache>,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
@@ -146,30 +191,36 @@ struct Build<'request> {
     log: File,
     summary: Summary,
     say: &'request (dyn Fn(&str) + Sync),
+    stop_reason: &'request (dyn Fn() -> Option<String> + Sync),
     said: Instant,
+    stopped: Option<String>,
 }
 
 fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
     result.map_err(|problem| format!("{}: {problem}", path.display()))
 }
 
-pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summary, String> {
+pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<Summary, String> {
     let start = Instant::now();
+    let say = asker.say;
     let folder = request.root.join(".lake/build/loial");
     at(std::fs::create_dir_all(&folder), &folder)?;
     let lock_path = folder.join("lock");
     let lock = at(File::create(&lock_path), &lock_path)?;
     if lock.try_lock().is_err() {
         say("waiting for another build of this project");
-        at(lock.lock(), &lock_path)?;
+        while lock.try_lock().is_err() {
+            std::thread::sleep(LOOK_INTERVAL);
+            (asker.stop_reason)().map_or(Ok(()), Err)?;
+        }
     }
     let workspace = Arc::new(Workspace::read(&request.root, &request.settings, say)?);
-    let cache = Cache::default();
+    let cache = kept.cache.clone();
     let targets = find_targets(&workspace, request, &cache)?;
     if targets.is_empty() {
         return Ok(Summary { elapsed: start.elapsed(), ..Summary::default() });
     }
-    let plan = Plan::read(workspace, &targets, &cache, request.settings.jobs.count())?;
+    let plan = kept.plans.read(&workspace, &targets, &cache, request.settings.jobs.count())?;
     let log_path = folder.join("log.jsonl");
     let log = at(File::create(&log_path), &log_path)?;
     let count = plan.modules.len();
@@ -180,6 +231,10 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
         }
     }
     let notes = read_notes(&request.root);
+    if let Some(kept) = &mut kept.worker {
+        kept.used_before = kept.worker.usage().processor_time;
+        kept.is_old = true;
+    }
     let mut build = Build {
         request,
         interfaces: vec![None; count],
@@ -199,16 +254,25 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
         log,
         summary: Summary::default(),
         say,
+        stop_reason: asker.stop_reason,
         said: Instant::now(),
+        stopped: None,
         plan,
+        kept_worker: &mut kept.worker,
     };
-    let _ = std::fs::remove_file(build.folder.join("worker.log"));
+    // A kept worker still writes to this file.
+    let _ = File::options().write(true).truncate(true).open(build.folder.join("worker.log"));
     build.find_finished()?;
     let result = build.run();
     write_notes(&request.root, &build.notes)?;
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
     result?;
     build.look_for_axioms()?;
+    if let Some(kept) = build.kept_worker.as_ref() {
+        let usage = kept.worker.usage();
+        build.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
+        build.summary.peak_private_bytes = build.summary.peak_private_bytes.max(usage.peak_private_bytes);
+    }
     build.summary.elapsed = start.elapsed();
     let named: HashSet<&String> = build.summary.unfinished.iter().map(|file| &file.module).collect();
     let is_waiting =
@@ -508,10 +572,9 @@ impl Build<'_> {
         })
     }
 
-    /// Where the compiled files of all packages are. Those of the project itself are found by their names.
-    fn artifacts(&self) -> Value {
-        let modules: Vec<usize> = (0..self.plan.modules.len()).filter(|&module| !self.plan.is_own(module)).collect();
-        let files = in_parallel(&modules, self.request.settings.jobs.count(), |&module| {
+    /// Where the compiled files of some modules of packages are. Those of the project itself are found by their names.
+    fn artifacts(&self, modules: &[usize]) -> Value {
+        let files = in_parallel(modules, self.request.settings.jobs.count(), |&module| {
             let paths =
                 self.plan.locate(module, None, self.plan.record(module, None, &self.cache)?.as_ref(), &self.cache)?;
             let (data, code) = paths.split_at(paths.len().min(3));
@@ -529,12 +592,66 @@ impl Build<'_> {
         command.env("LEAN_NUM_THREADS", threads.to_string());
     }
 
-    fn start_worker(&mut self, kind: &Kind) -> Result<Worker, String> {
+    /// Everything that is fixed when a worker starts, except for its kind.
+    fn worker_key(&self, worker: &Path) -> String {
+        let settings = &self.request.settings;
+        let recordings = self.request.recordings == Recorded::Proofs;
+        let program = (worker, stamp(worker), settings.jobs.count(), &settings.arguments, recordings);
+        format!("{program:?} {}", self.plan.workspace.key)
+    }
+
+    /// The modules of packages, with the hashes of what they were made from.
+    fn packages(&self) -> HashMap<String, u64> {
+        let modules = (0..self.plan.modules.len()).filter(|&module| !self.plan.is_own(module));
+        let record =
+            |module| Some((self.name(module).to_string(), self.plan.record(module, None, &self.cache)?.inputs));
+        modules.filter_map(record).collect()
+    }
+
+    fn stop_kept_worker(&mut self) {
+        if let Some(kept) = self.kept_worker.take() {
+            let usage = kept.worker.stop();
+            self.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
+        }
+    }
+
+    /// A worker from before, if it fits and only a few files are left. For many, a new one with a plan is better.
+    fn take_kept_worker(&mut self, kind: &Kind) -> Result<Option<KeptWorker>, String> {
+        let Some(mut kept) = self.kept_worker.take() else { return Ok(None) };
+        let few = 2 * self.request.settings.jobs.count();
+        let ready: Vec<usize> = self.ready.iter().copied().filter(|&module| self.kind(module) == *kind).collect();
+        let is_first = self.summary.built == 0 && self.summary.workers == 0;
+        let are_few = ready.len() <= few && (is_first || self.open_files(kind).len() <= few);
+        let program = self.request.settings.worker(&self.request.root, &|line| (self.say)(line))?;
+        let packages = self.packages();
+        let is_same = |(name, inputs): (&String, &u64)| packages.get(name).is_none_or(|now| now == inputs);
+        let fits = kept.kind == *kind && kept.key == self.worker_key(&program) && kept.packages.iter().all(is_same);
+        if !are_few || !fits {
+            *self.kept_worker = Some(kept);
+            self.stop_kept_worker();
+            return Ok(None);
+        }
+        let new = |&module: &usize| !self.plan.is_own(module) && !kept.packages.contains_key(self.name(module));
+        let new: Vec<usize> = (0..self.plan.modules.len()).filter(new).collect();
+        if !new.is_empty() {
+            let request =
+                json!({"command": "more", "importArts": self.artifacts(&new), "origins": self.package_origins(&new)});
+            if kept.worker.ask(&request, LOAD_LIMIT).is_err() {
+                return Ok(None);
+            }
+            kept.packages.extend(packages);
+        }
+        self.turns.extend(ready.into_iter().map(|module| (module, (0, 0))));
+        Ok(Some(kept))
+    }
+
+    fn start_worker(&mut self, kind: &Kind) -> Result<KeptWorker, String> {
         let settings = &self.request.settings;
         let jobs = settings.jobs.count();
         (self.say)(&format!("starting a worker for up to {jobs} cores"));
         let start = Instant::now();
-        let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
+        let program = settings.worker(&self.request.root, &|line| (self.say)(line))?;
+        let mut command = settings.command(&program);
         command.args(&settings.arguments).args(&kind.arguments);
         self.set_environment(&mut command, jobs);
         // With some options, Lean prints there what each file took.
@@ -549,15 +666,16 @@ impl Build<'_> {
             // The plan has another place for most.
             self.turns.insert(module, (0, 0));
         }
+        let packages: Vec<usize> = (0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect();
         let (lists, files): (Vec<_>, Vec<_>) = same.into_iter().unzip();
         let lists: Vec<Value> = lists.iter().map(|list| list.iter().map(import_to_json).collect()).collect();
         let request = json!({
             "command": "load",
-            "setup": self.setup(kind, None, self.artifacts()),
+            "setup": self.setup(kind, None, self.artifacts(&packages)),
             "isModule": kind.is_module,
             "recordsProofs": self.request.recordings == Recorded::Proofs,
             "files": lists,
-            "origins": self.origins(&(0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect::<Vec<_>>()),
+            "origins": self.package_origins(&packages),
         });
         let answer = worker.ask(&request, LOAD_LIMIT)?;
         let version = answer.value["leanVersion"].as_str().unwrap_or("unknown");
@@ -581,11 +699,32 @@ impl Build<'_> {
             "milliseconds": start.elapsed().as_millis() as u64,
             "turns": counts,
         }))?;
-        Ok(worker)
+        Ok(KeptWorker {
+            worker,
+            kind: kind.clone(),
+            key: self.worker_key(&program),
+            packages: self.packages(),
+            told: HashMap::new(),
+            used_before: Duration::ZERO,
+            is_old: false,
+        })
+    }
+
+    /// The versions of finished files that a worker doesn't know yet. The same inputs can give other files, for example if
+    /// proofs were replayed, so the hashes of the files belong to a version.
+    fn new_versions(&self, modules: &[usize], told: &mut HashMap<String, String>) -> Value {
+        let version = |&module: &usize| {
+            let record = self.plan.record(module, None, &self.cache)?;
+            let version = format!("{:016x}-{:016x}", record.inputs, mix_all(record.outputs.parts.iter().copied()));
+            let name = self.name(module).to_string();
+            let is_new = told.insert(name.clone(), version.clone()).as_ref() != Some(&version);
+            is_new.then(|| json!([name, version]))
+        };
+        modules.iter().filter_map(version).collect()
     }
 
     /// For each module, the hash of everything that it was made from.
-    fn origins(&self, modules: &[usize]) -> Value {
+    fn package_origins(&self, modules: &[usize]) -> Value {
         let origin = |&module: &usize| {
             let record = self.plan.record(module, None, &self.cache)?;
             Some(json!([self.name(module), format!("{:016x}", record.inputs)]))
@@ -660,11 +799,16 @@ impl Build<'_> {
     /// Checks files of one kind until none is ready, or until the worker has to be replaced.
     fn use_worker(&mut self, kind: Kind) -> Result<(), String> {
         let limit = self.request.settings.build_megabytes << 20;
-        let mut worker = self.start_worker(&kind)?;
+        let (mut kept, is_prepared) = match self.take_kept_worker(&kind)? {
+            Some(kept) => (kept, true),
+            None => (self.start_worker(&kind)?, false),
+        };
+        let worker = &mut kept.worker;
         let mut running: Vec<Running> = Vec::new();
         let mut refused = Vec::new();
         let (mut answers, mut is_full) = (0, false);
-        let mut turn = None;
+        // A kept worker has its states, and isn't prepared again.
+        let mut turn = is_prepared.then_some((0, 0));
         let mut told = 0;
         let result = loop {
             if running.is_empty()
@@ -673,7 +817,7 @@ impl Build<'_> {
             {
                 turn = self.next_turn(&kind, turn);
                 let Some(turn) = turn else { break Ok(()) };
-                if let Err(problem) = self.prepare(&mut worker, &kind, turn) {
+                if let Err(problem) = self.prepare(worker, &kind, turn) {
                     break Err(problem);
                 }
             }
@@ -685,7 +829,7 @@ impl Build<'_> {
             {
                 let module = self.ready.swap_remove(place);
                 let (check, mut request) = self.start_check(&kind, module, None)?;
-                request["origins"] = self.origins(&self.finished[told..]);
+                request["origins"] = self.new_versions(&self.finished[told..], &mut kept.told);
                 told = self.finished.len();
                 running.push(check);
                 if let Err(problem) = worker.send(&request) {
@@ -698,7 +842,7 @@ impl Build<'_> {
             }
             let answer = match broken {
                 Some(problem) => Err(problem),
-                None => worker.receive(FOREVER),
+                None => self.receive(worker),
             };
             let answer = match answer {
                 Ok(answer) if answer.error().is_none() => answer,
@@ -711,6 +855,13 @@ impl Build<'_> {
             let details = &answer.value;
             if let Some(reason) = details["refused"].as_str() {
                 self.write_log(&json!({"step": "refused", "module": self.name(check.module), "problem": reason}))?;
+                if kept.is_old {
+                    // That can come from earlier builds, and a new worker decides.
+                    (self.say)(&format!("the worker is replaced: {reason}"));
+                    self.ready.push(check.module);
+                    is_full = true;
+                    continue;
+                }
                 let unknown = details["unknownState"].as_str();
                 if let Some(state) = unknown
                     && self.unknown_state.insert(state.into())
@@ -739,8 +890,12 @@ impl Build<'_> {
             self.take_answer(check, details)?;
             is_full = is_full || worker.usage().private_bytes > limit;
         };
-        let usage = worker.stop();
-        self.summary.processor_time += usage.processor_time;
+        if result.is_ok() && !is_full && refused.is_empty() {
+            *self.kept_worker = Some(kept);
+            return Ok(());
+        }
+        let usage = kept.worker.stop();
+        self.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
         self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
         self.write_log(&json!({
             "step": "end of worker",
@@ -749,6 +904,9 @@ impl Build<'_> {
             "processorMilliseconds": usage.processor_time.as_millis() as u64,
             "privateMegabytes": usage.peak_private_bytes >> 20,
         }))?;
+        if let Some(reason) = self.stopped.take() {
+            return Err(reason);
+        }
         if let Err(problem) = result {
             // One of these can be the reason, and `lean` finds out which one.
             (self.say)(&format!("{problem}; its files are checked by lean now"));
@@ -757,6 +915,22 @@ impl Build<'_> {
         self.refused.extend(&refused);
         self.ready.extend(refused);
         Ok(())
+    }
+
+    /// Waits for the next answer, or until the build is to stop. Then `stopped` has the reason.
+    fn receive(&mut self, worker: &mut Worker) -> Result<Answer, String> {
+        loop {
+            match worker.next_event(LOOK_INTERVAL)? {
+                Some(Event::Answer(value)) => return Ok(Answer { value, printed: Vec::new() }),
+                Some(_) => {}
+                None => {
+                    if let Some(reason) = (self.stop_reason)() {
+                        self.stopped = Some(reason.clone());
+                        return Err(reason);
+                    }
+                }
+            }
+        }
     }
 
     /// A folder for the files that belong to one module, until they are finished.
@@ -890,11 +1064,25 @@ impl Build<'_> {
         at(std::fs::write(&unfinished, text), &unfinished)?;
         at(std::fs::rename(&unfinished, &record), &record)?;
         let _ = std::fs::remove_dir_all(&new);
-        self.plan.faulty.remove(&self.plan.modules[module].name);
+        if self.plan.faulty.contains_key(self.name(module)) {
+            let name = self.name(module).to_string();
+            Arc::make_mut(&mut self.plan).faulty.remove(&name);
+        }
         self.summary.built += 1;
         self.finish(module, inputs.interface(outputs.parts))?;
         self.say_progress();
         Ok(true)
+    }
+
+    fn start_empty_worker(&self, jobs: usize) -> Result<Worker, String> {
+        let settings = &self.request.settings;
+        let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
+        self.set_environment(&mut command, jobs);
+        let mut worker = Worker::start(command)?;
+        let kind = Kind { is_module: true, options: "{}".into(), arguments: Vec::new() };
+        let setup = self.setup(&kind, None, json!({}));
+        worker.ask(&json!({"command": "load", "setup": setup, "isModule": true, "files": []}), LOAD_LIMIT)?;
+        Ok(worker)
     }
 
     /// Looks at all finished files of the project, whoever has built them.
@@ -912,14 +1100,11 @@ impl Build<'_> {
             }
         }
         if !open.is_empty() {
-            let settings = &self.request.settings;
-            let jobs = settings.jobs.count();
-            let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
-            self.set_environment(&mut command, jobs);
-            let mut worker = Worker::start(command)?;
-            let kind = Kind { is_module: true, options: "{}".into(), arguments: Vec::new() };
-            let setup = self.setup(&kind, None, json!({}));
-            worker.ask(&json!({"command": "load", "setup": setup, "isModule": true, "files": []}), LOAD_LIMIT)?;
+            let jobs = self.request.settings.jobs.count();
+            // Any worker can do this.
+            let mut kept = self.kept_worker.take();
+            let mut started = if kept.is_none() { Some(self.start_empty_worker(jobs)?) } else { None };
+            let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
             for (open, files) in open.chunks(SAMPLE).zip(files.chunks(SAMPLE)) {
                 let answer = worker.ask(&request_for(files, jobs), LOAD_LIMIT)?;
                 let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
@@ -930,7 +1115,10 @@ impl Build<'_> {
                     self.findings.add(parts, found);
                 }
             }
-            self.summary.processor_time += worker.stop().processor_time;
+            if let Some(worker) = started {
+                self.summary.processor_time += worker.stop().processor_time;
+            }
+            *self.kept_worker = kept;
             self.findings.write();
         }
         for module in self.finished.clone() {
@@ -952,7 +1140,8 @@ impl Build<'_> {
         if modules.is_empty() {
             return Ok(());
         }
-        let artifacts = self.artifacts();
+        let packages: Vec<usize> = (0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect();
+        let artifacts = self.artifacts(&packages);
         let jobs = self.request.settings.jobs.count();
         let results = in_parallel(&modules, jobs, |&module| self.run_lean(module, &artifacts, jobs));
         for (module, result) in modules.into_iter().zip(results) {

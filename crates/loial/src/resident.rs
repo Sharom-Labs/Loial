@@ -4,8 +4,11 @@
 //! the end one with the `reports`. If that last one is missing, there is no result.
 
 use crate::answer::{self, Style};
+use crate::build::{self, BuildRequest, Kept, Targets};
+use crate::experiment::Recorded;
 use crate::service::{Asker, CheckRequest, Service};
 use crate::settings::{Settings, project_root};
+use crate::summary::{summary_to_json, summary_to_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
@@ -127,6 +130,26 @@ fn ask(question: &Question) -> Result<Value, String> {
     talk(connect(&place, &root)?, &request)
 }
 
+/// Lets the process of the project build some files, and prints what comes out. Returns the exit code.
+pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json: bool) -> Result<u8, String> {
+    let find = |file: &PathBuf| file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()));
+    let (files, since) = match &request.targets {
+        Targets::Default => (Vec::new(), None),
+        Targets::Files(files) => (files.iter().map(find).collect::<Result<Vec<_>, _>>()?, None),
+        Targets::Since(commit) => (Vec::new(), Some(commit)),
+    };
+    let question = json!({
+        "command": "build", "targets": files, "since": since, "importers": request.importers, "fresh": request.fresh,
+        "recordings": recordings, "jobs": request.settings.jobs.count(), "here": here, "json": json,
+    });
+    let answers = talk(connect(&Place::of(&request.root)?, &request.root)?, &question)?;
+    let (Some(text), Some(code)) = (answers[0]["text"].as_str(), answers[0]["code"].as_u64()) else {
+        return Err("the answer is incomplete".into());
+    };
+    println!("{text}");
+    u8::try_from(code).map_err(|problem| problem.to_string())
+}
+
 /// The Lean files of a project that differ from the last commit, or that Git doesn't know.
 fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let git = |arguments: &[&str]| -> Result<Vec<PathBuf>, String> {
@@ -205,6 +228,8 @@ struct Shared {
     root: PathBuf,
     place: Place,
     service: Mutex<Service>,
+    /// For builds. They have a worker of their own, because it writes other files.
+    kept: Mutex<Kept>,
     /// The newest request for each file. An older one isn't of interest anymore.
     newest: Mutex<HashMap<PathBuf, u64>>,
     next_number: AtomicU64,
@@ -236,6 +261,7 @@ pub fn serve(root: &Path) -> Result<(), String> {
     let shared = Shared {
         root: root.into(),
         service: Mutex::new(Service::new(root, &scratch)),
+        kept: Mutex::default(),
         place,
         newest: Mutex::default(),
         next_number: AtomicU64::new(0),
@@ -253,7 +279,8 @@ pub fn serve(root: &Path) -> Result<(), String> {
                 scope.spawn(move || {
                     // The command sees a missing answer as "not checked".
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(shared, stream)));
-                    if shared.service.is_poisoned() && !shared.stopping.load(Ordering::SeqCst) {
+                    let is_broken = shared.service.is_poisoned() || shared.kept.is_poisoned();
+                    if is_broken && !shared.stopping.load(Ordering::SeqCst) {
                         let _ = std::fs::remove_file(shared.place.path("sock"));
                         shared.stopping.store(true, Ordering::SeqCst);
                     }
@@ -280,6 +307,9 @@ pub fn serve(root: &Path) -> Result<(), String> {
     });
     if let Ok(mut service) = shared.service.lock() {
         service.stop_worker();
+    }
+    if let Ok(mut kept) = shared.kept.lock() {
+        kept.stop_worker();
     }
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())
@@ -344,6 +374,16 @@ fn answer(shared: &Shared, stream: UnixStream) {
             connection.send(&json!({"reports": []}));
         }
         Some("leave") => shared.leaving.store(true, Ordering::SeqCst),
+        Some("build") => {
+            let connection = Mutex::new(connection);
+            let answer = match build_for(shared, &request, &connection) {
+                Ok(report) => json!({"reports": [report]}),
+                Err(problem) => json!({"problem": problem}),
+            };
+            if let Ok(mut connection) = connection.lock() {
+                connection.send(&answer);
+            }
+        }
         Some("check") => {
             let answer = match check_for(shared, &request, &mut connection) {
                 Ok(reports) => json!({"reports": reports}),
@@ -353,6 +393,59 @@ fn answer(shared: &Shared, stream: UnixStream) {
         }
         _ => {}
     }
+}
+
+fn build_for(shared: &Shared, request: &Value, connection: &Mutex<Connection>) -> Result<Value, String> {
+    let texts = |field: &str| request[field].as_array().into_iter().flatten().filter_map(|text| text.as_str());
+    let jobs = request["jobs"].as_u64().ok_or("the request has no jobs")?;
+    let build = BuildRequest {
+        root: shared.root.clone(),
+        targets: match request["since"].as_str() {
+            Some(commit) => Targets::Since(commit.into()),
+            None => Targets::Files(texts("targets").map(PathBuf::from).collect()),
+        },
+        importers: request["importers"] == true,
+        recordings: Recorded::choose(request["recordings"].as_str())?,
+        fresh: request["fresh"] == true,
+        settings: Settings::read(&shared.root, Some(&jobs.to_string()))?,
+    };
+    let say = |line: &str| {
+        if let Ok(mut connection) = connection.lock() {
+            connection.say(line);
+        }
+    };
+    let stop_reason = || connection.lock().ok().and_then(|mut connection| connection.stop_reason());
+    let mut has_waited = false;
+    let mut kept = loop {
+        match shared.kept.try_lock() {
+            Ok(kept) => break kept,
+            Err(TryLockError::WouldBlock) => {
+                if !std::mem::replace(&mut has_waited, true) {
+                    say("waiting for another build of this project");
+                }
+                std::thread::sleep(LOOK_INTERVAL);
+                stop_reason().map_or(Ok(()), Err)?;
+            }
+            Err(TryLockError::Poisoned(_)) => return Err("an earlier build has failed badly".into()),
+        }
+    };
+    let summary = build::build(&build, &mut kept, &build::Asker { say: &say, stop_reason: &stop_reason });
+    // Together, the workers of a project have no more than the settings allow, as long as nothing runs.
+    let limit = build.settings.megabytes * 1_000_000;
+    let own = kept.private_bytes();
+    let mut service = shared.service.try_lock().ok();
+    let other = service.as_ref().and_then(|service| service.worker_usage()).unwrap_or_default().private_bytes;
+    if own > limit {
+        kept.stop_worker();
+    } else if own + other > limit
+        && let Some(service) = &mut service
+    {
+        service.stop_worker();
+    }
+    let summary = summary?;
+    let here = Path::new(request["here"].as_str().unwrap_or_default());
+    let text = if request["json"] == true { summary_to_json(&summary) } else { summary_to_text(&summary, here) };
+    Ok(json!({"text": text, "code": summary.exit_code()}))
 }
 
 fn check_for(shared: &Shared, request: &Value, connection: &mut Connection) -> Result<Vec<Value>, String> {

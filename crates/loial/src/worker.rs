@@ -103,7 +103,8 @@ fn open_both(path: &Path) -> std::io::Result<(File, File)> {
 pub struct Worker {
     process: Child,
     input: ChildStdin,
-    lines: Receiver<Line>,
+    /// Only for threads that share a reference to the worker without using it.
+    lines: Mutex<Receiver<Line>>,
     is_collected: bool,
 }
 
@@ -136,7 +137,7 @@ impl Worker {
             });
             let _ = sender.send(Line::End);
         });
-        Ok(Worker { process, input, lines, is_collected: false })
+        Ok(Worker { process, input, lines: Mutex::new(lines), is_collected: false })
     }
 
     /// Sends a request, and doesn't wait. After an error here or in `receive`, the worker can't be used anymore.
@@ -146,7 +147,8 @@ impl Worker {
 
     /// Waits for whatever comes next. `None` if nothing came in time.
     pub fn next_event(&mut self, time_limit: Duration) -> Result<Option<Event>, String> {
-        match self.lines.recv_timeout(time_limit) {
+        let lines = self.lines.get_mut().map_err(|_| "the worker can't be used anymore")?;
+        match lines.recv_timeout(time_limit) {
             Ok(Line::Answer(line)) => {
                 let value: Value =
                     serde_json::from_str(&line).map_err(|problem| format!("unreadable answer: {problem}"))?;

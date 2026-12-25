@@ -1,5 +1,5 @@
 use loial::answer::Style;
-use loial::build::{BuildRequest, Targets, build};
+use loial::build::{Asker, BuildRequest, Kept, Targets, build};
 use loial::experiment::{Configuration, Experiment, Method, Recorded};
 use loial::facts::write_facts;
 use loial::jobs::take_argument;
@@ -95,9 +95,14 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
         (None, true) => Targets::Default,
     };
     let settings = Settings::read(&root, jobs)?;
-    let recordings = Recorded::choose(recordings)?;
-    let request = BuildRequest { root, targets, importers, recordings, fresh, settings };
-    let summary = build(&request, &|line| eprintln!("loial: {line}"))?;
+    let recorded = Recorded::choose(recordings)?;
+    let request = BuildRequest { root, targets, importers, recordings: recorded, fresh, settings };
+    // A build of everything can need all the memory that it may have, and nobody waits for the next one.
+    if !importers && !matches!(request.targets, Targets::Default) {
+        return resident::build(&request, recordings, &here, json);
+    }
+    let asker = Asker { say: &|line| eprintln!("loial: {line}"), stop_reason: &|| None };
+    let summary = build(&request, &mut Kept::default(), &asker)?;
     let text = if json { summary_to_json(&summary) } else { summary_to_text(&summary, &here) };
     println!("{text}");
     Ok(summary.exit_code())

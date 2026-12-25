@@ -90,8 +90,18 @@ public def ReadModules.addOrigins (modules : ReadModules) (origins : Array (Stri
     BaseIO Unit := do
   if areOwn then
     modules.ownModules.modify fun known => origins.foldl (init := known) (·.insert ·.1.toName)
+    -- What was read from another version doesn't count anymore.
+    let before ← modules.origins.get
+    for (name, origin) in origins do
+      if before[name.toName]?.any (· != origin) then
+        modules.byName.modify (·.erase name.toName)
+        modules.facts.modify (·.erase name.toName)
   modules.origins.modify fun known => origins.foldl (init := known) fun known (name, origin) =>
     known.insert name.toName origin
+
+/-- Tells where more modules of packages are. -/
+public def ReadModules.withArtifacts (modules : ReadModules) (artifacts : NameMap ImportArtifacts) : ReadModules :=
+  { modules with artifacts := artifacts.foldl (init := modules.artifacts) (·.insert · ·) }
 
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
   return {
@@ -151,7 +161,12 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
   if let some known := (← modules.facts.get)[name]? then
     if source.all (·.key == known.key) then
       return known
-  let key := source.elim name.toString (·.key)
+  -- Other versions of a module of the project have other keys.
+  let key ← match source with
+    | some source => pure source.key
+    | none =>
+      let origin := (← modules.origins.get).getD name ""
+      pure <| if (← modules.ownModules.get).contains name then s!"{name}@{origin}" else name.toString
   let read ← modules.get name
   let initializes := (read.parts ++ read.irParts).any (hasInitializers ·.1)
   let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size

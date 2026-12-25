@@ -169,6 +169,7 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        let _ = self.run(env!("CARGO_BIN_EXE_loial"), &["stop"]);
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.folder);
             let _ = std::fs::remove_file(self.settings());
@@ -448,6 +449,107 @@ fn a_replay_leaves_the_public_part_as_it_was() {
     let second = read();
     // Only the private part differs, because Lean makes no helpers for a finished proof.
     assert!(first == second);
+}
+
+/// One process answers many requests, in which proofs and statements change, forth and back, with an error between them.
+/// Another folder has the same texts, and Lake builds them there.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn many_requests_to_one_process_give_the_files_of_lake() {
+    let (ours, theirs) = (Project::new("many"), Project::new("many-lake"));
+    let base = "module\n\npublic section\n\n@[expose] def before : Nat → Nat\n  | 0 => 7\n  | n + 1 => n\n";
+    let write = |name: &str, text: &str| [&ours, &theirs].iter().for_each(|project| project.write_module(name, text));
+    write("Base", base);
+    write(
+        "Leaf",
+        "module\n\nimport Small.Middle\n\ntheorem leaf (n : Nat) (h : 0 < n) : (Sixth.uses n h).val + 0 = 0 := by\n  rw [Nat.add_zero]\n  exact Seventh.last n h\n",
+    );
+    let read = |project: &Project, file: &str| {
+        std::fs::read(project.folder.join(".lake/build/lib/lean/Small").join(file)).unwrap()
+    };
+    // Lake writes the manifest, and a worker isn't kept if that changes.
+    ours.run("lake", &["build", "--no-build"]);
+    let mut starts = 0;
+    for request in 0..20 {
+        let proof = ["omega", "exact Nat.le_of_lt h", "skip; omega"][request % 3];
+        let middle = MANY_PROOFS.replacen("by omega", &format!("by {proof}"), 1);
+        // Importers see this.
+        write("Base", &if request % 7 == 4 { base.replace("| 0 => 7", "| 0 => 8") } else { base.into() });
+        write("Middle", &middle);
+        let is_wrong = request == 5 || request == 11;
+        if is_wrong {
+            write("Middle", &middle.replace("b * 1 = b", "b * 1 = a"));
+        }
+        // `--fresh` runs all proofs, so that even the private parts are the same.
+        let is_fresh = [1, 2, 13, 19].contains(&request);
+        let arguments = ["build", "--fresh", "Small/Leaf.lean"];
+        let arguments: Vec<&str> = arguments.into_iter().filter(|text| is_fresh || *text != "--fresh").collect();
+        let output = ours.run(env!("CARGO_BIN_EXE_loial"), &arguments);
+        let said = format!("{output:?}");
+        starts += said.matches("starting a worker").count();
+        assert!(starts == 1, "request {request}: {said}");
+        assert_eq!(output.status.code(), Some(i32::from(is_wrong)), "request {request}: {said}");
+        assert_eq!(theirs.run("lake", &["build", "Small.Leaf"]).status.success(), !is_wrong);
+        if is_wrong {
+            continue;
+        }
+        let all = ["olean", "olean.server", "olean.private", "ir", "ir.sig", "ilean"];
+        for module in ["Base", "Middle", "Leaf"] {
+            for part in if is_fresh { &all[..] } else { &all[..1] } {
+                let file = format!("{module}.{part}");
+                assert!(read(&ours, &file) == read(&theirs, &file), "request {request}: {file}");
+            }
+        }
+        let output = ours.run("lake", &["build", "--no-build", "Small.Leaf"]);
+        assert!(output.status.success(), "request {request}: {output:?}");
+    }
+}
+
+/// Agents use both. Neither builds again what the other one has built, and Loial sees new files although its process has
+/// read the old ones.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn lake_and_a_process_that_stays_take_turns() {
+    let project = Project::new("turns");
+    let leaf = ["Small/Leaf.lean"];
+    assert_eq!(project.loial(&leaf).0, 0);
+    // Lake builds an import that the process has read.
+    project.write_module("Base", &BASE.replace("three : Nat := 3", "three : Nat := 4"));
+    project.write_module("Middle", &MIDDLE.replace("three = 3", "three = 4"));
+    assert!(project.run("lake", &["build", "Small.Middle"]).status.success());
+    let (code, answer) = project.loial(&leaf);
+    assert_eq!((code, names(&answer["unfinished"])), (1, vec!["Small.Leaf"]));
+    project.write_module("Leaf", &LEAF.replace("= 3", "= 4"));
+    let (code, answer) = project.loial(&leaf);
+    assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &1.into(), &2.into()));
+    let output = project.run("lake", &["build", "--no-build", "Small.Leaf"]);
+    assert!(output.status.success(), "{output:?}");
+    // Nothing is left of Lake's or Loial's files.
+    std::fs::remove_dir_all(project.folder.join(".lake/build/lib")).unwrap();
+    let (code, answer) = project.loial(&leaf);
+    assert_eq!((code, &answer["built"]), (0, &3.into()));
+}
+
+/// The one who asked has gone, so the build ends. The next one starts from what is finished.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn an_interrupted_request_leaves_nothing_wrong() {
+    let project = Project::new("interrupted");
+    let leaf = ["Small/Leaf.lean"];
+    assert_eq!(project.loial(&leaf).0, 0);
+    let endless = "set_option maxHeartbeats 0 in\ntheorem endless : 1 = 2 := by\n  repeat (first | skip)\n";
+    project.write_module("Leaf", &format!("{LEAF}\n{endless}"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
+    command.args(["build", "Small/Leaf.lean"]).current_dir(&project.folder).env("LOIAL_JOBS", "2");
+    let mut child = command.env("LOIAL_SETTINGS", project.settings()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!project.run("lake", &["build", "--no-build", "Small.Leaf"]).status.success());
+    project.write_module("Leaf", &LEAF.replace("  exact three_eq", "  rfl"));
+    let (code, answer) = project.loial(&leaf);
+    assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &1.into(), &2.into()));
 }
 
 /// Everything above a file gets another key if a single byte differs.

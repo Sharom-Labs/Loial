@@ -70,6 +70,16 @@ private def listState (worker : Worker) (request : Json) : IO (Worker × Json) :
       "reason": $(state.reason) }
   return (worker, json% { "unknownState": $(states) })
 
+private structure MoreRequest where
+  importArts : NameMap ImportArtifacts
+  origins : Array (String × String)
+  deriving FromJson
+
+/-- Adds modules of packages that the first files didn't need. -/
+private def more (worker : Worker) (request : MoreRequest) : IO (Worker × Json) := do
+  worker.modules.addOrigins (areOwn := false) request.origins
+  return ({ worker with modules := worker.modules.withArtifacts request.importArts }, json% {})
+
 private def withId (id : Json) (value : Json) : Json :=
   value.mergeObj (json% { "id": $(id) })
 
@@ -117,6 +127,7 @@ private partial def serve (options : Options) (worker : Task (Except IO.Error (O
       -- It mostly waits for its commands, so it has a thread of its own.
       run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
     | "prepare", some worker => run .max do prepare worker request
+    | "more", some worker => run .max do more worker (← IO.ofExcept (fromJson? request))
     | "axioms", some worker => run .max do axioms worker request
     | "state", some worker => run .max do listState worker request
     | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
