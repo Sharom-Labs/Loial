@@ -605,6 +605,8 @@ request that nobody waits for anymore.
 
 **Memory.** While nothing runs, the two workers of a folder together have no more than `megabytes` (2,000 by default), not
 counting mapped files. Otherwise, one of them is ended.
+Three processes for three folders with the same packages, each after two small builds, had 0.50, 0.58, and 0.57 GB of
+their own, and shared 1.4 GB of mapped files.
 
 **Many files.** A kept worker is used only if few files are left. For more, a new one with a plan for all of them is better.
 
