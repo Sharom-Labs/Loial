@@ -692,6 +692,33 @@ fn namespaces_of_private_imports_are_registered_again() {
     assert_same_as_lake(&project);
 }
 
+/// Two modules give attributes to a theorem of a third one. Lean notes both for whoever uses the theorem, in the order in
+/// which the file imports them.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn modules_with_attributes_are_noted_in_the_order_of_the_imports() {
+    let project = Project::new("attributes");
+    let common = "public def size : Nat := 3\npublic theorem size_eq : size = 3 := by unfold size; rfl\n";
+    project.write_module("Common", &format!("module\n\n{common}"));
+    for (name, attribute) in [("One", "simp"), ("Two", "grind =")] {
+        let text = format!("module\n\npublic import Small.Common\n\nattribute [{attribute}] size_eq\n");
+        project.write_module(name, &text);
+    }
+    let files = [
+        ("First", "import Small.One\nimport Small.Two"),
+        ("Swapped", "import Small.Two\nimport Small.One"),
+        ("Late", "import Small.Two\nimport Small.Middle\nimport Small.One"),
+    ];
+    for (name, imports) in files {
+        project.write_module(
+            name,
+            &format!("module\n\n{imports}\n\ntheorem {name}.uses : size = 3 := by simp only [size_eq]\n"),
+        );
+    }
+    assert_eq!(project.loial(&["-j", "1"]).0, 0);
+    assert_same_as_lake(&project);
+}
+
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn errors_stop_only_what_depends_on_them() {

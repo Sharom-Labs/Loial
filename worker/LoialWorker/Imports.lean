@@ -2,6 +2,7 @@ module
 
 public import Lean.Environment
 public import Lean.Data.Json
+import Std.Data.HashMap.AdditionalOperations
 public import LoialWorker.Initializers
 public import LoialWorker.Fingerprint
 import all LoialWorker.Initializers
@@ -559,12 +560,21 @@ private def canContinue (entries : Array (Array α)) (oldPlaces : Array Nat) (is
 
 /--
 Extensions whose import function uses the place of a module's entries as the module's number. All others in Lean and the
-packages of our library only go through the entries. The one for namespaces looks whether a module is a public import; its
-result doesn't depend on the order.
+packages of our library only go through the entries. The one for namespaces looks whether a module is a public import. The
+order matters only for `indirectModUseExt`; `sortIndirectUses` takes care of that.
 -/
 private def wantsModuleNumbers : List Name :=
   -- Initializers have run already.
   [regularInitAttr.ext.name, exportedAxiomsExt.name, indirectModUseExt.name, namespacesExt.name]
+
+/--
+Puts the modules that say something about a name into the file's order. `indirectModUseExt` lists their numbers in the order
+of the state, and Lean writes the uses of modules into the compiled file in the order of this list.
+-/
+private def sortIndirectUses (places : Array Nat) (state : List IndirectModUse × Std.HashMap Name (Array ModuleIdx)) :
+    List IndirectModUse × Std.HashMap Name (Array ModuleIdx) :=
+  (state.1, state.2.map fun _ numbers =>
+    if numbers.size < 2 then numbers else numbers.qsort fun one other => places[one]! < places[other]!)
 
 /--
 Adds modules to a kept state. An extension's state changes only if one of the modules has entries for it, or if the file
@@ -675,7 +685,9 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
           pure (unsafeCast grown)
       | none =>
         let isByNumber := wantsModuleNumbers.contains extension.name
-        extension.addImportedFn (if isByNumber then old.importedEntries else sorted.map (old.importedEntries[·]!)) context
+        let entries := if isByNumber then old.importedEntries else sorted.map (old.importedEntries[·]!)
+        let made ← extension.addImportedFn entries context
+        pure <| if extension.name == indirectModUseExt.name then unsafeCast (sortIndirectUses places (unsafeCast made)) else made
     env := extension.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env { old with state := newState }
     finish extension.name.toString (isExtension := !continues)
   -- Attributes can have been registered since the state was made, too.
