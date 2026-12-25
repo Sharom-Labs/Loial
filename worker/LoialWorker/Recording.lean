@@ -4,6 +4,7 @@ public import Lean.Elab.Tactic.Basic
 public import LoialWorker.Fingerprint
 import LoialWorker.ProofText
 import Lean.ExtraModUses
+import Lean.ReservedNameAction
 import all Lean.Util.CollectAxioms
 import all Lean.ScopedEnvExtension
 import all Lean.ExtraModUses
@@ -59,7 +60,15 @@ public structure Recording where
 /-- One block of the current file: the number of the replayed recording, or a new one. -/
 public structure Block where
   public position : String.Pos.Raw
+  public stop : String.Pos.Raw
   public content : Nat ⊕ Recording
+
+/--
+Whether a linter says that a tactic never ran, or did nothing. That says nothing about a proof that was replayed, because
+none of its tactics ran.
+-/
+public def isAboutTacticsThatRan (message : Message) : Bool :=
+  [`linter.unusedTactic, `linter.unreachableTactic].contains message.kind
 
 /-- What the calls of one tactic took in a file. -/
 public structure Costs where
@@ -264,6 +273,10 @@ private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording)
   let .ok uses := Json.parse uses >>= fromJson? (α := Array ModuleUse)
     | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
+  -- Theorems such as `f.eq_1` exist only when a tactic has asked for them.
+  for name in proof.getUsedConstants do
+    if !(← getEnv).contains name && isReservedName (← getEnv) name then
+      try executeReservedNameAction name catch _ => pure ()
   let env ← getEnv
   if !proof.getUsedConstants.all (env.contains ·) then
     return .error "not replayed: something that the proof uses is gone"
@@ -317,7 +330,7 @@ private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
 public def nothingLeft : String := "".pushn '0' 32
 
 private def addBlock (stx : Syntax) (content : Nat ⊕ Recording) : TacticM Unit :=
-  changeSession fun s => { s with blocks := s.blocks.push { position := stx.getPos?.getD 0, content } }
+  changeSession fun s => { s with blocks := s.blocks.push { position := stx.getPos?.getD 0, stop := stx.getTailPos?.getD 0, content } }
 
 private def countReason (reason : String) : TacticM Unit :=
   changeSession fun s => { s with reasons := s.reasons.alter reason (some <| ·.getD 0 + 1) }

@@ -131,10 +131,15 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
       | some next => match ← waitFor next.task deadline with
         | some next => pure (some next)
         | none => return ← stop
+    let isOld := old.contains (unsafe ptrAddrUnsafe command.elabSnap.resultSnap.task)
+    let reused ← reusedProofs.get
+    let isReused := (nameOfDeclaration? command.stx).any fun declaration => reused.any (declaration[0].getId.isSuffixOf ·)
     let mut messages := #[]
     let mut commandErrors := 0
     for snapshot in #[command.toSnapshot] ++ tree.getAll do
       for message in snapshot.diagnostics.msgLog.unreported do
+        if isReused && isAboutTacticsThatRan message then
+          continue
         if message.severity matches .error then
           commandErrors := commandErrors + 1
         if name.isNone && message.data.hasTag (· == `hasSorry) then
@@ -147,9 +152,6 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
     result := { result with errors := result.errors + commandErrors }
     if !messages.isEmpty then
       result := { result with withMessages := result.withMessages ++ name.toArray }
-    let isOld := old.contains (unsafe ptrAddrUnsafe command.elabSnap.resultSnap.task)
-    let reused ← reusedProofs.get
-    let isReused := (nameOfDeclaration? command.stx).any fun declaration => reused.any (declaration[0].getId.isSuffixOf ·)
     if isReused || isOld && name.any untested.contains then
       result := { result with untested := result.untested ++ name.toArray }
       if commandErrors > 0 then

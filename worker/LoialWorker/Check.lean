@@ -139,15 +139,23 @@ public def Worker.keep (worker : Worker) (state : KeptState) (report : StateRepo
     let kept := worker.kept.push state
     { worker with kept := kept.extract (kept.size - keptStatesLimit) }
 
-/-- Waits for all commands. Returns their messages as `lean --json` prints them, and whether one is an error. -/
-private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Json × Bool) := do
+/-- Waits for all commands. -/
+private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Message) := do
   IO.wait (← snapshots.waitAll)
+  return snapshots.getAll.flatMap (·.diagnostics.msgLog.unreported.toArray)
+
+/-- The messages as `lean --json` prints them, and whether one is an error. -/
+private def showMessages (messages : Array Message) (fileMap : FileMap) (session : Session) : IO (Array Json × Bool) := do
+  let replayed := session.blocks.filter (·.content matches .inl _)
   let mut texts := #[]
   let mut hasErrors := false
-  for snapshot in snapshots.getAll do
-    for message in snapshot.diagnostics.msgLog.unreported do
-      hasErrors := hasErrors || message.severity matches .error
-      texts := texts.push (← message.toJson)
+  for message in messages do
+    if isAboutTacticsThatRan message then
+      let position := fileMap.ofPosition message.pos
+      if replayed.any fun block => block.position <= position && position < block.stop then
+        continue
+    hasErrors := hasErrors || message.severity matches .error
+    texts := texts.push (← message.toJson)
   return (texts, hasErrors)
 
 /-- Files that are being checked, and whether another one ran at the same time at any point. -/
@@ -214,8 +222,9 @@ where
   startSession setup.name inputCtx.inputString report.syntaxPrint request.recordings
   let snapshot ← startCommands inputCtx header parserState messages env options
   let snapshots := Language.toSnapshotTree snapshot
-  let (messages, hasErrors) ← collectMessages snapshots
+  let messages ← collectMessages snapshots
   let recorded ← endSession setup.name
+  let (messages, hasErrors) ← showMessages messages inputCtx.fileMap recorded
   let some final := Language.Lean.waitForFinalCmdState? snapshot
     | return json% { "ok": false, "messages": $(messages) }
   let trees := snapshots.getAll.filterMap (·.infoTree?)

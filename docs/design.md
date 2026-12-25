@@ -396,6 +396,14 @@ A recording can't make a false proof pass, because the kernel checks it. It can 
 for example after a `simp` lemma was removed. The theorem is still proved, but its text no longer proves it. A build
 without recordings finds this, and is part of every release.
 
+Two things that no tactic does in a replay have to be made up for:
+
+- Theorems such as `f.eq_1` exist only after a tactic has asked for them. A replay asks Lean for those that the proof uses.
+  Without that, 2,999 of about 41,000 blocks of our library were searched again although nothing had changed.
+- Linters that watch tactics say of a replayed proof that its tactics never ran. Loial drops these messages. It also has no
+  true ones about replayed proofs, such as "unused tactic" or "`tac1; tac2` would suffice". `--fresh` shows them. They
+  could be recorded, too, if anybody misses them.
+
 ### Files
 
 - One file per Lean file, in the hidden folder `.loial/`, which mirrors the source tree. It isn't in version control.

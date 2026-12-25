@@ -211,6 +211,22 @@ fn a_failed_replay_becomes_a_search() {
     assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
 }
 
+/// Lean makes theorems such as `half.eq_2` only when a tactic asks for them, and in a replay no tactic runs.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_replay_finds_equation_theorems() {
+    let project = Project::new("equations");
+    let base = "def before : Nat → Nat\n  | 0 => 7\n  | n + 1 => n\n";
+    project.write_module("Base", base);
+    let statement = "theorem middle (g : Nat → Nat) (n : Nat) : g (before (n + 1)) = g n";
+    project.write_module("Middle", &format!("import Small.Base\n{statement} := by rw [before]\n"));
+    let middle = ["Small/Middle.lean"];
+    assert_eq!(project.loial(&middle).0, 0);
+    project.write_module("Base", &format!("{base}def six : Nat := 6\n"));
+    let (code, answer) = project.loial(&middle);
+    assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
+}
+
 /// Everything above a file gets another key if a single byte differs.
 #[test]
 #[ignore = "needs Lean and a built worker"]
