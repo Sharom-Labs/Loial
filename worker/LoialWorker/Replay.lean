@@ -195,6 +195,17 @@ private def elabReusable : Term.TermElab := fun stx expected? => do
         return proof
   Term.elabTerm stx[1] expected?
 
+/--
+Passes a declaration on to Lean. In a build, this can't be `throwUnsupportedSyntax`: Lean would then go back to the state
+before it tried macros, and number the next names in the same command differently (`deriving DecidableEq, Repr`). While
+someone edits the file, Lean has to know that its own elaborator runs, so that it can go on in the middle of a proof.
+-/
+private def passOn : Command.CommandElab := fun stx => do
+  if ← isRecording (← getEnv).mainModule then
+    Command.elabDeclaration stx
+  else
+    throwUnsupportedSyntax
+
 /-- Marks the proof of a plain theorem, so that `elabReusable` sees it with its goal. -/
 private def elabTheorem : Command.CommandElab := fun stx => do
   let earlier ← earlierVersions.get
@@ -204,10 +215,10 @@ private def elabTheorem : Command.CommandElab := fun stx => do
     return ← Command.withScope (fun scope => { scope with opts := warn.sorry.set scope.opts true }) do
       Command.elabDeclaration stx
   unless decl.isOfKind ``Parser.Command.theorem && decl[3].isOfKind ``Parser.Command.declValSimple do
-    throwUnsupportedSyntax
+    return ← passOn stx
   let value := decl[3]
-  let some proofStart := value.getPos? | throwUnsupportedSyntax
-  let some start := stx.getPos? | throwUnsupportedSyntax
+  let some proofStart := value.getPos? | passOn stx
+  let some start := stx.getPos? | passOn stx
   -- Only these are sure to go to the kernel as a whole, with a type that the proof has no influence on.
   let elabMarked (stx : Syntax) : Command.CommandElabM Unit :=
     let mark (options : Options) := options.set insideTheorem proofStart.byteIdx |>.set commandStart start.byteIdx
@@ -215,7 +226,7 @@ private def elabTheorem : Command.CommandElab := fun stx => do
       Command.elabDeclaration stx
   -- `termination_by`, `decreasing_by`, or `where`.
   unless value[2].getArgs.all (·.isNone) && value[3].isNone do
-    throwUnsupportedSyntax
+    return ← passOn stx
   if ← isRecording (← getEnv).mainModule then
     return ← elabMarked stx
   let some first := decl[1].getPos? | throwUnsupportedSyntax

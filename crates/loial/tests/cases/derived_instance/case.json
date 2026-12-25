@@ -1,0 +1,8 @@
+{
+ "about": "a module that is imported both normally and as `meta`, over several paths",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

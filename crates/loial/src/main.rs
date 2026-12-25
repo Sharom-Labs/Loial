@@ -24,11 +24,10 @@ usage:
       --recordings proofs | searches           as for `experiment`
       --json                                   for programs
                                                Exit code: 0 finished, 1 rejected by Lean, 2 not checked
-  loial check [OPTIONS] [FILE...]              check files that are being edited, and the files that import them and name
-                                               something that has changed. Without files: all that differ from the
-                                               last commit.
+  loial check [OPTIONS] [FILE...]              check files that are being edited, and everything that they import.
+                                               Without files: all that differ from the last commit.
       --limit SECONDS                          for each command of a file (default 60)
-      --fresh                                  reuse no proofs
+      --fresh                                  run the text of every proof, and reuse none
       --importers                              also check the files that import the given ones and see a change
       --full                                   show long messages completely, and warnings
       --json                                   for programs

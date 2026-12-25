@@ -157,15 +157,19 @@ private initialize activeFiles : IO.Ref (NameMap Bool) ← IO.mkRef {}
 If a shared reference has changed while several files were checked, it isn't known which of them did it, and what the
 others have seen. So none of them counts.
 -/
-private def checkingWithOthers (file : Name) (sees : Name → Bool) (check : IO Json) : IO Json := do
-  activeFiles.modify fun files =>
+private def checkingWithOthers (file : Name) (state : KeptState) (check : IO Json) : IO Json := do
+  let isAlone ← activeFiles.modifyGet fun files =>
     let others : NameMap Bool := files.foldl (fun files name _ => files.insert name true) {}
-    others.insert file !files.isEmpty
+    (files.isEmpty, others.insert file !files.isEmpty)
+  if isAlone then
+    renewCaches state.keys
   let answer ← try check finally pure ()
   let hadCompany ← activeFiles.modifyGet fun files => ((files.find? file).getD true, files.erase file)
   if hadCompany then
+    if ← areCachesFilled then
+      return json% { "ok": false, "refused": "a search has looked at the imports while several files were checked" }
     for (name, mod) in ← findChangedReferences do
-      if sees mod then
+      if state.sees mod then
         return json% { "ok": false, "refused": $(s!"{name} has changed while several files were checked") }
   return answer
 
@@ -190,6 +194,9 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
     | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })
     | .inr made => pure made
   let worker := worker.keep state report
+  if let some name ← unknownStateFor? state.sees then
+    let reason := s!"code can change {name}, so it needs a process of its own"
+    return (worker, return json% { "ok": false, "refused": $(reason), "unknownState": $(name) })
   let env ← state.startFile setup imports
   let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options
@@ -198,7 +205,7 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let check := do
     try finish request inputCtx header parserState messages env options report
     finally releaseCaches env
-  return (worker, checkingWithOthers setup.name state.sees check)
+  return (worker, checkingWithOthers setup.name state check)
 where
   finish (request : CheckRequest) (inputCtx : Parser.InputContext) (header : HeaderSyntax)
     (parserState : Parser.ModuleParserState) (messages : MessageLog) (env : Environment) (options : Options)

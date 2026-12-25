@@ -1,0 +1,11 @@
+{
+ "about": "a counter inside a structure",
+ "compile": [
+  "A"
+ ],
+ "check": [
+  "F",
+  "G"
+ ],
+ "jobs": 1
+}

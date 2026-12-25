@@ -1,0 +1,12 @@
+{
+ "about": "`exact?` keeps what it knows about the imports for the whole process",
+ "compile": [
+  "A",
+  "B"
+ ],
+ "check": [
+  "F",
+  "G"
+ ],
+ "jobs": 1
+}

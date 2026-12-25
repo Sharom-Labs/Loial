@@ -5,6 +5,7 @@ pub mod cbor;
 pub mod experiment;
 pub mod facts;
 pub mod header;
+pub mod hints;
 pub mod install;
 pub mod interface;
 pub mod jobs;

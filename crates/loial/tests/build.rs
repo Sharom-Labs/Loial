@@ -33,6 +33,32 @@ theorem uses : three + 0 = 3 := by
   exact three_eq
 ";
 
+/// Names of bound variables have numbers here, and these depend on everything before them in the same command.
+const DERIVED: &str = "module
+
+public section
+
+inductive Color where
+  | red
+  | green
+  deriving DecidableEq, Repr, Inhabited, Hashable
+
+structure Point where
+  x : Nat
+  y : Nat
+  deriving DecidableEq, Repr, BEq
+
+macro \"several\" : command => `(
+  example : True := trivial
+  theorem $(Lean.mkIdent `one) (a b : Nat) (h : a < b) : a ≤ b := by omega
+  def $(Lean.mkIdent `length) : List Nat → Nat
+    | [] => 0
+    | _ :: rest => $(Lean.mkIdent `length) rest + 1
+  termination_by list => list.length
+  deriving instance Ord for $(Lean.mkIdent `Color))
+several
+";
+
 /// Without the module system.
 const OLD: &str = "import Small.Base
 
@@ -134,6 +160,36 @@ fn lake_accepts_the_result() {
     let (code, answer) = project.loial(&[]);
     assert_eq!((code, &answer["built"], &answer["finishedBefore"]), (0, &3.into(), &1.into()));
     assert!(project.lake_agrees());
+}
+
+/// Everything above a file gets another key if a single byte differs.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_are_the_same_as_those_of_lake() {
+    let project = Project::new("bytes");
+    project.write_module("Derived", DERIVED);
+    let read_all = || {
+        let compiled = project.folder.join(".lake/build/lib/lean/Small");
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(compiled).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            // Traces also have messages and times.
+            if !name.contains(".trace") {
+                files.push((name, std::fs::read(entry.path()).unwrap()));
+            }
+        }
+        files.sort_unstable();
+        files
+    };
+    assert_eq!(project.loial(&[]).0, 0);
+    let ours = read_all();
+    std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
+    assert!(project.run("lake", &["build"]).status.success());
+    let theirs = read_all();
+    let names = |files: &[(String, Vec<u8>)]| files.iter().map(|file| file.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&ours), names(&theirs));
+    let different: Vec<_> = ours.iter().zip(&theirs).filter(|(a, b)| a != b).map(|(a, _)| &a.0).collect();
+    assert!(different.is_empty(), "{different:?}");
 }
 
 #[test]

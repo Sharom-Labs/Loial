@@ -168,6 +168,8 @@ struct Build<'request> {
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
+    /// State in packages that nobody has reviewed.
+    unknown_state: HashSet<String>,
     /// Some modules run code when they are imported, and that can't be undone in a process. So each file has a place: the
     /// process that can check it, and its turn there. Later turns have imported more.
     turns: HashMap<usize, (usize, usize)>,
@@ -224,6 +226,7 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
         cache,
         ready: Vec::new(),
         refused: HashSet::new(),
+        unknown_state: HashSet::new(),
         turns: HashMap::new(),
         for_lean: Vec::new(),
         folder,
@@ -725,7 +728,13 @@ impl Build<'_> {
             let details = &answer.value;
             if let Some(reason) = details["refused"].as_str() {
                 self.write_log(&json!({"step": "refused", "module": self.name(check.module), "problem": reason}))?;
-                if answers == 0 || self.refused.contains(&check.module) {
+                let unknown = details["unknownState"].as_str();
+                if let Some(state) = unknown
+                    && self.unknown_state.insert(state.into())
+                {
+                    (self.say)(&format!("code can change {state} so lean checks each file that sees it"));
+                }
+                if answers == 0 || unknown.is_some() || self.refused.contains(&check.module) {
                     self.for_lean.push(check.module);
                 } else {
                     refused.push(check.module);

@@ -4,6 +4,7 @@
 //! it was made from the same text, with the same options, and with imports that show the same. See `versions`.
 
 use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
+use crate::hints::hints;
 use crate::interface::{Inputs, PARTS};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
 use crate::plan::Plan;
@@ -55,6 +56,8 @@ pub struct Report {
     /// Why it isn't checked, or why it is rejected although Lean has no error for it.
     pub reason: Option<String>,
     pub messages: Vec<Message>,
+    /// What could help with the errors.
+    pub hints: Vec<String>,
     /// All declarations of the file, also those that Lean makes itself.
     pub declarations: u64,
     /// Named commands whose proof or result is known from an earlier version.
@@ -84,6 +87,7 @@ impl Report {
             verdict: Verdict::Incomplete,
             reason: None,
             messages: Vec::new(),
+            hints: Vec::new(),
             declarations: 0,
             reused: 0,
             anew: 0,
@@ -256,6 +260,11 @@ impl Service {
         let changed = self.changed_since(&check.seen);
         if !changed.is_empty() {
             return Err(Problem::Stopped(format!("changed during the check: {}", changed.join(", "))));
+        }
+        if matches!(result, Err(Problem::Failed(_))) {
+            let plan = &check.seen.plan;
+            let is_imported = |module: &str| plan.find(module).is_some();
+            check.report.hints = hints(&workspace, &check.report.messages, jobs, is_imported);
         }
         result?;
         self.check_importers(&mut check, &target)

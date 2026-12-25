@@ -3,6 +3,7 @@ module
 public import Lean.Elab.Frontend
 import LoialWorker.Check
 import LoialWorker.Facts
+import LoialWorker.Initializers
 import LoialWorker.Quick
 import LoialWorker.Recording
 
@@ -59,6 +60,16 @@ private def axioms (worker : Worker) (request : Json) : IO (Worker × Json) := d
   let files ← IO.ofExcept (request.getObjValAs? (Array (Array System.FilePath × Bool)) "files")
   return (worker, json% { "axioms": $(← files.mapM fun (parts, findSorry) => axiomsOfFile parts findSorry) })
 
+/-- Lists the unknown state that comes with some imports, so that somebody can review it. -/
+private def listState (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  let imports ← IO.ofExcept (request.getObjValAs? (Array Import) "imports")
+  let .inr _ ← makeState worker.settings worker.modules worker.shared imports
+    | throw <| IO.userError "these imports need a new process"
+  let states := (← unknownState.get).toList.toArray.flatMap fun (mod, states) => states.map fun state =>
+    json% { "module": $(mod), "name": $(state.name), "print": $(state.print), "wasReviewed": $(state.wasReviewed),
+      "reason": $(state.reason) }
+  return (worker, json% { "unknownState": $(states) })
+
 private def withId (id : Json) (value : Json) : Json :=
   value.mergeObj (json% { "id": $(id) })
 
@@ -107,6 +118,7 @@ private partial def serve (options : Options) (worker : Task (Except IO.Error (O
       run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
     | "prepare", some worker => run .max do prepare worker request
     | "axioms", some worker => run .max do axioms worker request
+    | "state", some worker => run .max do listState worker request
     | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
     | command, _ => run .max (throw <| IO.userError s!"can't do '{command}' now")
   serve options next

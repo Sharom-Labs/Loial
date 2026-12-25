@@ -238,6 +238,9 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
     | .error problem => return (worker, json% { "ok": false, "problem": $(toString problem) })
   let mut worker := worker.keep state report
+  if let some reason ← takeProcess? state.sees then
+    return (worker, json% { "ok": false, "refused": $(reason) })
+  renewCaches state.keys
   let stateMilliseconds ← since start
   -- Results of the commands before the edit stay valid only if the file still sees exactly the same.
   let headerText := String.Pos.Raw.extract request.text 0 parserState.pos

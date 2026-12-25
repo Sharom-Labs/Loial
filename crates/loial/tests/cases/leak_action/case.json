@@ -1,0 +1,11 @@
+{
+ "about": "a counter that no type shows: only a function that the initializer calls creates a reference",
+ "compile": [
+  "A"
+ ],
+ "check": [
+  "F",
+  "G"
+ ],
+ "jobs": 1
+}

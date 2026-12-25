@@ -24,6 +24,42 @@ Loial's goals:
 Lean's kernel checks every proof, as in a standard build. Loial decides what is checked, when, and where, but never
 whether a proof is right.
 
+## Installation
+
+You need [Rust](https://rustup.rs), and the Lean project's own [elan](https://github.com/leanprover/elan). One command installs
+a fixed version of Loial:
+
+```sh
+cargo install --locked --git https://github.com/Sharom-Labs/Loial --rev COMMIT loial
+```
+
+The worker has to be compiled with the project's version of Lean. Loial does that by itself the first time that a project
+needs it, and keeps the result in `~/.cache/loial` for all projects and working copies. For now, that is Lean 4.36.0 only.
+
+For a `justfile`:
+
+```just
+loial_rev := "COMMIT"
+
+setup-loial:
+    @command -v cargo >/dev/null || { echo "Loial needs Rust: https://rustup.rs"; exit 2; }
+    cargo install --locked --git https://github.com/Sharom-Labs/Loial --rev {{loial_rev}} loial
+
+build *FILES:
+    loial build {{FILES}}
+```
+
+## Building
+
+`loial build` works in every folder of a Lake project, and needs no configuration of its own. It asks Lake about the project,
+and writes compiled files where Lake expects them, so `lake build` goes on from there. Downloaded packages have to be there
+already: `lake exe cache get` gets Mathlib.
+
+- `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import.
+- A file with an error stops only what depends on it. The next run goes on with what isn't finished.
+- Exit code 0 means finished, 1 rejected by Lean or resting on `sorry` or an additional axiom, and 2 not checked.
+- `--fresh` replays no recorded proofs.
+
 ## For agents
 
 A line for a project's `AGENTS.md`:

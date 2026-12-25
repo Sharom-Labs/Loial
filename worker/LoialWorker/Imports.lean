@@ -198,8 +198,8 @@ where
             parts := if needsData then read.parts else known.parts
             irParts := if needsIR then read.irParts else known.irParts }
           modify fun s => { s with moduleNameMap := s.moduleNameMap.insert i.module mod }
-          if let some data := mod.mainModule? then
-            go data.imports importAll isExported needsData needsIRTrans
+          -- With what this visit shows, as Lean does it, and not with everything that is known by now.
+          follow mod
         continue
       let read ← modules.get i.module
       let mod : ImportedModule := { i with
@@ -761,8 +761,8 @@ private unsafe def runSkippedInitializers (env : Environment) (options : Options
 Makes a state from the start. A permanent one costs less to use, because nobody counts references to it, but its memory
 is never free again. So that is only for the few states that many files share.
 -/
-private def stateOf (isPermanent : Bool) (settings : ImportSettings) (imports : Array Import) (modules : Array ImportedModule)
-    (facts : Array ModuleFacts) : IO KeptState := do
+private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModules : ReadModules) (imports : Array Import)
+    (modules : Array ImportedModule) (facts : Array ModuleFacts) : IO KeptState := do
   let resolved : ImportState := {
     moduleNameMap := modules.foldl (fun map mod => map.insert mod.module mod) {}
     moduleNames := modules.map (·.module) }
@@ -786,7 +786,8 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (imports : 
       -- They can have registered extensions.
       env ← build
   fullyInitialized.modify fun known => complete.foldl (·.insert ·.module) known
-  noteInitialized env settings.options (levelsOf modules)
+  noteInitialized env settings.options (levelsOf modules) fun name =>
+    return (← readModules.get name).parts.back?.map (·.1)
   let inOrder := Array.range modules.size
   return {
     env, modules, prints, places := inOrder, sorted := inOrder
@@ -839,7 +840,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
       catch error => problem := toString error
   let (state, addedModules, widenedModules) ← match made with
     | some result => pure result
-    | none => pure (← stateOf false settings imports wanted.modules wanted.facts, wanted.modules.size, 0)
+    | none => pure (← stateOf false settings modules imports wanted.modules wanted.facts, wanted.modules.size, 0)
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
     syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted else pure default
@@ -909,7 +910,7 @@ public def sharedStates (settings : ImportSettings) (modules : ReadModules) (fil
         parts := if hasData then read.parts else #[]
         irParts := if count.irParts == count.seen then read.irParts else #[] }
       chosenFacts := chosenFacts.push facts
-    states := states.push (← stateOf true settings #[{ module := `Init }] chosen chosenFacts)
+    states := states.push (← stateOf true settings modules #[{ module := `Init }] chosen chosenFacts)
   return states
 
 /--

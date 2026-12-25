@@ -142,14 +142,24 @@ For our 3,617 files, with modules added to the best state that has nothing the f
   one process can take one after the other, and into several processes if that isn't enough. In our library, 3,618
   files have three different sets of modules with initializers, each within the next, so one process is enough.
   Sometimes Lean skips initializers of a module but marks it as done. The worker keeps its own list for this.
-- **References** (`IO.Ref`) that initializers have created can be changed by any code later. The worker compares each one
-  with its first value. If one has changed, files that see its module go to another process. This finds a new value, but
-  not a change deep inside a value that itself contains references.
+- **State that initializers create** can be changed by any code later, and the next file would see that. The worker
+  doesn't try to notice each change. It judges what an initializer declares: if the type of the value can hold a
+  reference, seen through definitions, structures, and the state of extensions, or if the initializer or a function
+  that it calls creates one, that is unknown state. A type or a function that isn't visible counts, too. A file that
+  sees unknown state gets a process that no other file uses, before or after it. In a build, plain `lean` checks it.
+- **What was reviewed** doesn't count as unknown. The list (`reviewed` in `worker/LoialWorker/Initializers.lean`) has tables
+  that only initializers write, and state of linters and interactive commands, which decides about messages but not about
+  statements or proofs. Each entry has a fingerprint of the declaration, of the functions that its initializer runs, and of
+  everything in its module that uses it. So after an update of a package, only entries whose code is different count as
+  unknown, and Loial names them. A new use in another module of the package isn't part of the fingerprint, because finding
+  it would mean reading every term of the package. For plain references there is a second check: the worker compares them
+  with their first values, and stops sharing the process if one has changed.
 - Facts that Lean derives on demand, such as `foo.eq_1`, are kept in a reference inside the environment
   (`realizeMapRef`, `Environment.lean:542`) that all files from one state would share. The worker gives every file a
   new one.
-- Caches for `exact?`, `rw?`, and similar searches in Lean and Mathlib depend on the first environment that filled
-  them. Files that use these need a fresh process. They don't belong into a finished library anyway.
+- **Six caches of Lean** hold facts about all imports for the whole process, for `exact?`, `rw?`, and library suggestions. Lean
+  never empties them, because it checks one file per process. The worker empties them when the imports change. If one was
+  filled while several files were checked, none of these results counts, since it isn't known whose imports it is about.
 - Lean marks a state as permanent after an import (`Runtime.markPersistent`), so that threads don't have to count
   references to it with atomic operations. Permanent also means that the memory is never freed. So only the two shared
   states are permanent. Of the others, the worker keeps the last four. With all of them permanent, 54 files left 3.7 GB.
@@ -492,6 +502,10 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 
 - **Without replays, the files are the same as those of Lake, byte for byte**, with one exception: in 14 of 54 files, a list in
   the private part (`extraModUses`, a set) has another order.
+- **Names with numbers have to be the same, too.** A comparison that numbers such names anew had hidden a mistake: an
+  elaborator that stands before Lean's and declines makes Lean go back to the state before it tried macros. Then the next
+  names in the same command get other numbers. That changed one file at the bottom of the library, and with it the keys of
+  nearly all files above. So Loial's elaborator now calls Lean's in a build, and a test compares every byte.
 - With replays, all 796 declarations that have a place in the source say the same, and so does every extension. Lean itself has
   added 1,995 more, such as `match_1` or `foo.eq_1`. With replays there are only 36 of these, because nothing asks for the
   others. They and what extensions say about them are left out of the comparison. So are messages of linters, the order of
@@ -529,6 +543,10 @@ full list of what it sees), 5.6 GB for `.olean.private`, 1.1 GB for `.olean`, 0.
 - One command removes what no working copy and no base refers to.
 - Lake takes modules from its artifact cache by default. For these it writes no `setup.json` and no `.olean` into the build
   folder, and a trace without inputs.
+- `lake build --no-build` compiles nothing, but it can replace files. If a module's key is in Lake's artifact cache with
+  another result, Lake takes that one, and then goes on with the keys of the older build. In our library that replaced 332
+  modules, and Lake called them up to date. So a test of whether Lake accepts Loial's files needs an empty cache folder
+  (`LAKE_CACHE_DIR`), as the tests here have it.
 - Open: how Lake and editors find these files. Lake has an artifact cache (`LAKE_ARTIFACT_CACHE`) that may do much of
   this already, so it comes first.
 - Open: whether `.olean.private` can be left out. Checking proofs again, `import all`, and `#print axioms` need it.
@@ -538,8 +556,7 @@ would give wrong answers, and one endless proof could hold up everyone. Finished
 
 ## Open questions
 
-- **A known gap: references inside other values.** Loial notices if a file changes a global reference of a library, and then
-  doesn't use the process for others. It doesn't see a reference that is a field of a structure, or part of an extension's
-  state. A macro that counts in such a place would give the next file in the same process another value than a new process
-  does. We know only made-up examples. Building with one process per file isn't affected.
+- **Lean's own tables** can be changed by running code in a file, for example with `run_cmd` and `termElabAttribute.addBuiltin`.
+  Loial doesn't notice that. It takes deliberate use of internal functions, and the same is true for the environment of the
+  process, such as its current folder.
 - Do all of Mathlib's extensions compute the same state when they are extended?

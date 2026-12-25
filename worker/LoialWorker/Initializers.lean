@@ -4,6 +4,14 @@ public import Lean.Environment
 import all Lean.Environment
 import all Lean.Compiler.InitAttr
 import Lean.Compiler.InitAttr
+import all Lean.Meta.Tactic.LibrarySearch
+import all Lean.Meta.Tactic.Rewrites
+import all Lean.LibrarySuggestions.SymbolFrequency
+import all Lean.LibrarySuggestions.SineQuaNon
+import Std.Sync.Mutex
+import LoialWorker.Fingerprint
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.Old
 
 /-!
 # What imports leave behind in the process
@@ -13,8 +21,11 @@ handlers for `deriving`, even elaborators for built-in syntax. In a process of i
 imports have registered. So a worker may check a file only if everything that was initialized here is among the file's
 imports.
 
-Initializers also create references that running code can change later. Such a change would reach the next file, so
-the worker compares the references with what they were, and refuses files that could notice.
+Initializers also create state that running code can change later, and such a change would reach the next file. What an
+initializer makes is judged by its declaration, not by watching whether it changes: if its type can hold a reference, or if
+the initializer creates one, it counts as unknown state, unless it is on a list that was reviewed. A file that sees unknown
+state gets a process that no other file uses, before or after it. As a second check of the reviewed ones, the worker
+compares references with what they were.
 -/
 
 namespace Loial
@@ -93,6 +104,291 @@ private unsafe def findReferences (env : Environment) (options : Options) (isNew
         let ref ← IO.ofExcept <| env.evalConst (checkMeta := false) (IO.Ref NonScalar) options name
         references.modify (·.push { module := mod.module, name, ref, value := (← ref.get) })
 
+/-- Types whose values can be changed, or can hold anything. -/
+private def changeable : List Name :=
+  [``ST.Ref, ``IO.Promise, ``Std.BaseMutex, ``Std.Condvar, ``NonScalar, ``Dynamic]
+
+/-- Functions that create state. -/
+private def creators : List Name :=
+  [``IO.mkRef, ``ST.mkRef, ``ST.Prim.mkRef, ``IO.Promise.new, ``Std.Mutex.new, ``Std.BaseMutex.new]
+
+/--
+Whether a value of a type can hold state: the type is made from a changeable one, seen through definitions and the fields
+of structures. The result says which. A type that isn't visible counts, too. Functions don't count: what they can reach was created by an initializer,
+and `creators` finds that.
+-/
+private partial def findHeldState (find? : Name → Option ConstantInfo) (type : Expr) :
+    StateM NameSet (Option String) := do
+  let .const name _ := type.getAppFn
+    -- A type that is a part of an opaque value, as programs in C need them.
+    | return if type.getAppFn.isProj then some "a type that isn't visible" else none
+  let within (inner : Expr) : StateM NameSet (Option String) :=
+    return (← findHeldState find? inner).map (s!"{name} > {·}")
+  if changeable.contains name then
+    return toString name
+  -- Values in types, such as the order of a map, and proofs don't hold anything.
+  if (find? name).any fun info => !info.type.getForallBody.isSort || info.type.getForallBody.isProp then
+    return none
+  -- Arguments of a definition are looked at where it uses them: `IO α` is a function.
+  if let some (.defnInfo info) := find? name then
+    return ← within (info.value.beta type.getAppArgs)
+  for argument in type.getAppArgs do
+    if let some held ← within argument then
+      return held
+  if (← get).contains name then
+    return none
+  modify (·.insert name)
+  match find? name with
+  | some (.inductInfo info) =>
+    for constructor in info.ctors do
+      let some constructor := find? constructor | return s!"{name}, whose fields aren't visible"
+      let mut rest := constructor.type
+      while true do
+        let .forallE _ field next _ := rest | break
+        if let some held ← within field then
+          return held
+        rest := next
+    return none
+  | some (.opaqueInfo _) | some (.axiomInfo _) | none => return s!"{name}, which isn't visible"
+  | _ => return none
+
+/--
+State that was looked at, and that can't make a file accept another statement or proof because of an earlier file. It is
+one of these:
+- a table that only initializers write, so it is the same for all files that may share the process
+- a cache for messages: linters, statistics, suggestions, and commands that show something
+- no state at all, but a function that looks like it, for example because it has a reference while it runs
+
+Each has its module, its name as a user sees it, and `printOf` when it was reviewed. With another print, it counts as
+unknown until somebody has looked at it again. Code in a file can still write to it directly, and so can other modules
+of a new version of the package. `findChangedReferences` is there for these.
+-/
+private def reviewed : List (Name × String × String) := [
+  (`ImportGraph.WorkspaceModel.Build,
+    "ImportGraph.WorkspaceModel.cacheRef", "4f46551f0034a8c2c2b8d8a1eb4e5763"),
+  (`Aesop.Frontend.Attribute,
+    "Aesop.Frontend.initFn._@.Aesop.Frontend.Attribute.2269118540._hygCtx._hyg.2", "5019fa326f9b9f21f9dc61dfdb1a2a29"),
+  (`Aesop.Frontend.Extension.Init,
+    "Aesop.declaredRuleSetsRef", "9a900d5259e7be9071e41d24f8d943f3"),
+  (`Batteries.Linter.UnreachableTactic,
+    "Batteries.Linter.UnreachableTactic.ignoreTacticKindsRef", "b0394564037d4f58a1fada960450e81c"),
+  (`Batteries.Tactic.SqueezeScope,
+    "Batteries.Tactic.squeezeScopes", "a40e1729d182b246f8a5fad172da8802"),
+  (`ImportGraph.Tools.MinImports,
+    "ImportGraph.Shake.initFn._@.ImportGraph.Tools.MinImports.86945323._hygCtx._hyg.2", "6eaa7af5e32d74f1ba41412144505ba7"),
+  (`LeanSearchClient.LoogleSyntax,
+    "LeanSearchClient.loogleCache", "cef16b7943df772198ff6f6c62d9e363"),
+  (`LeanSearchClient.Syntax,
+    "LeanSearchClient.leanSearchCache", "9d995de37315484d5e3ae6aae3777339"),
+  (`LeanSearchClient.Syntax,
+    "LeanSearchClient.stateSearchCache", "b8395dca2d043ce2157816d36f463f66"),
+  (`Mathlib.Tactic.Bound.Attribute,
+    "Mathlib.Tactic.Bound.initFn._@.Mathlib.Tactic.Bound.Attribute.2543913104._hygCtx._hyg.2", "1ed971f7a40b4829af30096a540b198b"),
+  (`Mathlib.Tactic.CategoryTheory.Reassoc,
+    "Mathlib.Tactic.Reassoc.reassocImplRef", "166510ee71da4d152eb154f0d89b7b56"),
+  (`Mathlib.Tactic.ClickSuggestions.FindPremises,
+    "Mathlib.Tactic.ClickSuggestions.appAtRef", "57ed2c2a0f302750516964cec4186fd9"),
+  (`Mathlib.Tactic.ClickSuggestions.FindPremises,
+    "Mathlib.Tactic.ClickSuggestions.appRef", "a9571db46b56ab2537b95f190cfb2167"),
+  (`Mathlib.Tactic.ClickSuggestions.FindPremises,
+    "Mathlib.Tactic.ClickSuggestions.grwRef", "e7587ec046ad0b2829a6ae45f1caf586"),
+  (`Mathlib.Tactic.ClickSuggestions.FindPremises,
+    "Mathlib.Tactic.ClickSuggestions.rwRef", "d7321e945e05e062bc723292a4ec0214"),
+  (`Mathlib.Tactic.DeriveTraversable,
+    "Mathlib.Deriving.Traversable.initFn._@.Mathlib.Tactic.DeriveTraversable.1109317713._hygCtx._hyg.2", "85cbe2a8c1199f9fd2f4bad4a334adb4"),
+  (`Mathlib.Tactic.DeriveTraversable,
+    "Mathlib.Deriving.Traversable.initFn._@.Mathlib.Tactic.DeriveTraversable.1767371756._hygCtx._hyg.2", "f72ce0d49df984903ee40f74716cd92d"),
+  (`Mathlib.Tactic.DeriveTraversable,
+    "Mathlib.Deriving.Traversable.initFn._@.Mathlib.Tactic.DeriveTraversable.3120008340._hygCtx._hyg.2", "d0f03020ffb393dae3ff35e67e3129d6"),
+  (`Mathlib.Tactic.DeriveTraversable,
+    "Mathlib.Deriving.Traversable.initFn._@.Mathlib.Tactic.DeriveTraversable.3345636641._hygCtx._hyg.2", "e310816e3ca13b94c7479b414edc50f7"),
+  (`Mathlib.Tactic.Find,
+    "Mathlib.Tactic.Find.findDeclsPerHead", "465eee4145bf742c3019ba4ba065a140"),
+  (`Mathlib.Tactic.FunProp.Theorems,
+    "Mathlib.Meta.FunProp.morTheoremsExt", "33dba63655043e6b2dc1beca17a8c12b"),
+  (`Mathlib.Tactic.FunProp.Theorems,
+    "Mathlib.Meta.FunProp.transitionTheoremsExt", "8e35eef157d5d0a6a61072ddccb23746"),
+  (`Mathlib.Tactic.Inclusion.Core.Extensions,
+    "Inclusion.inclusionFamiliesRef", "679df428380266cbc5b14183bf79d82a"),
+  (`Mathlib.Tactic.Linarith.Preprocessing,
+    "Mathlib.Tactic.Linarith.nnrealToRealTransform", "d52671bd9b8c8abb03298428c2032ff3"),
+  (`Mathlib.Tactic.Linter.DirectoryDependency,
+    "Mathlib.Linter.DirectoryDependency.forbiddenImportDirsCache", "9964f47afd4e294e9151724bb84c3964"),
+  (`Mathlib.Tactic.Linter.Header,
+    "Mathlib.Linter.inLibraryRootMutex", "d63fd91cb4210736f754acd1d19f1a87"),
+  (`Mathlib.Tactic.Linter.MinImports,
+    "Mathlib.Linter.minImportsRef", "db8635be3ab3d63b5dd46110c12f06fb"),
+  (`Mathlib.Tactic.Linter.OverlappingInstances,
+    "Mathlib.Linter.OverlappingInstances.classProjectionsCache", "796850195ca1461703b2df46bf6d952b"),
+  (`Mathlib.Tactic.Linter.UnusedTactic,
+    "Mathlib.Linter.UnusedTactic.ignoreTacticKindsRef", "7a5e1894aff4c105e2f40e78fc9faf59"),
+  (`Mathlib.Tactic.Ring.Basic,
+    "Mathlib.Tactic.Ring.ringCleanupRef", "d83cb245df90f213bb0be79d2a50d1b3"),
+  (`Mathlib.Tactic.Translate.Attributes,
+    "Mathlib.Tactic.generatingAttrs", "74165201f56b2c8dfe9aa635dbad21cc"),
+  (`Mathlib.Tactic.Widget.LibraryRewrite,
+    "Mathlib.Tactic.LibraryRewrite.ExtState.default", "6b18b4e608806fd197f4e4811e86e942"),
+  (`Mathlib.Tactic.Widget.LibraryRewrite,
+    "Mathlib.Tactic.LibraryRewrite.importedRewriteLemmasExt", "cae270c7b4f2d372b1b5fea87cc7455b"),
+  (`ProofWidgets.Cancellable,
+    "ProofWidgets.runningRequests", "bc91eea7a0f45e120427ed359a399a21")]
+
+/-- A declaration with unknown state. -/
+public structure UnknownState where
+  name : Name
+  print : String
+  /-- Whether an earlier version of it was reviewed. -/
+  wasReviewed : Bool
+  reason : String
+
+public instance : ToString UnknownState where
+  toString state := if state.wasReviewed then s!"{state.name}, which is different since it was reviewed," else s!"{state.name}"
+
+/-- What was found in the modules whose initializers have run here. -/
+public initialize unknownState : IO.Ref (NameMap (Array UnknownState)) ← IO.mkRef {}
+
+/--
+The functions of packages and the project that a function runs, or `none` if it can create state: it, or one of them, calls
+one of `creators`. A function whose text isn't visible counts, too.
+-/
+private partial def findCalled (env : Environment) (find? : Name → IO (Option ConstantInfo)) (isOfLean : Name → Bool)
+    (function : Name) : StateT (NameSet × Option String) IO Unit := do
+  if creators.contains function then
+    modify fun (seen, _) => (seen, some s!"calls {function}")
+  if isOfLean function || (← get).1.contains function then
+    return
+  modify fun (seen, creates) => (seen.insert function, creates)
+  let some info ← find? function | modify fun (seen, _) => (seen, some s!"uses {function}, whose text isn't visible")
+  if info matches .axiomInfo _ then
+    modify fun (seen, _) => (seen, some s!"uses {function}, whose text isn't visible")
+  if let some value := info.value? (allowOpaque := true) then
+    value.getUsedConstants.forM (findCalled env find? isOfLean)
+  -- For these, the compiled program is another one than the value.
+  if let some other := Compiler.getImplementedBy? env function then
+    findCalled env find? isOfLean other
+  let recursive := Compiler.mkUnsafeRecName function
+  if (← find? recursive).isSome then
+    findCalled env find? isOfLean recursive
+
+/--
+A fingerprint of the code that decides whether state is harmless: the declaration, the functions that its initializer runs,
+and what its own module does with it.
+-/
+private def printOf (find? : Name → Option ConstantInfo) (own : NameMap ConstantInfo) (name : Name)
+    (called : List ConstantInfo) : String :=
+  let users := own.toList.filterMap fun (_, info) =>
+    if ((info.value? (allowOpaque := true)).any (·.getUsedConstants.contains name)) then some info else none
+  let infos := (own.find? name).toList ++ called ++ users
+  -- The order of names can depend on the version of Lean, but the order of their texts doesn't.
+  let infos := infos.toArray.qsort fun a b => a.name.toString < b.name.toString
+  let prints : FingerprintM Fingerprint := infos.foldlM (init := default) fun print info =>
+    return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
+  (prints.run' {} |>.run find?).text
+
+/-- `ownData` has everything in a module, also what importers don't see. -/
+private def findUnknownState (env : Environment) (isNew : Name → Bool) (ownData : Name → IO (Option ModuleData)) :
+    IO Unit := do
+  let env := env.setExporting false
+  let isLeanModule (mod : Name) := [`Init, `Std, `Lean, `Lake].contains mod.getRoot
+  let imported := env.header.modules.foldl (init := ({} : NameSet)) fun all mod => all.insert mod.module
+  let rec moduleOf? (name : Name) : Option Name :=
+    if let some number := env.getModuleIdxFor? name then
+      some env.header.modules[number]!.module
+    else match name with
+      | .anonymous => none
+      -- Names that Lean makes, such as `f.match_1`, are in the module of `f`.
+      | .str parent _ => moduleOf? parent
+      -- Importers don't see private names, but these contain their module: `_private.Module.0.f`.
+      | .num parent _ =>
+        let mod := parent.replacePrefix privateHeader .anonymous
+        if imported.contains mod then some mod else moduleOf? parent
+  let read : IO.Ref (NameMap (NameMap ConstantInfo)) ← IO.mkRef {}
+  let constantsOf (mod : Name) : IO (NameMap ConstantInfo) := do
+    if let some constants := (← read.get).find? mod then
+      return constants
+    let constants := match ← ownData mod with
+      | some data => data.constants.foldl (init := {}) fun all info => all.insert info.name info
+      | none => {}
+    read.modify (·.insert mod constants)
+    return constants
+  for mod in env.header.modules, number in 0...* do
+    if !isNew mod.module || isLeanModule mod.module then
+      continue
+    let entries := regularInitAttr.ext.getModuleEntries env number ++ regularInitAttr.ext.getModuleIREntries env number
+    if entries.isEmpty then
+      continue
+    let own ← constantsOf mod.module
+    let find? (name : Name) := (own.find? name).or (env.find? name)
+    let findText? (name : Name) : IO (Option ConstantInfo) := do
+      match own.find? name, moduleOf? name with
+      | some info, _ => return some info
+      | none, some other => return ((← constantsOf other).find? name).or (env.find? name)
+      | none, none => return env.find? name
+    let isOfLean (name : Name) := !own.contains name && (moduleOf? name).any isLeanModule
+    for (name, initializer) in entries do
+      -- `initialize do ...` has only an action, and no value.
+      let action := if initializer.isAnonymous then name else initializer
+      let (_, called, creates) ← (findCalled env findText? isOfLean action).run ({}, none)
+      let holds : Option String := if initializer.isAnonymous then none else match find? name with
+        | some info => (findHeldState find? info.type).run' {}
+        | none => some "a type that isn't visible"
+      if creates.isNone && holds.isNone then
+        continue
+      let print := printOf find? own name (← called.toList.filterMapM findText?)
+      let shown := privateToUserName name
+      let earlier := reviewed.filterMap fun (otherModule, other, print) =>
+        if otherModule == mod.module && other == shown.toString then some print else none
+      if !earlier.contains print then
+        let reason := creates.getD s!"holds {holds.getD ""}"
+        let state := { name := shown, print, wasReviewed := !earlier.isEmpty, reason }
+        unknownState.modify fun all =>
+          let before := ((all.find? mod.module).getD #[]).filter (·.name != shown)
+          all.insert mod.module (before.push state)
+
+/--
+Lean's own caches for one process, with facts about all imports: they are filled by the first search and never emptied,
+because `lean` checks only one file. Each has a test for being empty, and an action that empties it.
+-/
+private def cachesOfImports : List (BaseIO Bool × BaseIO Unit) := [
+  cache Meta.LibrarySearch.ext, cache Meta.LibrarySearch.starLemmasExt, cache Meta.Rewrites.ext,
+  cache LibrarySuggestions.importedRelevantConstantsRef, cache LibrarySuggestions.symbolFrequencyMapRef,
+  cache LibrarySuggestions.SineQuaNon.sineQuaNonTriggersRef]
+where
+  cache {α : Type} (ref : IO.Ref (Option α)) : BaseIO Bool × BaseIO Unit :=
+    (return (← ref.get).isNone, ref.set none)
+
+/-- The keys of the modules that the caches are about. -/
+private initialize cachedModules : IO.Ref (Array String) ← IO.mkRef #[]
+
+/-- Empties the caches, unless they are about the same modules. No other file may be running. -/
+public def renewCaches (keys : Array String) : BaseIO Unit := do
+  if (← cachedModules.get) != keys then
+    cachesOfImports.forM (·.2)
+    cachedModules.set keys
+
+/-- Whether any search has filled a cache. -/
+public def areCachesFilled : BaseIO Bool :=
+  cachesOfImports.anyM fun (isEmpty, _) => return !(← isEmpty)
+
+/-- Unknown state that a file sees. -/
+public def unknownStateFor? (sees : Name → Bool) : BaseIO (Option String) :=
+  return (← unknownState.get).foldl (init := none) fun found mod states =>
+    if sees mod then found.or (states[0]?.map toString) else found
+
+/-- Files that were started in this process, and the unknown state that the last one could see. -/
+private initialize filesHere : IO.Ref (Nat × Option String) ← IO.mkRef (0, none)
+
+/-- Takes the process for a file. Files with unknown state don't share one. The result says why it isn't possible. -/
+public def takeProcess? (sees : Name → Bool) : BaseIO (Option String) := do
+  let unknown ← unknownStateFor? sees
+  filesHere.modifyGet fun (count, before) =>
+    match before, unknown with
+    | some state, _ => (some s!"an earlier file could change {state}", (count, before))
+    | none, some state =>
+      if count > 0 then (some s!"earlier files could have changed {state}, so it needs a process of its own", (count, none))
+      else (none, (1, some state))
+    | none, none => (none, (count + 1, none))
+
 /-- What will be initialized here after an import of these modules. -/
 private def initializedWith (levels : NameMap Nat) : BaseIO (NameMap Nat) :=
   return levels.foldl (init := ← initialized.get) fun all mod level =>
@@ -103,13 +399,15 @@ Notes what an import has initialized. `env` has the modules that `levels` names.
 of earlier modules. That isn't what `findChangedReferences` looks for: such a change belongs to the initializer, and
 files that don't run it aren't checked here anyway.
 -/
-public def noteInitialized (env : Environment) (options : Options) (levels : NameMap Nat) : IO Unit := do
+public def noteInitialized (env : Environment) (options : Options) (levels : NameMap Nat)
+    (ownData : Name → IO (Option ModuleData)) : IO Unit := do
   let before ← initialized.get
   let new := levels.filter fun mod level => (before.find? mod).all (· < level)
   if new.isEmpty then
     return
   initialized.set (← initializedWith levels)
   unsafe findReferences env options new.contains
+  findUnknownState env new.contains ownData
   let now ← (← references.get).mapM fun reference => return { reference with value := ← reference.ref.get }
   references.set now
 

@@ -38,6 +38,7 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         },
         "reason": report.reason,
         "messages": messages,
+        "hints": report.hints,
         "declarations": report.declarations,
         "reused": report.reused,
         "anew": report.anew,
@@ -154,6 +155,9 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
             write!(text, " in {name}")?;
         }
         writeln!(text, ": {}", cut(message["text"].as_str().unwrap_or_default(), style))?;
+    }
+    for hint in report["hints"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        writeln!(text, "hint: {hint}")?;
     }
     Ok(())
 }
