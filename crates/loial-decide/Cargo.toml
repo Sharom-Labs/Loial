@@ -1,0 +1,8 @@
+[package]
+name = "loial-decide"
+description = "Which files Loial has to recheck, and when each of them can start"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true

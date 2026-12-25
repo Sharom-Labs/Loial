@@ -10,8 +10,9 @@ repeated whenever a file is rechecked, although their result is known from the l
 
 Loial's goals:
 
-- **Load imports once.** A few long-running Lean processes check many files each, and return to a clean state after
-  every file.
+- **Load imports once.** A few long-running Lean processes check many files each. Every file starts from a state that
+  has exactly its imports.
+- **Recheck only what uses a change.** A new lemma in a file shouldn't rebuild everything that imports the file.
 - **Don't repeat a proof search.** Record what `simp`, `grind`, `linarith`, `aesop`, and similar tactics found, and
   replay it. If a recording no longer works, search again and record the new result. On by default.
 - **Manage imports.** Find the imports that a file needs, write them into the file, and take the build order from them.

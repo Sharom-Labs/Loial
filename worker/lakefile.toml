@@ -1,0 +1,11 @@
+name = "loial-worker"
+defaultTargets = ["loial-worker"]
+
+[[lean_lib]]
+name = "LoialWorker"
+
+[[lean_exe]]
+name = "loial-worker"
+root = "Main"
+# The checked files' tactics and initializers run in the interpreter.
+supportInterpreter = true

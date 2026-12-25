@@ -1,0 +1,105 @@
+module
+
+public import Lean.Meta.Basic
+import Lean.Util.FoldConsts
+
+/-!
+# Fingerprints of goals and tactics
+
+`Expr.hash` can't be used: it has 32 bits, and it depends on the numbers of free variables and metavariables, which
+change between runs. The fingerprint of a closed statement depends only on its structure and its constants' names.
+Equal fingerprints of different statements cost a failed replay, not a wrong proof, because the kernel checks it.
+-/
+
+namespace Loial
+open Lean
+
+/-- Two hashes with different seeds. -/
+public structure Fingerprint where
+  first : UInt64
+  second : UInt64
+  deriving BEq, Hashable, Inhabited
+
+private def seeded (tag : UInt64) : Fingerprint :=
+  ⟨mixHash 0x9e3779b97f4a7c15 tag, mixHash 0xc2b2ae3d27d4eb4f tag⟩
+
+private def Fingerprint.mix (left right : Fingerprint) : Fingerprint :=
+  -- The second hash also gets a part of the first, so that the two don't collide together.
+  ⟨mixHash left.first right.first, mixHash (left.second + left.first) right.second⟩
+
+private def ofString (text : String) : Fingerprint :=
+  text.toUTF8.foldl (init := seeded 1) fun hash byte => hash.mix (seeded byte.toUInt64)
+
+private def hexDigits (number : UInt64) : String :=
+  let digits := String.ofList (Nat.toDigits 16 number.toNat)
+  "".pushn '0' (16 - digits.length) ++ digits
+
+public instance : ToString Fingerprint where
+  toString hash := hexDigits hash.first ++ hexDigits hash.second
+
+private structure State where
+  /-- By address, so that shared parts are visited once. -/
+  seen : Std.HashMap USize Fingerprint := {}
+  constants : NameMap Fingerprint := {}
+
+private abbrev M := StateT State (ReaderT Environment Id)
+
+private partial def ofLevel : Level → Fingerprint
+  | .zero => seeded 10
+  | .succ level => (seeded 11).mix (ofLevel level)
+  | .max left right => (seeded 12).mix (ofLevel left) |>.mix (ofLevel right)
+  | .imax left right => (seeded 13).mix (ofLevel left) |>.mix (ofLevel right)
+  | .param name => (seeded 14).mix (ofString name.toString)
+  | .mvar _ => seeded 15
+
+private unsafe def ofExprUnsafe (e : Expr) : M Fingerprint := do
+  let address := ptrAddrUnsafe e
+  if let some known := (← get).seen[address]? then
+    return known
+  let result ← match e with
+    | .bvar index => pure <| (seeded 20).mix (seeded index.toUInt64)
+    | .sort level => pure <| (seeded 21).mix (ofLevel level)
+    | .const name levels => do pure <| levels.foldl (·.mix <| ofLevel ·) (← ofConstant name)
+    | .app function argument => do pure <| (seeded 22).mix (← ofExprUnsafe function) |>.mix (← ofExprUnsafe argument)
+    | .lam _ type body info => do pure <| (← binder 23 type body).mix (seeded info.toUInt64)
+    | .forallE _ type body info => do pure <| (← binder 24 type body).mix (seeded info.toUInt64)
+    | .letE _ type value body _ => do pure <| (← binder 25 type body).mix (← ofExprUnsafe value)
+    | .lit (.natVal number) => pure <| (seeded 26).mix (ofString (toString number))
+    | .lit (.strVal text) => pure <| (seeded 27).mix (ofString text)
+    | .proj type index value => do pure <| (← ofConstant type).mix (seeded index.toUInt64) |>.mix (← ofExprUnsafe value)
+    | .mdata _ inner => ofExprUnsafe inner
+    -- Statements are closed before they get here.
+    | .fvar _ | .mvar _ => pure <| seeded 28
+  modify fun s => { s with seen := s.seen.insert address result }
+  return result
+where
+  binder (tag : UInt64) (type body : Expr) : M Fingerprint :=
+    return (seeded tag).mix (← ofExprUnsafe type) |>.mix (← ofExprUnsafe body)
+  /-- Names that Lean has made up, such as `match_1`, can change when something is added before them. -/
+  ofConstant (name : Name) : M Fingerprint := do
+    if !name.isInternalDetail then
+      return ofString name.toString
+    if let some known := (← get).constants.find? name then
+      return known
+    let some info := (← read).find? name | return ofString name.toString
+    -- For constants that contain themselves.
+    modify fun s => { s with constants := s.constants.insert name (seeded 29) }
+    let mut result ← ofExprUnsafe info.type
+    -- A proof's content doesn't matter for a statement that contains it.
+    if let .defnInfo definition := info then
+      result := result.mix (← ofExprUnsafe definition.value)
+    modify fun s => { s with constants := s.constants.insert name result }
+    return result
+
+/-- The fingerprint of a closed expression without metavariables. -/
+public def fingerprintExpr (env : Environment) (e : Expr) : Fingerprint :=
+  (unsafe ofExprUnsafe e).run' {} |>.run env
+
+/-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
+public partial def fingerprintSyntax : Syntax → Fingerprint
+  | .missing => seeded 40
+  | .atom _ value => (seeded 41).mix (ofString value)
+  | .ident _ _ name _ => (seeded 42).mix (ofString name.eraseMacroScopes.toString)
+  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (ofString kind.toString))
+
+end Loial
