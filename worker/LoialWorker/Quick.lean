@@ -7,6 +7,10 @@ import LoialWorker.Replay
 import all Lean.Environment
 import all Lean.CompactedRegion
 import all Lean.Elab.Frontend
+import all Lean.DeclarationRange
+import Lean.PrivateName
+import all Lean.OriginalConstKind
+import all Lean.Util.CollectAxioms
 
 /-!
 # Checking a file while it is being edited
@@ -43,7 +47,7 @@ public structure QuickRequest where
 public initialize stopRequested : IO.Ref Bool ← IO.mkRef false
 
 public def answer (value : Json) : IO Unit :=
-  send "loial" value
+  send value
 
 private partial def nameOfDeclaration? (stx : Syntax) : Option Syntax :=
   stx.find? (·.isOfKind ``Parser.Command.declId)
@@ -58,7 +62,7 @@ private def allCommands (first : Language.Lean.CommandParsedSnapshot) : Array US
   return addresses
 
 private inductive Outcome where
-  | finished (errors : Nat) (last : Language.Lean.CommandParsedSnapshot)
+  | finished (errors : Nat) (last : Language.Lean.CommandParsedSnapshot) (withMessages : Array String)
   /-- Some commands have no result, so nothing can be said about the file. -/
   | stopped
 
@@ -81,6 +85,7 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
     (old : Std.HashSet USize) (start limit : Nat) : IO Outcome := do
   let since (time : Nat) : IO Nat := return ((← IO.monoNanosNow) - time) / 1000000
   let mut errors := 0
+  let mut withMessages := #[]
   let mut command := first
   repeat
     let began ← IO.monoNanosNow
@@ -90,7 +95,8 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
     let name := (nameOfDeclaration? command.stx).map (·[0].getId.toString)
     let stop : IO Outcome := do
       Language.SnapshotTask.cancelRec { stx? := none, cancelTk? := none, task := .pure command }
-      send "loial-command" (json% {
+      send (json% {
+        "event": "command",
         "line": $(line), "name": $(name), "stopped": true, "milliseconds": $(← since start),
         "ownMilliseconds": $(← since began) })
       return .stopped
@@ -112,18 +118,21 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
           "column": $(message.pos.column),
           "text": $(← message.data.toString) })
     errors := errors + commandErrors
+    if !messages.isEmpty then
+      withMessages := withMessages ++ name.toArray
     let isOld := old.contains (unsafe ptrAddrUnsafe command.elabSnap.resultSnap.task)
     let reused ← reusedProofs.get
     let isReused := (nameOfDeclaration? command.stx).any fun declaration => reused.any (declaration[0].getId.isSuffixOf ·)
     if name.isSome || !messages.isEmpty then
-      send "loial-command" (json% {
+      send (json% {
+        "event": "command",
         "line": $(line), "name": $(name), "unchanged": $(isOld), "reused": $(isReused), "errors": $(commandErrors),
         "milliseconds": $(← since start), "ownMilliseconds": $(← since began), "messages": $(messages) })
     match next? with
     | some next => command := next
     | none =>
       -- Every file has an end, unless Lean was stopped before it.
-      return if Parser.isTerminalCommand command.stx then .finished errors command else .stopped
+      return if Parser.isTerminalCommand command.stx then .finished errors command withMessages else .stopped
   return .stopped
 
 /-- What the compiled files of the checked version would contain. -/
@@ -154,6 +163,38 @@ private def affectedBy (data : ModuleData) (changed : NameSet) : NameSet := Id.r
         affected := affected.insert info.name
   return affected
 
+/--
+The extensions of which importers see something else. Their entries can have any type, so this compares the bytes that
+Lean would write for them. `scratch` is a file name to write them to.
+-/
+private unsafe def changedExtensions (scratch : System.FilePath) (now earlier : ModuleData) : IO (Array String) := do
+  let bytesOf (entries : Array EnvExtensionEntry) : IO ByteArray := do
+    -- Equal parts can be shared or not, depending on where they come from.
+    let entries := ShareCommon.shareCommon' entries
+    saveModuleData scratch `entries { (default : ModuleData) with entries := #[(`entries, entries)] }
+    IO.FS.readBinFile scratch
+  -- These describe declarations, and those are compared by themselves.
+  let isExtra (name : Name) := name == privateConstKindsExt.name || name == exportedAxiomsExt.name
+  let entriesOf (data : ModuleData) := data.entries.filter fun (name, entries) => !entries.isEmpty && !isExtra name
+  let old := entriesOf earlier
+  let new := entriesOf now
+  let mut changed := #[]
+  for (name, entries) in new do
+    let same ← match old.find? (·.1 == name) with
+      | none => pure false
+      | some (_, before) =>
+        if entries.size == before.size then
+          pure ((← bytesOf entries) == (← bytesOf before))
+        else pure false
+    unless same do
+      changed := changed.push name.toString
+  for (name, _) in old do
+    unless new.any (·.1 == name) do
+      changed := changed.push name.toString
+  if ← scratch.pathExists then
+    IO.FS.removeFile scratch
+  return changed
+
 private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option ModuleData) : Json := Id.run do
   let nowFacts := factsOf state.env now
   let oldFacts := earlier.elim {} (factsOf state.env)
@@ -173,12 +214,9 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
     | some (oldPrint, _) => if oldPrint != print then changed := changed.push name.toString
   let removed := oldFacts.declarations.toArray.filterMap fun (name, _) =>
     if nowFacts.declarations.contains name then none else some name.toString
-  let entries (facts : Facts) (name : String) := (facts.entries.find? (·.1 == name)).elim 0 (·.2)
-  let names := (nowFacts.entries ++ oldFacts.entries).map (·.1)
-  let extensions := (names.filter fun name => entries nowFacts name != entries oldFacts name).toList.eraseDups
   return json% {
     "declarations": $(nowFacts.declarations.size), "added": $(added), "changed": $(changed), "removed": $(removed),
-    "axioms": $(axioms), "newAxioms": $(newAxioms), "extensions": $(extensions) }
+    "axioms": $(axioms), "newAxioms": $(newAxioms) }
 
 /-- Files kept open for the next edit. Each one holds the states of all of its commands. -/
 private def openFilesLimit : Nat := 4
@@ -198,9 +236,13 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     return (worker, json% { "ok": false, "problem": $("\n".intercalate texts) })
   worker.modules.setSources <| .ofList (request.sources.toList.map fun (name, source) => (name.toName, source))
   let imports := headerToImports header
+  if (HeaderSyntax.isModule header) != worker.settings.isModule then
+    let problem := "the file and the worker don't both use the module system"
+    return (worker, json% { "ok": false, "refused": $(problem) })
   let made ← (makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
   let (state, report) ← match made with
-    | .ok made => pure made
+    | .ok (.inr made) => pure made
+    | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
     | .error problem => return (worker, json% { "ok": false, "problem": $(toString problem) })
   let mut worker := worker.keep state report
   let stateMilliseconds ← since start
@@ -216,8 +258,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
       -- Lean then keeps the results of single commands, as it does for an editor.
       let options := internal.cmdlineSnapshots.set worker.settings.options false
       pure (Command.mkState env {} (← Language.Lean.reparseOptions options), parserState)
-  let compiled ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.back?.map (·.1)
-  let compiled := compiled.join
+  let compiledParts ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.map (·.1)
+  let compiled := compiledParts.bind (·.back?)
   let changed := request.changed.foldl (init := ({} : NameSet)) fun names name => names.insert name.toName
   let compiledProofs := do
     guard !request.fresh
@@ -240,11 +282,13 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "stateMilliseconds": $(stateMilliseconds),
     "checkedMilliseconds": $(checkedMilliseconds)
   }
-  let .finished errors final := outcome
+  let .finished errors final withMessages := outcome
     -- The last finished check stays the one to continue from.
     | return (worker, result.mergeObj (json% { "ok": false, "stopped": true }))
   let env := final.elabSnap.resultSnap.get.cmdState.env
-  let proofs := Earlier.ofEnvironment request.text env
+  let hadMessages := declRangeExt.getState (asyncMode := .sync) env |>.foldl (init := ({} : NameSet)) fun names name _ =>
+    if withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
+  let proofs := Earlier.ofEnvironment request.text env hadMessages
   let file : OpenFile := {
     name, header := headerText, keys := state.keys, input, parserState := startParser, start := startState, commands
     proofs, goodProofs := if errors == 0 then none else good }
@@ -260,11 +304,21 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let #[(exported, _), _, (content, _)] := module.parts | throw <| IO.userError "the module has no parts"
   saveModuleData request.interface name exported
   let comparison := compareWith state content compiled
+  let isSame ← match request.compiled.bind (·.parts[0]?) with
+    | some path => pure ((← IO.FS.readBinFile path) == (← IO.FS.readBinFile request.interface))
+    | none => pure false
+  let extensions ← match compiledParts.bind (·[0]?) with
+    | some earlier =>
+      if isSame then pure #[]
+      else unsafe changedExtensions (request.interface.addExtension "part") exported earlier
+    | none => pure #[]
   let own := ["changed", "removed"].flatMap fun field =>
     (comparison.getObjValAs? (List String) field).toOption.getD []
   let affected := affectedBy exported ((own.map (·.toName) ++ changed.toList).foldl (·.insert ·) {})
   return (worker, result.mergeObj comparison |>.mergeObj (json% {
     "key": $(key),
+    "sameInterface": $(isSame),
+    "extensions": $(extensions),
     "affected": $(affected.toArray.map toString),
     "totalMilliseconds": $(← since start) }))
 

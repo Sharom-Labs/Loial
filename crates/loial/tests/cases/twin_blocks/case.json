@@ -1,0 +1,8 @@
+{
+ "about": "unchanged file, second run takes the first block's proof for the second",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

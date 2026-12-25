@@ -1,0 +1,8 @@
+{
+ "about": "control: the file ends the process",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

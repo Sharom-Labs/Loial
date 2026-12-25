@@ -24,6 +24,18 @@ Loial's goals:
 Lean's kernel checks every proof, as in a standard build. Loial decides what is checked, when, and where, but never
 whether a proof is right.
 
+## For agents
+
+A line for a project's `AGENTS.md`:
+
+> Check Lean files with `loial check FILE...`, or with `loial check` for everything that differs from the last commit.
+> Exit code 0 means checked, 1 rejected by Lean, and 2 not checked. "Not checked" is never a pass.
+
+## Recordings
+
+By default, Loial records finished proofs, which replay fastest and take much room. `--recordings searches`, or
+`"recordings": "searches"` in the configuration, records only what searches found, such as `simp only [a, b]`.
+
 ## Number of cores
 
 `-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within

@@ -58,7 +58,7 @@ fn a_worker_keeps_to_the_number_of_jobs() {
         });
         let path = root.join("experiment.json");
         std::fs::write(&path, settings.to_string()).unwrap();
-        let configuration = Configuration::read(&path, Some(&jobs.to_string())).unwrap();
+        let configuration = Configuration::read(&path, Some(&jobs.to_string()), None).unwrap();
         let done = AtomicBool::new(false);
         let samples = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| sample(&done));

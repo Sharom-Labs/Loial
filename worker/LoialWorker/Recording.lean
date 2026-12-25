@@ -4,7 +4,10 @@ public import Lean.Elab.Tactic.Basic
 public import LoialWorker.Fingerprint
 import LoialWorker.ProofText
 import Lean.ExtraModUses
+import all Lean.Util.CollectAxioms
+import all Lean.ScopedEnvExtension
 import all Lean.ExtraModUses
+import all Lean.Environment
 import Lean.Elab.Tactic.BuiltinTactic
 
 /-!
@@ -14,19 +17,40 @@ A block that proves its goal completely is recorded as its finished proof. This 
 that can't say what they found. The recording is tied to the statement (with everything in the context) and to the
 block's text, not to its place in the file.
 
-A replayed proof is an ordinary proof: the kernel checks it with the rest of the theorem.
+A replayed proof is an ordinary proof: the kernel checks it with the rest of the theorem. For that reason, blocks are
+replayed only in plain theorems that go to the kernel. In a definition, the proof could also change what is defined,
+because it decides which section variables become arguments.
 
 Not recorded: goals that aren't propositions, goals with metavariables or `let` variables, blocks that leave
-something open, and proofs that need a new inductive type or axiom.
+something open, proofs that need a new inductive type or rest on an additional axiom, and blocks that do more than to
+prove something: messages, or changes that later declarations could notice.
 -/
 
 namespace Loial
 open Lean Meta Elab Tactic
 
+/-- How a search is replaced when it is replayed. -/
+public inductive Kind where
+  /-- By a tactic that does the same without a search, such as `simp only [a, b]`. -/
+  | replacement
+  /-- By the finished proof. -/
+  | proof
+  deriving BEq
+
+public instance : ToJson Kind := ⟨fun | .replacement => "replacement" | .proof => "proof"⟩
+
+public instance : FromJson Kind := ⟨fun
+  | "replacement" => .ok .replacement
+  | "proof" => .ok .proof
+  | other => .error s!"unknown kind of recording: {other}"⟩
+
 public structure Recording where
   public declaration : String
   public goal : String
   public tactic : String
+  /-- What was left to prove. -/
+  public remaining : String
+  public kind : Kind
   public text : String
   public microseconds : Nat
   deriving ToJson, FromJson
@@ -36,12 +60,23 @@ public structure Block where
   public position : String.Pos.Raw
   public content : Nat ⊕ Recording
 
+/-- What the calls of one tactic took in a file. -/
+public structure Costs where
+  public calls : Nat := 0
+  public microseconds : Nat := 0
+  public failed : Nat := 0
+  public failedMicroseconds : Nat := 0
+  public replayed : Nat := 0
+  public replayedMicroseconds : Nat := 0
+  deriving ToJson
+
 public structure Session where
   /-- The recordings from the request, by goal and tactic, with their numbers. -/
   private known : Std.HashMap (String × String) (List (Nat × Recording))
   public blocks : Array Block := #[]
   /-- Why blocks were searched although recordings were at hand, and why some can't be recorded, with numbers. -/
   public reasons : Std.HashMap String Nat := {}
+  public tactics : Std.HashMap String Costs := {}
   /-- What all replays took together, without the kernel's check. -/
   public replayMicroseconds : Nat := 0
 
@@ -60,11 +95,18 @@ public def startSession (file : Name) (recordings : Array Recording) : BaseIO Un
 public def endSession (file : Name) : BaseIO Session :=
   sessions.modifyGet fun all => ((all.find? file).getD (Session.new #[]), all.erase file)
 
+/-- Whether blocks of this file are recorded and replayed. -/
+public def isRecording (file : Name) : BaseIO Bool :=
+  return (← sessions.get).contains file
+
 private def changeSession (change : Session → Session) : TacticM Unit := do
   let file := (← getEnv).mainModule
   sessions.modify fun all => match all.find? file with
     | some session => all.insert file (change session)
     | none => all
+
+/-- Set in plain theorems, by `elabTheorem`. -/
+public def insideTheorem : Name := `loial.insideTheorem
 
 /-- Set while the outermost block runs, because its proof contains those of the blocks inside. -/
 private def insideBlock : Name := `loial.insideBlock
@@ -79,14 +121,15 @@ private structure ModuleUse where
 private def usedModules (env : Environment) : PHashSet ExtraModUse :=
   extraModUses.getState (asyncMode := .local) env
 
-/-- The goal as a closed statement, with the variables that it binds. -/
-private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Array Expr)) := do
+/-- The goal as a closed statement, with the variables that it binds and their names in the text. -/
+private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Array Expr × Array String)) := do
   let target ← instantiateMVars (← goal.getType)
   if target.hasExprMVar then
     return .error "not recordable: the goal isn't known completely"
   if !(← isProp target) then
     return .error "not recordable: the goal isn't a proposition"
   let mut locals := #[]
+  let mut names := #[]
   for declaration in ← getLCtx do
     -- The theorem's own name, for recursive proofs. If the proof needs it, it can't be closed below.
     if declaration.isAuxDecl then
@@ -94,10 +137,11 @@ private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Arra
     if declaration.isLet then
       return .error "not recordable: a `let` variable in the context"
     locals := locals.push declaration.toExpr
+    names := names.push (if declaration.userName.hasMacroScopes then "_" else declaration.userName.toString)
   let statement ← instantiateMVars (← mkForallFVars locals target)
   if statement.hasMVar || statement.hasFVar then
     return .error "not recordable: the context isn't known completely"
-  return .ok (statement, locals)
+  return .ok (statement, locals, names)
 
 /-- Replaces theorems and definitions that were added inside the block by their content, such as `match_1`. -/
 private partial def withoutNewConstants (before : Environment) (proof : Expr) : MetaM (Option Expr) := do
@@ -116,6 +160,49 @@ private partial def withoutNewConstants (before : Environment) (proof : Expr) : 
     | _ => none
   withoutNewConstants before expanded
 
+/--
+Whether the proof itself names an axiom beyond those of Lean's library. `sorry` is one. Theorems of other files look
+like axioms, too, where only their statement is visible.
+-/
+private def hasAdditionalAxiom (env : Environment) (proof : Expr) : Bool :=
+  let known := exportedAxiomsExt.getState (asyncMode := .local) env
+  proof.getUsedConstants.any fun name =>
+    name ∉ [``propext, ``Classical.choice, ``Quot.sound] && (env.findAsync? name).any (·.kind matches .axiom)
+      -- A real axiom rests on itself.
+      && (known.find? env name).all (·.contains name)
+
+/-- Extensions that change when a proof is found, but only remember what Lean can work out again. -/
+private def harmlessExtensions : List Name := []
+
+/--
+Whether the state of a scoped extension is as before. `classical`, for example, opens a scope, adds an instance, and
+closes the scope, which leaves the same parts in a new object.
+-/
+private unsafe def isSameScoped (before after : EnvExtensionState) : Bool :=
+  let stackOf (state : EnvExtensionState) : ScopedEnvExtension.StateStack NonScalar NonScalar NonScalar :=
+    (unsafeCast state : PersistentEnvExtensionState NonScalar (ScopedEnvExtension.StateStack NonScalar NonScalar NonScalar)).state
+  let (before, after) := (stackOf before, stackOf after)
+  let isSame (before after : ScopedEnvExtension.State NonScalar) :=
+    ptrEq before after || ptrEq before.state after.state && before.activeScopes.toList == after.activeScopes.toList
+  before.stateStack.length == after.stateStack.length
+    && (before.stateStack.zip after.stateStack).all (fun (before, after) => isSame before after)
+    && ptrEq before.scopedEntries.map after.scopedEntries.map
+    && ptrEq before.newEntries after.newEntries
+
+/-- The extensions of which a block has changed the state, except for the use of modules, which is recorded. -/
+private def changedExtensions (before after : Environment) : IO (Array Name) := do
+  let mut changed := #[]
+  let states (env : Environment) := env.base.private.extensions
+  let scopedExtensions ← scopedEnvExtensionsRef.get
+  for extension in ← persistentEnvExtensionsRef.get do
+    let index := extension.toEnvExtension.idx
+    if let (some old, some new) := ((states before)[index]?, (states after)[index]?) then
+      if extension.name != extraModUses.name && !harmlessExtensions.contains extension.name then
+        let isScoped := scopedExtensions.any (·.ext.name == extension.name)
+        if unsafe !ptrEq old new && !(isScoped && isSameScoped old new) then
+          changed := changed.push extension.name
+  return changed
+
 private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
   let [uses, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
   let .ok uses := Json.parse uses >>= fromJson? (α := Array ModuleUse)
@@ -124,6 +211,8 @@ private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording)
   let env ← getEnv
   if !proof.getUsedConstants.all (env.contains ·) then
     return .error "not replayed: something that the proof uses is gone"
+  if hasAdditionalAxiom env proof then
+    return .error "not replayed: the proof uses an additional axiom"
   if uses.any (env.getModuleIdx? ·.module |>.isNone) then
     return .error "not replayed: a module that the proof uses isn't imported"
   goal.assign (mkAppN proof locals).headBeta
@@ -134,16 +223,42 @@ private def replay (goal : MVarId) (locals : Array Expr) (recording : Recording)
 /-- The text of a recording, or why there is none. -/
 private def record (goal : MVarId) (locals : Array Expr) (before : Environment) : TacticM (Except String String) := do
   let proof ← instantiateMVars (.mvar goal)
-  if proof.hasExprMVar || proof.hasSyntheticSorry || proof.hasSorry then
+  if proof.hasExprMVar then
     return .error "not recorded: the proof isn't complete"
   let some proof ← withoutNewConstants before proof | return .error "not recorded: the block adds more than theorems and definitions"
   let proof ← instantiateMVars (← mkLambdaFVars locals proof)
   if proof.hasFVar then
     return .error "not recorded: the proof isn't closed"
+  if hasAdditionalAxiom before proof then
+    return .error "not recorded: the proof uses `sorry` or an additional axiom"
+  let changed ← changedExtensions before (← getEnv)
+  if !changed.isEmpty then
+    return .error s!"not recorded: the block changes {changed}"
   let old := usedModules before
   let uses := (usedModules (← getEnv)).toList.toArray.filter (!old.contains ·)
   let uses := uses.map fun use => { use with : ModuleUse }
   return (← proofToText proof |> pure).map ((toJson uses).compress ++ "\n" ++ ·)
+
+/--
+The fingerprint of a block: its text, what the names in it stand for, and the options. If the text would mean something
+else today, or if a name is gone, it is another block.
+-/
+private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
+  let mut print := fingerprintSyntax stx
+  let env ← getEnv
+  for name in namesIn stx do
+    for (constant, fields) in ← resolveGlobalName name do
+      print := print.mix (fingerprintText s!"{constant} {fields}")
+      if let some info := env.findAsync? constant then
+        print := print.mix (fingerprintExpr env info.sig.get.type)
+  let mut options := #[]
+  for (name, value) in ← getOptions do
+    if name != insideTheorem && name != insideBlock then
+      options := options.push s!"{name}={value}"
+  return print.mix (fingerprintText (" ".intercalate (options.qsort (· < ·)).toList))
+
+/-- Stands for no goals. -/
+public def nothingLeft : String := "".pushn '0' 32
 
 private def addBlock (stx : Syntax) (content : Nat ⊕ Recording) : TacticM Unit :=
   changeSession fun s => { s with blocks := s.blocks.push { position := stx.getPos?.getD 0, content } }
@@ -151,23 +266,38 @@ private def addBlock (stx : Syntax) (content : Nat ⊕ Recording) : TacticM Unit
 private def countReason (reason : String) : TacticM Unit :=
   changeSession fun s => { s with reasons := s.reasons.alter reason (some <| ·.getD 0 + 1) }
 
+/--
+Whether blocks are recorded as a whole, with their finished proofs. Otherwise, and for blocks where that isn't possible,
+single searches are recorded, as `ShortForm.lean` says.
+-/
+public initialize recordsProofs : IO.Ref Bool ← IO.mkRef true
+
 /-- Runs in place of Lean's elaborator for a sequence of tactics. -/
 private def runBlock : Tactic := fun stx => do
+  unless ← recordsProofs.get do
+    throwUnsupportedSyntax
   let some current := (← sessions.get).find? (← getEnv).mainModule | throwUnsupportedSyntax
   if (← getOptions).getBool insideBlock then
     throwUnsupportedSyntax
   let [goal] ← getGoals | throwUnsupportedSyntax
-  let (statement, locals) ← match ← goal.withContext (closedStatement goal) with
+  let options ← getOptions
+  if !options.getBool insideTheorem || debug.skipKernelTC.get options then
+    countReason "not recordable: not in a plain theorem that the kernel checks"
+    throwUnsupportedSyntax
+  let (statement, locals, names) ← match ← goal.withContext (closedStatement goal) with
     | .ok closed => pure closed
     | .error reason => countReason reason; throwUnsupportedSyntax
   let start ← IO.monoNanosNow
   let before ← getEnv
-  let goalText := toString (fingerprintExpr before statement)
-  let tacticText := toString (fingerprintSyntax stx)
+  let goalText := toString (fingerprintGoal before statement names)
+  let tacticText := toString (← fingerprintTactic stx)
+  let declaration := ((← Term.getDeclName?).getD .anonymous).toString
   let candidates := current.known[(goalText, tacticText)]?.getD []
+  let (sameTheorem, others) := candidates.partition (·.2.declaration == declaration)
+  let candidates := sameTheorem ++ others
   if candidates.isEmpty then
     countReason "searched: no recording for this goal and text"
-  for (number, recording) in candidates do
+  for (number, recording) in candidates.filter (·.2.kind == .proof) do
     match ← goal.withContext (replay goal locals recording) with
     | .ok () =>
       addBlock stx (.inl number)
@@ -177,15 +307,21 @@ private def runBlock : Tactic := fun stx => do
       return
     | .error reason => countReason reason
   let start ← IO.monoNanosNow
-  withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
+  -- `trace "..."` becomes a message only at the end of the command.
+  let countMessages : TacticM Nat := return (← Core.getMessageLog).toArray.size + (← getTraceState).traces.size
+  let messages ← countMessages
+  -- With snapshots for an editor, the messages would go there, and couldn't be counted.
+  Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
   let microseconds := ((← IO.monoNanosNow) - start) / 1000
   unless (← getUnsolvedGoals).isEmpty do
     countReason "not recorded: goals are left"
     return
+  if (← countMessages) != messages then
+    countReason "not recorded: the block has messages"
+    return
   match ← goal.withContext (record goal locals before) with
   | .ok text =>
-    let declaration := ((← Term.getDeclName?).getD .anonymous).toString
-    addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds })
+    addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds, kind := .proof, remaining := nothingLeft })
   | .error reason => countReason reason
 
 /--

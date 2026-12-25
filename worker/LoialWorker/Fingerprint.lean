@@ -24,11 +24,11 @@ public structure Fingerprint where
 private def seeded (tag : UInt64) : Fingerprint :=
   ⟨mixHash 0x9e3779b97f4a7c15 tag, mixHash 0xc2b2ae3d27d4eb4f tag⟩
 
-private def Fingerprint.mix (left right : Fingerprint) : Fingerprint :=
+public def Fingerprint.mix (left right : Fingerprint) : Fingerprint :=
   -- The second hash also gets a part of the first, so that the two don't collide together.
   ⟨mixHash left.first right.first, mixHash (left.second + left.first) right.second⟩
 
-private def ofString (text : String) : Fingerprint :=
+public def fingerprintText (text : String) : Fingerprint :=
   text.toUTF8.foldl (init := seeded 1) fun hash byte => hash.mix (seeded byte.toUInt64)
 
 private def hexDigits (number : UInt64) : String :=
@@ -63,7 +63,7 @@ private partial def ofLevel : Level → Fingerprint
   | .succ level => (seeded 11).mix (ofLevel level)
   | .max left right => (seeded 12).mix (ofLevel left) |>.mix (ofLevel right)
   | .imax left right => (seeded 13).mix (ofLevel left) |>.mix (ofLevel right)
-  | .param name => (seeded 14).mix (ofString name.toString)
+  | .param name => (seeded 14).mix (fingerprintText name.toString)
   | .mvar _ => seeded 15
 
 private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
@@ -78,8 +78,8 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
     | .lam _ type body info => do pure <| (← binder 23 type body).mix (seeded info.toUInt64)
     | .forallE _ type body info => do pure <| (← binder 24 type body).mix (seeded info.toUInt64)
     | .letE _ type value body _ => do pure <| (← binder 25 type body).mix (← ofExprUnsafe value)
-    | .lit (.natVal number) => pure <| (seeded 26).mix (ofString (toString number))
-    | .lit (.strVal text) => pure <| (seeded 27).mix (ofString text)
+    | .lit (.natVal number) => pure <| (seeded 26).mix (fingerprintText (toString number))
+    | .lit (.strVal text) => pure <| (seeded 27).mix (fingerprintText text)
     | .proj type index value => do pure <| (← ofConstant type).mix (seeded index.toUInt64) |>.mix (← ofExprUnsafe value)
     | .mdata _ inner => ofExprUnsafe inner
     -- Statements are closed before they get here.
@@ -92,16 +92,20 @@ where
   /-- Names that Lean has made up, such as `match_1`, can change when something is added before them. -/
   ofConstant (name : Name) : FingerprintM Fingerprint := do
     if !hasMadeUpName name then
-      return ofString name.toString
+      return fingerprintText name.toString
     if let some known := (← get).constants.find? name then
       return known
-    let some info := (← read) name | return ofString name.toString
+    let some info := (← read) name | return fingerprintText name.toString
     -- For constants that contain themselves.
     modify fun s => { s with constants := s.constants.insert name (seeded 29) }
     let mut result ← ofExprUnsafe info.type
+    match info with
+    | .defnInfo { value, .. } | .opaqueInfo { value, .. } => result := result.mix (← ofExprUnsafe value)
+    | .inductInfo { ctors, .. } =>
+      for constructor in ctors do
+        result := result.mix (← ofConstant constructor)
     -- A proof's content doesn't matter for a statement that contains it.
-    if let .defnInfo definition := info then
-      result := result.mix (← ofExprUnsafe definition.value)
+    | _ => pure ()
     modify fun s => { s with constants := s.constants.insert name result }
     return result
 
@@ -112,6 +116,10 @@ public def fingerprintExprM (e : Expr) : FingerprintM Fingerprint :=
 public def fingerprintExpr (env : Environment) (e : Expr) : Fingerprint :=
   (fingerprintExprM e).run' {} |>.run env.find?
 
+/-- The fingerprint of a goal, closed over its variables, whose names a tactic can use. -/
+public def fingerprintGoal (env : Environment) (statement : Expr) (names : Array String) : Fingerprint :=
+  names.foldl (fun print name => print.mix (fingerprintText name)) (fingerprintExpr env statement)
+
 /--
 What a declaration says: its statement, and for a definition also its value. A theorem's proof isn't part of it.
 -/
@@ -119,7 +127,7 @@ public def fingerprintConstant (info : ConstantInfo) : FingerprintM Fingerprint 
   let kind : UInt64 := match info with
     | .axiomInfo _ => 60 | .defnInfo _ => 61 | .thmInfo _ => 62 | .opaqueInfo _ => 63
     | .quotInfo _ => 64 | .inductInfo _ => 65 | .ctorInfo _ => 66 | .recInfo _ => 67
-  let levels := info.levelParams.foldl (·.mix <| ofString ·.toString) (seeded kind)
+  let levels := info.levelParams.foldl (·.mix <| fingerprintText ·.toString) (seeded kind)
   let statement := levels.mix (← fingerprintExprM info.type)
   match info with
   | .defnInfo definition => return statement.mix (← fingerprintExprM definition.value)
@@ -129,8 +137,14 @@ public def fingerprintConstant (info : ConstantInfo) : FingerprintM Fingerprint 
 /-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
 public partial def fingerprintSyntax : Syntax → Fingerprint
   | .missing => seeded 40
-  | .atom _ value => (seeded 41).mix (ofString value)
-  | .ident _ _ name _ => (seeded 42).mix (ofString name.eraseMacroScopes.toString)
-  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (ofString kind.toString))
+  | .atom _ value => (seeded 41).mix (fingerprintText value)
+  | .ident _ _ name _ => (seeded 42).mix (fingerprintText name.eraseMacroScopes.toString)
+  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (fingerprintText kind.toString))
+
+/-- All names in a text, as they are written. -/
+public partial def namesIn : Syntax → Array Name
+  | .ident _ _ name _ => #[name.eraseMacroScopes]
+  | .node _ _ arguments => arguments.flatMap namesIn
+  | _ => #[]
 
 end Loial

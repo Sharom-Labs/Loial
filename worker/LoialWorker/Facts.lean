@@ -7,6 +7,8 @@ import all Lean.Util.CollectAxioms
 import Lean.Data.Json
 import Lean.ReservedNameAction
 import Lean.PrivateName
+import Lean.DeclarationRange
+import all Lean.DeclarationRange
 
 /-!
 # What a compiled file says
@@ -43,15 +45,33 @@ where
       found := found ∪ (← search.find used)
     return found
 
+/-- The axioms beyond those of Lean's library on which the declarations of the current file rest. `sorryAx` is one. -/
+public def additionalAxioms (env : Environment) : Array (Name × Array Name) := Id.run do
+  let env := env.setExporting false
+  let locals := env.checked.get.constants.map₂
+  let search : AxiomSearch := {
+    local? := locals.foldl (init := {}) fun map name info => map.insert name info
+    env, known := exportedAxiomsExt.getState (asyncMode := .sync) env }
+  let mut axioms : NameMap NameSet := {}
+  let mut found := #[]
+  for (name, _) in locals.toList do
+    let (used, newAxioms) := (search.find name).run axioms
+    axioms := newAxioms
+    let used := used.toArray.filter (· ∉ [``propext, ``Classical.choice, ``Quot.sound])
+    if !used.isEmpty && !hasMadeUpName name then
+      found := found.push (name, used.qsort Name.lt)
+  return found.qsort fun left right => Name.lt left.1 right.1
+
 /--
 The declarations of a compiled file with their fingerprints and axioms, and how many entries each extension has.
-Declarations that Lean has added aren't listed, such as `foo.match_1` or, once a tactic asks for it, `foo.eq_def`. They
-count by their content where they are used.
+Declarations without a place in the source are only counted: Lean has added them, such as `foo.match_1` or, once a
+tactic asks for it, `foo.eq_def`. Their content counts where they are used.
 -/
 public structure Facts where
   /-- For each declaration, its fingerprint and the axioms that it rests on. -/
   public declarations : Std.HashMap Name (String × Array Name) := {}
   public entries : Array (String × Nat) := #[]
+  public leftOut : Nat := 0
 
 public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let env := env.setExporting false
@@ -62,8 +82,13 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let mut prints : State := {}
   let mut axioms : NameMap NameSet := {}
   let mut facts : Std.HashMap Name (String × Array Name) := {}
+  let mut leftOut := 0
+  let hasPlace := data.entries.foldl (init := ({} : NameSet)) fun names (name, entries) =>
+    if name != ``declRangeExt then names
+    else (unsafe unsafeCast entries : Array (Name × DeclarationRanges)).foldl (init := names) (·.insert ·.1)
   for info in data.constants do
-    if hasMadeUpName info.name || isReservedName env (privateToUserName info.name) || isReservedName env info.name then
+    if !hasPlace.contains info.name && (hasMadeUpName info.name || isReservedName env (privateToUserName info.name) || isReservedName env info.name) then
+      leftOut := leftOut + 1
       continue
     let (print, newPrints) := (fingerprintConstant info).run prints |>.run find
     prints := newPrints
@@ -72,7 +97,7 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
     facts := facts.insert info.name (toString print, used.toArray.qsort Name.lt)
   let entries := data.entries.filterMap fun (name, entries) =>
     if entries.isEmpty then none else some (name.toString, entries.size)
-  return { declarations := facts, entries }
+  return { declarations := facts, entries, leftOut }
 
 /-- The facts of a compiled file. -/
 public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json := do
@@ -83,6 +108,6 @@ public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json :
   let declarations := facts.declarations.toList.map fun (name, print, axioms) =>
     (name.toString, json% [ $(print), $(axioms.map toString) ])
   let entries := facts.entries.toList.map fun (name, count) => (name, toJson count)
-  return json% { "declarations": $(Json.mkObj declarations), "entries": $(Json.mkObj entries) }
+  return json% { "declarations": $(Json.mkObj declarations), "entries": $(Json.mkObj entries), "leftOut": $(facts.leftOut) }
 
 end Loial

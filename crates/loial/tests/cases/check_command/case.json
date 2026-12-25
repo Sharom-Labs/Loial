@@ -1,0 +1,8 @@
+{
+ "about": "#check and #eval never reach the kernel",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

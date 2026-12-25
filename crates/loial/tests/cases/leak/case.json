@@ -1,0 +1,15 @@
+{
+ "about": "registrations of A stay in the process; none of B* imports A",
+ "compile": [
+  "A"
+ ],
+ "check": [
+  "F1",
+  "F2",
+  "B1",
+  "B2",
+  "B3",
+  "B4"
+ ],
+ "jobs": 1
+}

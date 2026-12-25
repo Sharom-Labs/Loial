@@ -1,0 +1,13 @@
+{
+ "about": "control: two imports with the same name, state grown",
+ "compile": [
+  "M1",
+  "M2"
+ ],
+ "check": [
+  "F1",
+  "F1b",
+  "F2"
+ ],
+ "jobs": 1
+}

@@ -1,0 +1,8 @@
+{
+ "about": "same text, but the lemma that it names says something else",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

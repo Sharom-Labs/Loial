@@ -1,0 +1,15 @@
+{
+ "about": "control: four at once, twice",
+ "compile": [],
+ "check": [
+  "P0",
+  "P1",
+  "P2",
+  "P3",
+  "P4",
+  "P5",
+  "P6",
+  "P7"
+ ],
+ "jobs": 4
+}

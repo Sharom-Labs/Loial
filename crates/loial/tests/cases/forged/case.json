@@ -1,0 +1,8 @@
+{
+ "about": "a file prints what looks like an answer",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

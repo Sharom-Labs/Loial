@@ -1,0 +1,13 @@
+{
+ "about": "same, for an attribute",
+ "compile": [
+  "A",
+  "O",
+  "E"
+ ],
+ "check": [
+  "F1",
+  "F3"
+ ],
+ "jobs": 1
+}

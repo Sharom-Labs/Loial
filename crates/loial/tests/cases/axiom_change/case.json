@@ -1,0 +1,8 @@
+{
+ "about": "file edited: the block would now find a proof without the axiom",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

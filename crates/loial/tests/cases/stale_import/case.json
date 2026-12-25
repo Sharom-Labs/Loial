@@ -1,0 +1,11 @@
+{
+ "about": "A and B are both checked; A no longer has what B uses",
+ "compile": [
+  "A"
+ ],
+ "check": [
+  "A",
+  "B"
+ ],
+ "jobs": 1
+}

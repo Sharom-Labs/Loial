@@ -1,0 +1,12 @@
+{
+ "about": "a dependency adds a built-in elaborator; B does not import it",
+ "compile": [
+  "A",
+  "D"
+ ],
+ "check": [
+  "F1",
+  "B"
+ ],
+ "jobs": 1
+}

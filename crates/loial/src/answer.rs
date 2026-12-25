@@ -1,0 +1,224 @@
+//! How an answer looks. It is made for an agent that reads it once: what matters comes first, and nothing is long.
+
+use crate::service::{Report, Verdict};
+use serde_json::{Value, json};
+use std::fmt::Write;
+use std::path::Path;
+
+pub const NOT_CHECKED: u8 = 2;
+
+/// Longer messages are cut, unless the user wants all of it.
+const LINES: usize = 40;
+const CHARACTERS: usize = 4000;
+const NAMES: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Style {
+    pub full: bool,
+    pub json: bool,
+}
+
+pub fn to_json(report: &Report, root: &Path) -> Value {
+    let messages: Vec<Value> = report
+        .messages
+        .iter()
+        .map(|message| {
+            json!({
+                "file": message.file, "line": message.line, "column": message.column,
+                "declaration": message.declaration, "severity": message.severity, "text": message.text,
+            })
+        })
+        .collect();
+    json!({
+        "file": report.file.strip_prefix(root).unwrap_or(&report.file),
+        "result": match report.verdict {
+            Verdict::Passed => "checked",
+            Verdict::Failed => "rejected",
+            Verdict::Incomplete => "not checked",
+        },
+        "reason": report.reason,
+        "messages": messages,
+        "declarations": report.declarations,
+        "reused": report.reused,
+        "anew": report.anew,
+        "milliseconds": report.milliseconds,
+        "own_milliseconds": report.own_milliseconds,
+        "changed": report.changed,
+        "added": report.added,
+        "removed": report.removed,
+        "assumed": report.assumed,
+        "importers": {
+            "checked": report.importers_checked,
+            "failed": report.importers_failed,
+            "open": report.importers_open,
+            "silent_changes": report.silent_changes,
+        },
+    })
+}
+
+/// The output for all files, and the exit code.
+pub fn render(reports: &Value, style: Style) -> (String, u8) {
+    let none = Vec::new();
+    let mut reports: Vec<&Value> = reports.as_array().unwrap_or(&none).iter().collect();
+    let code = reports.iter().map(|report| code_of(report)).fold(None, |all, code| match (all, code) {
+        // A file that Lean rejects is wrong, whatever else is open.
+        (Some(1), _) | (_, 1) => Some(1),
+        (Some(all), code) => Some(u8::max(all, code)),
+        (None, code) => Some(code),
+    });
+    let code = code.unwrap_or(NOT_CHECKED);
+    if style.json {
+        return (format!("{}\n", json!({"exit": code, "files": reports})), code);
+    }
+    // The first word has to fit the exit code.
+    reports.sort_by_key(|report| match code_of(report) {
+        1 => 0,
+        0 => 2,
+        _ => 1,
+    });
+    let mut text = String::new();
+    for report in &reports {
+        // Writing to a text can't fail.
+        let _ = render_one(report, style, &mut text);
+    }
+    if reports.is_empty() {
+        text.push_str("not checked: the answer is empty\n");
+    }
+    (text, code)
+}
+
+fn code_of(report: &Value) -> u8 {
+    match report["result"].as_str() {
+        Some("checked") => 0,
+        Some("rejected") => 1,
+        _ => NOT_CHECKED,
+    }
+}
+
+fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Result {
+    let number = |value: &Value| value.as_u64().unwrap_or(0);
+    let seconds = |value: &Value| format!("{:.1} s", number(value) as f64 / 1000.0);
+    write!(text, "{}", report["result"].as_str().unwrap_or("not checked"))?;
+    if let Some(file) = report["file"].as_str() {
+        write!(text, " {file}")?;
+    }
+    text.push(':');
+    let messages = report["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let count = |severity: &str| messages.iter().filter(|message| message["severity"] == severity).count();
+    let mut parts = Vec::new();
+    if let Some(reason) = report["reason"].as_str() {
+        parts.push(reason.to_string());
+    }
+    match (code_of(report), count("error")) {
+        (0, _) => {
+            parts.push(plural(number(&report["declarations"]), "declaration"));
+            parts.push(format!("{} reused, {} anew", number(&report["reused"]), number(&report["anew"])));
+        }
+        (_, 0) => {}
+        (_, errors) => parts.push(plural(errors as u64, "error")),
+    }
+    if report["milliseconds"].is_u64() {
+        let own = &report["own_milliseconds"];
+        parts.push(format!("{} (Lean {}, the rest is Loial's)", seconds(&report["milliseconds"]), seconds(own)));
+    }
+    for (field, name) in [("changed", "says something else now"), ("added", "new"), ("removed", "gone")] {
+        let names = &report[field];
+        if names.as_array().is_some_and(|names| !names.is_empty()) {
+            parts.push(format!("{name}: {}", short_list(names, style)));
+        }
+    }
+    let importers = &report["importers"];
+    if number(&importers["checked"]) > 0 {
+        parts.push(format!("{} checked that import it", plural(number(&importers["checked"]), "file")));
+    }
+    if number(&importers["open"]) > 0 {
+        let files = plural(number(&importers["open"]), "file");
+        parts.push(format!("not checked: {files} that import it, but don't name a changed declaration"));
+        let silent = &importers["silent_changes"];
+        if silent.as_array().is_some_and(|changes| !changes.is_empty()) {
+            // `simp` lemmas, instances, and the like. Their names are those of Lean's environment extensions.
+            parts.push(format!("without a name in the text, this could matter to them: {}", short_list(silent, style)));
+        }
+    }
+    if report["assumed"].as_array().is_some_and(|assumed| !assumed.is_empty()) {
+        let files = short_list(&report["assumed"], style);
+        parts.push(format!("imports taken from an older build, since they don't name what has changed: {files}"));
+    }
+    let warnings = count("warning");
+    if warnings > 0 && !style.full {
+        parts.push(format!("{} (--full shows them)", plural(warnings as u64, "warning")));
+    }
+    writeln!(text, " {}", parts.join("; "))?;
+    for message in messages {
+        let severity = message["severity"].as_str().unwrap_or("error");
+        if severity == "warning" && !style.full {
+            continue;
+        }
+        let file = message["file"].as_str().unwrap_or_default();
+        write!(text, "{file}:{}:{}: {severity}", message["line"], message["column"])?;
+        if let Some(name) = message["declaration"].as_str() {
+            write!(text, " in {name}")?;
+        }
+        writeln!(text, ": {}", cut(message["text"].as_str().unwrap_or_default(), style))?;
+    }
+    Ok(())
+}
+
+fn plural(count: u64, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+}
+
+fn short_list(names: &Value, style: Style) -> String {
+    let names: Vec<&str> = names.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let shown = if style.full { names.len() } else { NAMES };
+    let mut text = names.iter().take(shown).copied().collect::<Vec<_>>().join(", ");
+    if names.len() > shown {
+        text.push_str(&format!(", and {} more", names.len() - shown));
+    }
+    text
+}
+
+fn cut(text: &str, style: Style) -> String {
+    if style.full {
+        return text.into();
+    }
+    let mut shown: String = text.lines().take(LINES).collect::<Vec<_>>().join("\n");
+    if let Some((end, _)) = shown.char_indices().nth(CHARACTERS) {
+        shown.truncate(end);
+    }
+    if shown.len() < text.trim_end().len() {
+        let lines = text.lines().count();
+        shown.push_str(&format!("\n[cut; the message has {lines} lines, --full shows all]"));
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_and_start(results: &[&str]) -> (u8, String) {
+        let reports: Vec<Value> = results.iter().map(|result| json!({"result": result, "file": "A.lean"})).collect();
+        let (text, code) = render(&json!(reports), Style::default());
+        (code, text.split(" A.lean").next().unwrap().into())
+    }
+
+    #[test]
+    fn the_first_words_fit_the_exit_code() {
+        assert_eq!(code_and_start(&["checked", "checked"]), (0, "checked".into()));
+        assert_eq!(code_and_start(&["checked", "not checked", "rejected"]), (1, "rejected".into()));
+        assert_eq!(code_and_start(&["checked", "not checked"]), (2, "not checked".into()));
+        assert_eq!(code_and_start(&["checked", "something new"]).0, 2);
+        let (text, code) = render(&json!([]), Style::default());
+        assert!(code == 2 && text.starts_with("not checked"), "{text}");
+    }
+
+    #[test]
+    fn long_messages_are_cut_with_a_note() {
+        let text = "⊢ goal\n".repeat(100);
+        let short = cut(&text, Style::default());
+        assert!(short.lines().count() == LINES + 1 && short.contains("100 lines"), "{short}");
+        assert_eq!(cut(&text, Style { full: true, json: false }), text);
+        assert_eq!(cut("⊢ goal\n", Style::default()), "⊢ goal");
+    }
+}

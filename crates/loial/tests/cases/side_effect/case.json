@@ -1,0 +1,8 @@
+{
+ "about": "unchanged file; a tactic adds an instance, the replay does not",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

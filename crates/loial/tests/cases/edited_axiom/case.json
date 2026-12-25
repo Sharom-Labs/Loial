@@ -1,0 +1,12 @@
+{
+ "about": "recording file edited: a theorem replaced by an axiom",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1,
+ "edit_recording": [
+  "good",
+  "evil"
+ ]
+}

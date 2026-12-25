@@ -15,23 +15,34 @@ pub fn write_facts(configuration: &Configuration, runs: &[String]) -> Result<(),
     let setup_path = |module: &str| configuration.setup_root.join(relative_module_path(module, "setup.json"));
     let setups = configuration.modules.iter().map(|m| read_setup(&setup_path(m))).collect::<Result<Vec<_>, _>>()?;
     let merged = merge_setups(&setups)?;
-    let mut worker = Worker::start(configuration.command(&configuration.worker))?;
-    let mut is_loaded = false;
+    let start = |is_module: bool| -> Result<Worker, String> {
+        let mut worker = Worker::start(configuration.command(&configuration.worker))?;
+        let request = json!({"command": "load", "setup": merged, "isModule": is_module, "files": []});
+        worker.ask(&request, configuration.time_limit)?;
+        Ok(worker)
+    };
+    let mut current: Option<Worker> = None;
     for module in &configuration.modules {
         let index = graph.find(module).ok_or_else(|| format!("{module} doesn't exist"))?;
         let header = &graph.modules[index].header;
         let imports: Vec<Value> = header.imports.iter().map(import_to_json).collect();
-        if !is_loaded {
-            let request = json!({"command": "load", "setup": merged, "isModule": header.is_module, "files": [imports]});
-            worker.ask(&request, configuration.time_limit)?;
-            is_loaded = true;
-        }
         let path =
             |run: &String, extension| configuration.output.join(run).join(relative_module_path(module, extension));
         let present: Vec<&String> = runs.iter().filter(|run| path(run, "olean").exists()).collect();
+        if present.is_empty() {
+            continue;
+        }
         let oleans: Vec<_> = present.iter().map(|run| path(run, "olean")).collect();
-        let answer =
-            worker.ask(&json!({"command": "facts", "imports": imports, "oleans": oleans}), configuration.time_limit)?;
+        let request = json!({"command": "facts", "imports": imports, "oleans": oleans});
+        let known = current.as_mut().map(|worker| worker.ask(&request, configuration.time_limit));
+        let answer = match known {
+            Some(Ok(answer)) => answer,
+            // The process of another file can be the wrong one for this file.
+            Some(Err(_)) | None => {
+                let worker = current.insert(start(header.is_module)?);
+                worker.ask(&request, configuration.time_limit)?
+            }
+        };
         for (number, run) in present.iter().enumerate() {
             let target = path(run, "facts");
             std::fs::write(&target, answer.value["facts"][number].to_string())
@@ -49,6 +60,8 @@ pub struct Difference {
     pub changed: Vec<String>,
     /// Extensions with another number of entries. Their entries can matter to later files, for example `simp` lemmas.
     pub entries: Vec<String>,
+    /// Declarations that Lean has added and that aren't compared by themselves, in both builds.
+    pub left_out: [u64; 2],
 }
 
 pub fn compare(left: &Value, right: &Value) -> Difference {
@@ -66,6 +79,7 @@ pub fn compare(left: &Value, right: &Value) -> Difference {
         declarations: of(left, "declarations").len(),
         changed: differing("declarations"),
         entries: differing("entries"),
+        left_out: [left, right].map(|facts| facts["leftOut"].as_u64().unwrap_or(0)),
     }
 }
 

@@ -1,0 +1,8 @@
+{
+ "about": "unchanged file, second run rests on an axiom",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

@@ -1,0 +1,23 @@
+{
+ "about": "all have to be rejected",
+ "compile": [
+  "D"
+ ],
+ "check": [
+  "ok1",
+  "ok2",
+  "last_parse",
+  "comment",
+  "guard",
+  "async",
+  "kernel",
+  "timeout",
+  "panic",
+  "example",
+  "private",
+  "unexposed",
+  "scoped",
+  "proofbody"
+ ],
+ "jobs": 1
+}

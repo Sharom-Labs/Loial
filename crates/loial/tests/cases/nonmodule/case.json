@@ -1,0 +1,10 @@
+{
+ "about": "module imports a non-module",
+ "compile": [
+  "N"
+ ],
+ "check": [
+  "F1"
+ ],
+ "jobs": 1
+}

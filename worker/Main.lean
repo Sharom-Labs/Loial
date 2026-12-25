@@ -4,11 +4,13 @@ public import Lean.Elab.Frontend
 import LoialWorker.Check
 import LoialWorker.Facts
 import LoialWorker.Quick
+import LoialWorker.Recording
 
 /-!
-# The worker: requests on standard input, answers on standard output
+# The worker: requests on standard input, answers on a pipe
 
-One JSON object per line. An answer starts with a mark; any other line is a message about the file being checked.
+One JSON object per line. Answers go to a pipe that only this process has. On its standard output is what code in the
+files prints.
 -/
 
 open Lean Loial
@@ -18,6 +20,8 @@ private structure LoadRequest where
   isModule : Bool
   /-- The imports of the files that will be checked, or of some of them. -/
   files : Array (Array Import)
+  /-- Whether finished proofs are recorded, and not only what searches found. -/
+  recordsProofs? : Option Bool
   deriving FromJson
 
 /-- `-Dname=value`, as on Lean's command line. Options that libraries define are read again after the import. -/
@@ -39,15 +43,22 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let options := options.mergeBy (fun _ _ fromSetup => fromSetup) setup.options.toOptions
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
-  let shared ← sharedStates settings modules request.files
-  return ({ settings, modules, shared }, json% {
-    "leanVersion": $(Lean.versionString), "sharedStates": $(shared.map (·.keys.size)) })
+  recordsProofs.set (request.recordsProofs?.getD true)
+  return ({ settings, modules, shared := #[] }, json% {
+    "leanVersion": $(Lean.versionString), "processes": $(← shareOut settings modules request.files) })
+
+/-- Makes states that many of the given files can start from. Files that were checked before don't need theirs anymore. -/
+private def prepare (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  let files ← IO.ofExcept (request.getObjValAs? (Array (Array Import)) "files")
+  let shared ← sharedStates worker.settings worker.modules files
+  return ({ worker with shared, kept := #[] }, json% { "sharedStates": $(shared.map (·.keys.size)) })
 
 /-- Reads compiled files of one module, as different builds have written them. -/
 private def facts (worker : Worker) (request : Json) : IO (Worker × Json) := do
   let imports ← IO.ofExcept (request.getObjValAs? (Array Import) "imports")
   let oleans ← IO.ofExcept (request.getObjValAs? (Array System.FilePath) "oleans")
-  let (state, _) ← makeState worker.settings worker.modules worker.shared imports
+  let .inr (state, _) ← makeState worker.settings worker.modules worker.shared imports
+    | throw <| IO.userError "these imports need a new process"
   return (worker, json% { "facts": $(← oleans.mapM (factsOfFile state.env)) })
 
 private def withId (id : Json) (value : Json) : Json :=
@@ -96,11 +107,14 @@ private partial def serve (options : Options) (worker : Task (Except IO.Error (O
       stopRequested.set false
       -- It mostly waits for its commands, so it has a thread of its own.
       run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
+    | "prepare", some worker => run .max do prepare worker request
     | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
     | command, _ => run .max (throw <| IO.userError s!"can't do '{command}' now")
   serve options next
 
 public def main (arguments : List String) : IO UInt32 := do
+  openAnswers
+  answer (json% { "event": "ready" })
   initSearchPath (← findSysroot)
   serve (← arguments.foldlM addOption {}) (.pure (.ok none))
   return 0

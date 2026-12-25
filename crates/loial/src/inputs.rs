@@ -21,7 +21,7 @@ pub struct Made {
     /// Declarations that are new or gone, or that say something else than in `baseline`, directly or through others.
     pub changed: BTreeSet<String>,
     /// Whether something changed that has effects without being named, such as a `simp` lemma or a notation.
-    pub has_silent_changes: bool,
+    pub silent_changes: Vec<String>,
     pub answer: Value,
 }
 
@@ -74,7 +74,7 @@ impl Inputs {
     }
 
     pub fn has_silent_changes(&self) -> bool {
-        self.made().any(|made| made.has_silent_changes)
+        self.made().any(|made| !made.silent_changes.is_empty())
     }
 
     pub fn assumed(&self) -> Vec<&str> {
@@ -103,6 +103,10 @@ impl Inputs {
             && made.inputs == keys
         {
             return Some(Input::Made(made.clone()));
+        }
+        // Nothing is known about a file if something that it sees isn't known.
+        if project.imports(module).any(|import| !self.0.contains_key(import)) {
+            return None;
         }
         let imports: Vec<_> = source.header.imports.iter().filter(|i| self.0.contains_key(&i.module)).collect();
         for compiled in project.compiled(module, cache) {
@@ -149,14 +153,53 @@ impl Inputs {
     }
 }
 
-/// Whether the text contains the last part of one of the names as a word. Shorter forms of a name end with it, too.
+/// Whether the text could name one of the declarations. Shorter forms of a name end with its last part, too.
 pub fn mentions<'a>(text: &str, names: impl Iterator<Item = &'a String>) -> bool {
-    let words: BTreeSet<&str> = text.split(|c: char| !(c.is_alphanumeric() || "_'!?".contains(c))).collect();
-    // A made-up name such as `foo._proof_1` or `instFooBar` doesn't show in a text. `foo` does.
-    names.into_iter().any(|name| name.split('.').any(|part| !is_common(part) && words.contains(part)))
+    let words: BTreeSet<&str> = text.split(|c: char| !(c.is_alphanumeric() || "_'!?₀₁₂₃₄₅₆₇₈₉".contains(c))).collect();
+    names.into_iter().any(|name| {
+        let parts: Vec<&str> = name.split(['.', '«', '»']).filter(|part| !part.is_empty()).collect();
+        // A made-up name such as `foo._proof_1` or `Foo.casesOn` doesn't show in a text, but `foo` or `Foo` does.
+        let last = parts.iter().rposition(|part| !is_made_up(part)).unwrap_or(0);
+        // Namespaces are left out: the one of the whole project would be found everywhere.
+        let is_namespace = |place: usize| place < last && parts[place].starts_with(char::is_uppercase);
+        parts.iter().enumerate().any(|(place, part)| !is_namespace(place) && words.contains(part))
+    })
 }
 
-/// Parts of names that say nothing: a namespace of the whole project would be found everywhere.
-fn is_common(part: &str) -> bool {
-    part.is_empty() || part.chars().next().is_some_and(char::is_uppercase)
+fn is_made_up(part: &str) -> bool {
+    const PARTS: [&str; 12] = [
+        "mk",
+        "rec",
+        "recOn",
+        "casesOn",
+        "below",
+        "brecOn",
+        "noConfusion",
+        "noConfusionType",
+        "ctorIdx",
+        "toCtorIdx",
+        "ctorElim",
+        "ctorElimType",
+    ];
+    part.starts_with('_') || PARTS.contains(&part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mentions;
+
+    #[test]
+    fn finds_every_form_of_a_name() {
+        let names =
+            ["Project.Foo", "Project.Part.bar", "Project.baz._proof_1", "Project.Shape.casesOn"].map(String::from);
+        let is_named = |text: &str| mentions(text, names.iter());
+        for text in
+            ["structure X extends Foo", "simp [bar]", "x.bar", "Part.bar y", "exact baz", "(s : Shape)", "foo\nbar"]
+        {
+            assert!(is_named(text), "{text}");
+        }
+        for text in ["open Project", "theorem foo", "bars", "barᵢ' Foo₁"] {
+            assert!(!is_named(text), "{text}");
+        }
+    }
 }

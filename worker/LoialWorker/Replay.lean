@@ -2,6 +2,7 @@ module
 
 public import Lean.Elab.Command
 public import LoialWorker.Fingerprint
+import LoialWorker.Recording
 import all Lean.DeclarationRange
 import Lean.Elab.Declaration
 import Lean.Elab.DeclarationRange
@@ -13,46 +14,87 @@ import Lean.Elab.Term
 An earlier version of a file already contains its finished proofs. If a theorem's text is the same, and its statement
 still means the same, its proof is taken from there and only checked by the kernel, instead of searching again.
 
-This happens only if nothing that the proof names has changed. The proof is then the one that this text gave when it
-was elaborated before. Whether the search would still succeed today isn't tested, so the answer says which proofs
-were reused.
+The proof has to be the one that this text gives today, apart from what a search finds. So nothing may have changed that
+the text could notice:
+
+- everything in the file before the theorem is the same, except for the text of other theorems, from their name on,
+- every declaration whose name occurs in the text says the same, and no such name is new or gone, and
+- everything that the proof uses says the same.
+
+Whether a search would still succeed isn't tested, so the answer says which proofs were reused. The kernel checks them
+again.
 -/
 
 namespace Loial
 open Lean Elab
 
+/-- Where the declarations of a version of the file are. -/
+private abbrev Ranges := NameMap DeclarationRanges
+
+/-- The words of a text. Every name in it that isn't put together by a macro is among them. -/
+private def wordsOf (text : String) : Std.HashSet String :=
+  .ofList <| (text.splitToList fun c => !(isIdRest c))
+
+private def lastPart (name : Name) : String :=
+  match privateToUserName name with
+  | .str _ last => last
+  | _ => ""
+
 /-- An earlier version of the current file, with the text that it was made from. -/
 public structure Earlier where
   private constants : Std.HashMap Name ConstantInfo
+  private text : String
+  private ranges : Ranges
   /-- The text of each declaration, from its name to its end. -/
-  private texts : Std.HashMap Name String
+  private texts : NameMap String
   private allTexts : Std.HashSet String
-  /-- Declarations of other files that say something else than at that time. -/
-  private changed : NameSet
+  /-- The last parts of names in other files that are new or gone, or say something else than at that time. -/
+  private changed : Std.HashSet String
+  /-- Proofs that aren't reused because their commands had messages, which would be lost. -/
+  private withMessages : NameSet
 
-private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantInfo)
-    (ranges : Array (Name × DeclarationRanges)) (changed : NameSet) : Earlier := Id.run do
+private def interval (fileMap : FileMap) (range : DeclarationRanges) : String.Pos.Raw × String.Pos.Raw :=
+  (fileMap.ofPosition range.selectionRange.pos, fileMap.ofPosition range.range.endPos)
+
+/-- The text up to a position, without the texts of theorems that end before it. -/
+private def surroundings (text : String) (ranges : Ranges) (isTheorem : Name → Bool) (before : String.Pos.Raw) :
+    String := Id.run do
+  let fileMap := text.toFileMap
+  let mut intervals := #[]
+  for (name, range) in ranges do
+    if isTheorem name then
+      intervals := intervals.push (interval fileMap range)
+  let mut parts := #[]
+  let mut last : String.Pos.Raw := 0
+  for (first, next) in intervals.qsort (·.1 < ·.1) do
+    if last ≤ first && next ≤ before then
+      parts := parts.push (String.Pos.Raw.extract text last first)
+      last := next
+  return "".intercalate (parts.push (String.Pos.Raw.extract text last before)).toList
+
+private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantInfo) (ranges : Ranges)
+    (changed : Std.HashSet String) (withMessages : NameSet) : Earlier := Id.run do
   let fileMap := text.toFileMap
   let mut texts := {}
   for (declaration, range) in ranges do
-    let first := fileMap.ofPosition range.selectionRange.pos
-    let last := fileMap.ofPosition range.range.endPos
+    let (first, last) := interval fileMap range
     texts := texts.insert declaration (String.Pos.Raw.extract text first last)
-  let allTexts := texts.fold (init := {}) fun all _ text => all.insert text
-  return { constants, texts, allTexts, changed }
+  let allTexts := texts.foldl (init := {}) fun all _ text => all.insert text
+  return { constants, text, ranges, texts, allTexts, changed, withMessages }
 
 public def Earlier.ofCompiled (text : String) (data : ModuleData) (changed : NameSet) : Earlier :=
   let constants := data.constants.foldl (init := {}) fun map info => map.insert info.name info
-  let ranges := data.entries.flatMap fun (name, entries) =>
+  let ranges : Array (Name × DeclarationRanges) := data.entries.flatMap fun (name, entries) =>
     if name == ``declRangeExt then unsafe unsafeCast entries else #[]
-  .new text constants ranges changed
+  let ranges := ranges.foldl (init := ({} : Ranges)) fun ranges (name, range) => ranges.insert name range
+  let changed := changed.foldl (init := {}) fun changed name => changed.insert (lastPart name)
+  .new text constants ranges changed {}
 
 /-- From a check that is finished. Proofs with errors contain `sorry`, and those aren't reused. -/
-public def Earlier.ofEnvironment (text : String) (env : Environment) : Earlier :=
+public def Earlier.ofEnvironment (text : String) (env : Environment) (withMessages : NameSet) : Earlier :=
   let env := env.setExporting false
   let constants := env.checked.get.constants.foldStage2 (fun map name info => map.insert name info) {}
-  let ranges := (declRangeExt.getState (asyncMode := .sync) env).toList.toArray
-  .new text constants ranges {}
+  .new text constants (declRangeExt.getState (asyncMode := .sync) env) {} withMessages
 
 /-- Versions of the current file, with the best one first. -/
 public initialize earlierVersions : IO.Ref (Array Earlier) ← IO.mkRef #[]
@@ -76,23 +118,57 @@ private partial def Earlier.expand (earlier : Earlier) (proof : Expr) : Expr :=
       | _ => none
     if expanded == proof then proof else earlier.expand expanded
 
+private def saysTheSame (now : AsyncConstantInfo) (before : ConstantInfo) : Bool :=
+  now.sig.get.type == before.type && match before with
+    | .defnInfo before => now.toConstantInfo.value? == some before.value
+    | .thmInfo _ | .axiomInfo _ => true
+    | _ => now.toConstantInfo.numLevelParams == before.numLevelParams
+
 /-- Whether everything that the proof names still says the same. -/
 private def Earlier.stillHolds (earlier : Earlier) (env : Environment) (proof : Expr) : Bool :=
   !proof.hasSorry && proof.getUsedConstants.all fun name =>
-    !earlier.changed.contains name && match env.findAsync? name, earlier.constants[name]? with
+    !earlier.changed.contains (lastPart name) && match env.findAsync? name, earlier.constants[name]? with
       | none, _ => false
       -- From another file.
       | some _, none => true
-      | some now, some before =>
-        now.sig.get.type == before.type && match before with
-          | .defnInfo before => now.toConstantInfo.value? == some before.value
-          | .thmInfo _ | .axiomInfo _ => true
-          | _ => now.toConstantInfo.numLevelParams == before.numLevelParams
+      | some now, some before => saysTheSame now before
 
-private def proofIn (earlier : Earlier) (text : String) (expected : Expr) : TermElabM (Option Expr) := do
+/-- Whether the theorem's text means today what it meant in the earlier version. -/
+private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : String) (now : String) (env : Environment)
+    (position : String.Pos.Raw) : Bool := Id.run do
+  let env := env.setExporting false
+  let ranges : Ranges := declRangeExt.getState (asyncMode := .local) env
+  let some before := earlier.ranges.find? name | return false
+  let isTheorem (name : Name) := (env.findAsync? name).any (·.kind matches .thm)
+  let wasTheorem (name : Name) := earlier.constants[name]? matches some (.thmInfo _)
+  let there := surroundings now ranges isTheorem position
+  if there != surroundings earlier.text earlier.ranges wasTheorem (interval earlier.text.toFileMap before).1 then
+    return false
+  -- It compares messages, and those of a reused proof are gone.
+  if (there.splitOn "#guard_msgs").length > 1 then
+    return false
+  let words := wordsOf text
+  if words.any earlier.changed.contains then
+    return false
+  -- What comes after the theorem in the earlier version can't have been meant.
+  let start := before.selectionRange.pos
+  for (other, range) in earlier.ranges do
+    if other != name && range.selectionRange.pos.lt start && words.contains (lastPart other) then
+      let some before := earlier.constants[other]? | return false
+      unless (env.findAsync? other).any (saysTheSame · before) do
+        return false
+  for (other, _) in ranges do
+    if other != name && words.contains (lastPart other) then
+      unless (earlier.ranges.find? other).any (·.selectionRange.pos.lt start) do
+        return false
+  return true
+
+/-- `position` is that of the theorem's name in the current text. -/
+private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.Raw) (expected : Expr) :
+    TermElabM (Option Expr) := do
   let some name ← Term.getDeclName? | return none
   let some (.thmInfo info) := earlier.constants[name]? | return none
-  if earlier.texts[name]? != some text then
+  if earlier.texts.find? name != some text || earlier.withMessages.contains name then
     return none
   let mut locals := #[]
   for declaration in ← getLCtx do
@@ -103,6 +179,8 @@ private def proofIn (earlier : Earlier) (text : String) (expected : Expr) : Term
   let statement ← instantiateMVars (← Meta.mkForallFVars locals (← instantiateMVars expected))
   if statement.hasMVar || statement != info.type then
     return none
+  if !earlier.meansTheSame name text (← getFileMap).source (← getEnv) position then
+    return none
   let proof := earlier.expand info.value
   if !earlier.stillHolds (← getEnv) proof then
     return none
@@ -110,9 +188,9 @@ private def proofIn (earlier : Earlier) (text : String) (expected : Expr) : Term
   return some (proof.beta locals)
 
 private def elabReusable : Term.TermElab := fun stx expected? => do
-  if let some expected := expected? then
+  if let some expected := (if debug.skipKernelTC.get (← getOptions) then none else expected?) then
     for earlier in ← earlierVersions.get do
-      if let some proof ← proofIn earlier stx[0].getAtomVal expected then
+      if let some proof ← proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected then
         return proof
   Term.elabTerm stx[1] expected?
 
@@ -123,17 +201,23 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   unless decl.isOfKind ``Parser.Command.theorem && decl[3].isOfKind ``Parser.Command.declValSimple do
     throwUnsupportedSyntax
   let value := decl[3]
+  -- Only these are sure to go to the kernel as a whole, with a type that the proof has no influence on.
+  let elabMarked (stx : Syntax) : Command.CommandElabM Unit :=
+    Command.withScope (fun scope => { scope with opts := scope.opts.setBool insideTheorem true }) do
+      Command.elabDeclaration stx
   -- `termination_by`, `decreasing_by`, or `where`.
   unless value[2].getArgs.all (·.isNone) && value[3].isNone do
     throwUnsupportedSyntax
+  if ← isRecording (← getEnv).mainModule then
+    return ← elabMarked stx
   let some first := decl[1].getPos? | throwUnsupportedSyntax
   let some last := stx.getTailPos? | throwUnsupportedSyntax
   let text := String.Pos.Raw.extract (← getFileMap).source first last
   -- Without the same text there is nothing to reuse, and Lean's own way can continue a changed proof in its middle.
   unless earlier.any (·.allTexts.contains text) do
     throwUnsupportedSyntax
-  let marked := mkNode replayKind #[mkAtom text, value[1]]
-  Command.elabDeclaration (stx.setArg 1 (decl.setArg 3 (value.setArg 1 marked)))
+  let marked := mkNode replayKind #[.atom (.synthetic first last) text, value[1]]
+  elabMarked (stx.setArg 1 (decl.setArg 3 (value.setArg 1 marked)))
 
 initialize
   Term.termElabAttribute.addBuiltin replayKind `Loial.elabReusable elabReusable

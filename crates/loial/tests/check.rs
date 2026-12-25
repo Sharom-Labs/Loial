@@ -1,0 +1,364 @@
+//! `loial check` in a small project, from the command line. Most cases are ways to get a wrong "checked".
+//!
+//! This needs a built worker, and `lean` and `lake` on the path:
+//! `cargo test --test check -- --ignored`.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BASE: &str = "module
+
+public section
+namespace Small
+
+def two : Nat := 2
+
+/-- Its value matters to those who unfold it. -/
+@[expose] def three : Nat := 3
+
+theorem two_pos : 0 < three := by decide
+
+private theorem hidden : 1 + 1 = 2 := by decide
+
+end Small
+";
+
+const MIDDLE: &str = "module
+
+public import Small.Base
+
+public section
+namespace Small
+
+theorem three_eq : three = 3 := by rfl
+
+theorem unrelated (a b : Nat) : a + b = b + a := by omega
+
+end Small
+";
+
+const LEAF: &str = "module
+
+public import Small.Middle
+
+public section
+namespace Small
+
+theorem first (a : Nat) : a + 0 = a := by simp
+
+theorem uses : three + 0 = 3 := by
+  rw [Nat.add_zero]
+  exact three_eq
+
+theorem last (a b : Nat) (h : a < b) : a ≤ b := by omega
+
+end Small
+";
+
+const OTHER: &str = "module
+
+public import Small.Base
+
+public section
+
+private theorem hidden : 2 + 2 = 4 := by decide
+
+theorem other : 2 + 2 = 4 := hidden
+";
+
+struct Project {
+    folder: PathBuf,
+}
+
+impl Project {
+    fn new(name: &str) -> Project {
+        let folder = std::env::temp_dir().join(format!("loial-check-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("Small")).unwrap();
+        let project = Project { folder: folder.canonicalize().unwrap() };
+        let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+        let toolchain = std::fs::read_to_string(worker_folder.join("lean-toolchain")).unwrap();
+        project.write("lean-toolchain", &toolchain);
+        project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
+        project.write(".gitignore", ".lake\n");
+        let worker = worker_folder.join(".lake/build/bin/loial-worker");
+        project.write("../settings.json", &format!("{{\"worker\": {:?}}}", worker));
+        for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Other", OTHER)] {
+            project.write_module(file, text);
+        }
+        project.build(&["Leaf", "Other"]);
+        project.run("git", &["init", "-q"]);
+        project.run("git", &["add", "-A"]);
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
+        project.run("git", &[&identity[..], &["commit", "-qm", "all"]].concat());
+        project
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path(name), text).unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        match name.strip_prefix("../") {
+            Some(name) => self.folder.with_extension(name),
+            None => self.folder.join(name),
+        }
+    }
+
+    fn write_module(&self, name: &str, text: &str) {
+        self.write(&format!("Small/{name}.lean"), text);
+    }
+
+    fn run(&self, program: &str, arguments: &[&str]) -> Output {
+        let output = Command::new(program).args(arguments).current_dir(&self.folder).output().unwrap();
+        assert!(output.status.success(), "{program} {arguments:?}: {output:?}");
+        output
+    }
+
+    fn loial(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
+        command.args(arguments).args(["-j", "2"]).current_dir(&self.folder);
+        command.env("LOIAL_SETTINGS", self.path("../settings.json")).env_remove("LOIAL_JOBS");
+        command
+    }
+
+    fn build(&self, modules: &[&str]) {
+        assert!(self.lake_build(modules));
+    }
+
+    fn lake_build(&self, modules: &[&str]) -> bool {
+        let targets: Vec<String> = modules.iter().map(|module| format!("Small.{module}")).collect();
+        let mut command = Command::new("lake");
+        // Files from Lake's cache of an earlier test wouldn't be in the project's folder.
+        command.arg("build").args(targets).current_dir(&self.folder).env("LAKE_ARTIFACT_CACHE", "false");
+        command.output().unwrap().status.success()
+    }
+
+    /// The exit code and the output.
+    fn check(&self, arguments: &[&str]) -> (i32, String) {
+        read(self.loial(&[&["check"], arguments].concat()).output().unwrap())
+    }
+
+    /// Lean's own opinion of a file, with its imports as they are now.
+    fn lean_accepts(&self, module: &str) -> bool {
+        self.lake_build(&[module])
+    }
+
+    fn expect(&self, arguments: &[&str], code: i32, texts: &[&str]) -> String {
+        let (found, output) = self.check(arguments);
+        assert_eq!(found, code, "{arguments:?}\n{output}");
+        let start = ["checked", "rejected", "not checked"][code as usize];
+        assert!(output.starts_with(start), "{output}");
+        for text in texts {
+            assert!(output.contains(text), "{text:?} isn't in\n{output}");
+        }
+        output
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = self.loial(&["stop"]).output();
+        let _ = std::fs::remove_file(self.path("../settings.json"));
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn read(output: Output) -> (i32, String) {
+    (output.status.code().unwrap(), String::from_utf8(output.stdout).unwrap())
+}
+
+fn wait(mut child: Child) -> (i32, String) {
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(60), "no answer");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    read(child.wait_with_output().unwrap())
+}
+
+const LEAF_FILE: &str = "Small/Leaf.lean";
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn unchanged_files_and_edited_proofs() {
+    let project = Project::new("edits");
+    project.expect(&[], 2, &["no Lean file differs"]);
+    let first = project.expect(&[LEAF_FILE], 0, &["Small/Leaf.lean", "3 reused, 0 anew"]);
+    assert_eq!(first.lines().count(), 1, "{first}");
+    project.write_module("Leaf", &LEAF.replace("  exact three_eq", "  have : True := trivial\n  exact three_eq"));
+    project.expect(&[], 0, &["2 reused, 1 anew"]);
+    // The other text again, which is known by now.
+    project.write_module("Leaf", LEAF);
+    project.expect(&[LEAF_FILE], 0, &[]);
+    project.expect(&["--fresh", LEAF_FILE], 0, &["0 reused, 3 anew"]);
+    let (code, output) = project.check(&["--json", LEAF_FILE]);
+    let answer: Value = serde_json::from_str(&output).unwrap();
+    assert!(code == 0 && answer["exit"] == 0 && answer["files"][0]["result"] == "checked", "{output}");
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn wrong_proofs_are_rejected() {
+    let project = Project::new("wrong");
+    project.write_module("Leaf", &LEAF.replace("  exact three_eq", "  skip"));
+    project.expect(&[LEAF_FILE], 1, &["Small/Leaf.lean:10:", "error in uses", "⊢ three = 3", "1 error"]);
+    project.expect(&[LEAF_FILE], 1, &["error in uses"]);
+    project.write_module("Leaf", &LEAF.replace("  exact three_eq", "  sorry"));
+    project.expect(&[LEAF_FILE], 1, &["`sorry`", "Small.uses"]);
+    // Asking again doesn't make it better.
+    project.expect(&[LEAF_FILE], 1, &["`sorry`"]);
+    let with_axiom = "axiom wish : three = 4\n\ntheorem uses : three = 4 := wish\n\ntheorem first";
+    project.write_module(
+        "Leaf",
+        &LEAF.replace("theorem first", with_axiom).replace("theorem uses : three +", "theorem uses' : three +"),
+    );
+    project.expect(&[LEAF_FILE], 1, &["Small.wish"]);
+    // The kernel's own check, and not only the elaborator's.
+    let forged = "open Lean Elab Command in\nrun_cmd liftCoreM <| addDecl (.thmDecl { name := `forged, levelParams := [], \
+        type := mkConst ``False, value := mkConst ``True.intro })\n\ntheorem first";
+    let text =
+        LEAF.replace("public import Small.Middle", "public import Small.Middle\npublic meta import Lean.Elab.Command");
+    project.write_module("Leaf", &text.replace("theorem first", forged));
+    project.expect(&[LEAF_FILE], 1, &["error"]);
+    project.write_module(
+        "Leaf",
+        &LEAF.replace("theorem first (a : Nat) : a + 0 = a", "theorem first (a : Nat) : a + 1 = a"),
+    );
+    project.expect(&[LEAF_FILE], 1, &["error in first"]);
+    // The start of the file is wrong.
+    project.write_module("Leaf", &LEAF.replace("Small.Middle", "Small.Muddle"));
+    project.expect(&[LEAF_FILE], 1, &["Small.Muddle", "similar: Small.Middle"]);
+    project.write_module("Leaf", LEAF);
+    project.expect(&[LEAF_FILE], 0, &[]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn changes_in_imports_are_seen() {
+    let project = Project::new("imports");
+    project.expect(&[LEAF_FILE], 0, &[]);
+    // A value that a proof of an importer unfolds.
+    project.write_module("Base", &BASE.replace("Nat := 3", "Nat := 4"));
+    assert!(!project.lean_accepts("Middle"));
+    project.expect(&["Small/Middle.lean"], 1, &["error in three_eq"]);
+    project.expect(&[LEAF_FILE], 1, &["Small.Middle"]);
+    // Lake has compiled the new version by now, so nothing has changed since the last build. The importers count.
+    project.expect(&["Small/Base.lean"], 0, &["not checked: 3 files that import it"]);
+    project.write_module("Base", &BASE.replace("Nat := 3", "Nat := 5"));
+    let output = project.expect(&["Small/Base.lean"], 1, &["Small.Middle", "three"]);
+    assert_eq!(output.matches("error in three_eq").count(), 1, "{output}");
+    project.write_module("Base", BASE);
+    project.build(&["Leaf"]);
+    // Only a proof changes. But `simp` lets Lean write down an equation of `three`, which importers could notice.
+    project.write_module("Base", &BASE.replace("decide\n\nprivate", "simp [three]\n\nprivate"));
+    let output = project.expect(&["Small/Base.lean"], 0, &["2 anew", "backwardDefeqAttr"]);
+    assert!(!output.contains("Kinds") && !output.contains("Axioms"), "{output}");
+    // An error in an import.
+    project.write_module("Base", &BASE.replace("0 < three := by decide", "0 < three := by omega"));
+    project.expect(&[LEAF_FILE], 1, &["Small.Base"]);
+    // `sorry` in an import.
+    project.write_module("Base", &BASE.replace("0 < three := by decide", "0 < three := sorry"));
+    project.expect(&[LEAF_FILE], 1, &["Small.Base", "`sorry`"]);
+    // A declaration that is gone.
+    project.write_module("Base", BASE);
+    project.write_module("Middle", &MIDDLE.replace("three_eq", "three_is_three"));
+    project.expect(&["Small/Middle.lean"], 1, &["Small.Leaf", "three_eq"]);
+    project.write_module("Middle", MIDDLE);
+    project.expect(&["Small/Middle.lean", LEAF_FILE], 0, &[]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn private_names_stay_private() {
+    let project = Project::new("private");
+    let text = LEAF.replace("theorem last", "theorem peek : 1 + 1 = 2 := hidden\n\ntheorem last");
+    project.write_module("Leaf", &text);
+    assert!(!project.lean_accepts("Leaf"));
+    project.expect(&[LEAF_FILE], 1, &["error in peek", "hidden"]);
+    // Two files with the same private name, both visible.
+    let both = LEAF.replace("public import Small.Middle", "public import Small.Middle\npublic import Small.Other");
+    project
+        .write_module("Leaf", &both.replace("theorem last", "private theorem hidden : 3 = 3 := rfl\n\ntheorem last"));
+    project.expect(&[LEAF_FILE, "Small/Other.lean", "Small/Base.lean"], 0, &[]);
+}
+
+/// A proof that runs until someone stops it.
+const ENDLESS: &str = "set_option maxHeartbeats 0 in\ntheorem endless : True := by\n  repeat (have := 1; clear this)\n  trivial\n\ntheorem last";
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn an_unfinished_check_is_no_result() {
+    let project = Project::new("unfinished");
+    let endless = LEAF.replace("theorem last", ENDLESS);
+    project.write_module("Leaf", &endless);
+    project.expect(&["--limit", "1", LEAF_FILE], 2, &["endless", "--limit"]);
+    project.expect(&["--limit", "1", LEAF_FILE], 2, &["endless"]);
+    // The file is changed during the check.
+    let child = project.loial(&["check", LEAF_FILE]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    project.write_module("Leaf", LEAF);
+    let (code, output) = wait(child);
+    assert!(code == 2 && output.contains("changed"), "{output}");
+    project.expect(&[LEAF_FILE], 0, &[]);
+    // A newer request for the same file, and one that has to wait.
+    project.write_module("Leaf", &endless);
+    let child = project.loial(&["check", LEAF_FILE]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    project.expect(&["--limit", "1", LEAF_FILE], 2, &["endless"]);
+    let (code, output) = wait(child);
+    assert!(code == 2 && output.contains("newer request"), "{output}");
+    // The process is ended.
+    let child = project.loial(&["check", LEAF_FILE]).stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    project.loial(&["stop"]).output().unwrap();
+    assert_eq!(wait(child).0, 2);
+    project.write_module("Leaf", LEAF);
+    project.expect(&[LEAF_FILE], 0, &[]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_changed_meaning_isnt_taken_from_memory() {
+    let project = Project::new("meaning");
+    project.expect(&[LEAF_FILE], 0, &[]);
+    // The texts of the theorems stay the same, but `three` is another one now.
+    let local = "def three : Nat := 5\n\ntheorem first";
+    project.write_module(
+        "Leaf",
+        &LEAF
+            .replace("namespace Small\n", "namespace Small.Inner\n")
+            .replace("theorem first", local)
+            .replace("end Small", "end Small.Inner"),
+    );
+    project.expect(&[LEAF_FILE], 1, &["error in uses"]);
+    // An option that a proof depends on.
+    project.write_module("Leaf", &LEAF.replace("theorem last", "set_option maxRecDepth 5 in\ntheorem last"));
+    let accepted = project.lean_accepts("Leaf");
+    assert_eq!(project.check(&[LEAF_FILE]).0 == 0, accepted);
+    // Two theorems with the same name.
+    project.write_module(
+        "Leaf",
+        &LEAF.replace("theorem last", "theorem first (a : Nat) : a + 0 = a := by simp\n\ntheorem last"),
+    );
+    project.expect(&[LEAF_FILE], 1, &["first"]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn options_are_those_of_the_project_now() {
+    let project = Project::new("options");
+    let text = LEAF.replace("theorem last", "theorem any (x : α) : x = x := rfl\n\ntheorem last");
+    project.write_module("Leaf", &text);
+    project.expect(&[LEAF_FILE], 0, &[]);
+    let lakefile = std::fs::read_to_string(project.path("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &format!("{lakefile}leanOptions = {{ autoImplicit = false }}\n"));
+    project.expect(&[LEAF_FILE], 1, &["α"]);
+    // Nothing is built at all.
+    std::fs::remove_dir_all(project.path(".lake")).unwrap();
+    project.expect(&[LEAF_FILE], 1, &["α"]);
+    project.write_module("Leaf", LEAF);
+    project.expect(&[LEAF_FILE], 0, &[]);
+}

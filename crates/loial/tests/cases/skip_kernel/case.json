@@ -1,0 +1,8 @@
+{
+ "about": "debug.skipKernelTC and a recording that no longer fits",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

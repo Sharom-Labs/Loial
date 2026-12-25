@@ -1,0 +1,14 @@
+{
+ "about": "definition differs without any error",
+ "compile": [
+  "A",
+  "M1",
+  "M2"
+ ],
+ "check": [
+  "F1",
+  "F1b",
+  "F2"
+ ],
+ "jobs": 1
+}

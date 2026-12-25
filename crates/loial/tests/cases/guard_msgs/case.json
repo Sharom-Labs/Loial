@@ -1,0 +1,8 @@
+{
+ "about": "a message from inside a block is lost",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

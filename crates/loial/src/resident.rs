@@ -1,9 +1,10 @@
 //! The process that stays for a project folder, and how the `loial` command talks to it.
 //!
-//! The command sends one line of JSON over a socket. It gets lines back, each with a `line` to print, and in the end one
-//! with the `exit` code. If that last one is missing, there is no result.
+//! The command sends one line of JSON over a socket. It gets lines back, each with a `line` about what is going on, and in
+//! the end one with the `reports`. If that last one is missing, there is no result.
 
-use crate::service::{Asker, CheckRequest, Service, Verdict};
+use crate::answer::{self, Style};
+use crate::service::{Asker, CheckRequest, Service};
 use crate::settings::{Settings, project_root};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -56,25 +57,42 @@ impl Place {
     }
 }
 
-fn now() -> u64 {
+fn milliseconds_since_1970() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 /// What the user wants to know about some files.
 pub struct Question {
+    /// Without any, everything that differs from the last commit.
     pub files: Vec<PathBuf>,
     pub limit: Duration,
     pub fresh: bool,
     pub dependents: bool,
     pub jobs: Option<String>,
+    pub style: Style,
 }
 
-/// Asks the process of the files' project, starts it if necessary, and prints what it says. Returns the exit code.
-pub fn check(question: &Question) -> Result<u8, String> {
-    let started = now();
+/// Asks the process of the files' project, starts it if necessary, and prints the answer. Returns the exit code.
+pub fn check(question: &Question) -> u8 {
+    let reports = ask(question).unwrap_or_else(|reason| json!([{"result": "not checked", "reason": reason}]));
+    let (text, code) = answer::render(&reports, question.style);
+    // Without its output, the exit code alone could be misunderstood.
+    let printed = std::io::stdout().write_all(text.as_bytes()).and_then(|()| std::io::stdout().flush());
+    if printed.is_ok() { code } else { answer::NOT_CHECKED }
+}
+
+fn ask(question: &Question) -> Result<Value, String> {
+    let started = milliseconds_since_1970();
     let find = |file: &PathBuf| file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()));
-    let files = question.files.iter().map(find).collect::<Result<Vec<_>, _>>()?;
-    let root = project_root(files.first().ok_or("there is no file to check")?)?;
+    let mut files = question.files.iter().map(find).collect::<Result<Vec<_>, _>>()?;
+    let here = std::env::current_dir().and_then(|here| here.canonicalize()).map_err(|problem| problem.to_string())?;
+    let root = project_root(files.first().unwrap_or(&here.join("file")))?;
+    if files.is_empty() {
+        files = changed_files(&root)?;
+        if files.is_empty() {
+            return Err("no Lean file differs from the last commit; name the files to check".into());
+        }
+    }
     for file in &files {
         if project_root(file)? != root {
             return Err("the files belong to different projects".into());
@@ -87,29 +105,52 @@ pub fn check(question: &Question) -> Result<u8, String> {
         "dependents": question.dependents, "jobs": settings.jobs.count(), "started": started,
     });
     let place = Place::of(&root)?;
-    talk(connect(&place, &root)?, &request, &mut std::io::stdout())
+    talk(connect(&place, &root)?, &request)
+}
+
+/// The Lean files of a project that differ from the last commit, or that Git doesn't know.
+fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let git = |arguments: &[&str]| -> Result<Vec<PathBuf>, String> {
+        let output = Command::new("git").args(arguments).current_dir(root).output();
+        let output = output.map_err(|problem| format!("can't run git: {problem}"))?;
+        if !output.status.success() {
+            let problem = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("can't ask Git what has changed: {problem}"));
+        }
+        let names = String::from_utf8(output.stdout).map_err(|problem| problem.to_string())?;
+        Ok(names.split('\0').filter(|name| !name.is_empty()).map(|name| root.join(name)).collect())
+    };
+    let mut files = git(&["diff", "HEAD", "--name-only", "--diff-filter=d", "--relative", "-z", "--", "*.lean"])?;
+    files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z", "--", "*.lean"])?);
+    files.retain(|file| project_root(file).is_ok_and(|other| other == root) && !file.ends_with("lakefile.lean"));
+    files.sort_unstable();
+    files.dedup();
+    Ok(files)
 }
 
 /// Ends the process of a folder. It may also be that there is none.
 pub fn stop(root: &Path) -> Result<(), String> {
     let place = Place::of(root)?;
     if let Ok(stream) = UnixStream::connect(place.path("sock")) {
-        talk(stream, &json!({"command": "stop"}), &mut std::io::stdout())?;
+        talk(stream, &json!({"command": "stop"}))?;
     }
     Ok(())
 }
 
-fn talk(mut stream: UnixStream, request: &Value, output: &mut dyn Write) -> Result<u8, String> {
+fn talk(mut stream: UnixStream, request: &Value) -> Result<Value, String> {
     writeln!(stream, "{request}").map_err(|problem| problem.to_string())?;
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        let answer: Value = serde_json::from_str(&line).map_err(|problem| format!("unreadable answer: {problem}"))?;
-        if let Some(code) = answer["exit"].as_u64() {
-            return Ok(u8::try_from(code).unwrap_or(Verdict::Incomplete.exit_code()));
+        let mut answer: Value =
+            serde_json::from_str(&line).map_err(|problem| format!("unreadable answer: {problem}"))?;
+        if let Some(problem) = answer["problem"].as_str() {
+            return Err(problem.into());
         }
-        let text = answer["line"].as_str().unwrap_or_default();
-        writeln!(output, "{text}").and_then(|()| output.flush()).map_err(|problem| problem.to_string())?;
+        if answer["reports"].is_array() {
+            return Ok(answer["reports"].take());
+        }
+        eprintln!("loial: {}", answer["line"].as_str().unwrap_or_default());
     }
-    Err("NOT CHECKED: the process ended before its answer was complete".into())
+    Err("the resident process ended before its answer was complete".into())
 }
 
 fn connect(place: &Place, root: &Path) -> Result<UnixStream, String> {
@@ -157,11 +198,15 @@ pub fn serve(root: &Path) -> Result<(), String> {
     let place = Place::of(root)?;
     let problem = |problem: std::io::Error| format!("can't listen: {problem}");
     let lock = File::create(place.path("lock")).map_err(problem)?;
-    if lock.try_lock().is_err() {
-        // Two commands have started a process at the same time. One is enough.
-        return Ok(());
-    }
     let socket = place.path("sock");
+    while lock.try_lock().is_err() {
+        // Another process is there. If it answers, two commands have started one at the same time, and one is enough.
+        // Otherwise, it is about to end or to begin.
+        if UnixStream::connect(&socket).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(LOOK_INTERVAL);
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).map_err(problem)?;
     listener.set_nonblocking(true).map_err(problem)?;
@@ -185,7 +230,8 @@ pub fn serve(root: &Path) -> Result<(), String> {
                 scope.spawn(move || {
                     // The command sees a missing answer as "not checked".
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(shared, stream)));
-                    if shared.service.is_poisoned() {
+                    if shared.service.is_poisoned() && !shared.stopping.load(Ordering::SeqCst) {
+                        let _ = std::fs::remove_file(shared.place.path("sock"));
                         shared.stopping.store(true, Ordering::SeqCst);
                     }
                     shared.connections.fetch_sub(1, Ordering::SeqCst);
@@ -202,8 +248,10 @@ pub fn serve(root: &Path) -> Result<(), String> {
             }
             std::thread::sleep(LOOK_INTERVAL);
         }
-        let _ = std::fs::remove_file(&socket);
-        shared.stopping.store(true, Ordering::SeqCst);
+        // `stop` has removed it, and by now it can belong to the next process.
+        if !shared.stopping.swap(true, Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&socket);
+        }
     });
     if let Ok(mut service) = shared.service.lock() {
         service.stop_worker();
@@ -265,21 +313,23 @@ fn answer(shared: &Shared, stream: UnixStream) {
     let mut connection = Connection { stream, shared, number, files };
     match request["command"].as_str() {
         Some("stop") => {
+            // The next command has to find a new process.
+            let _ = std::fs::remove_file(shared.place.path("sock"));
             shared.stopping.store(true, Ordering::SeqCst);
-            connection.send(&json!({"exit": 0}));
+            connection.send(&json!({"reports": []}));
         }
         Some("check") => {
-            let verdict = check_for(shared, &request, &mut connection).unwrap_or_else(|problem| {
-                connection.say(&format!("NOT CHECKED: {problem}"));
-                Verdict::Incomplete
-            });
-            connection.send(&json!({"exit": verdict.exit_code()}));
+            let answer = match check_for(shared, &request, &mut connection) {
+                Ok(reports) => json!({"reports": reports}),
+                Err(problem) => json!({"problem": problem}),
+            };
+            connection.send(&answer);
         }
         _ => {}
     }
 }
 
-fn check_for(shared: &Shared, request: &Value, connection: &mut Connection) -> Result<Verdict, String> {
+fn check_for(shared: &Shared, request: &Value, connection: &mut Connection) -> Result<Vec<Value>, String> {
     let number = |field: &str| request[field].as_u64().ok_or_else(|| format!("the request has no {field}"));
     if let Ok(mut newest) = shared.newest.lock() {
         for file in &connection.files {
@@ -316,7 +366,8 @@ fn check_for(shared: &Shared, request: &Value, connection: &mut Connection) -> R
             None => wait(connection, "waiting: as many workers are busy on this machine as the settings allow")?,
         }
     };
-    Ok(service.check(&check, connection))
+    let reports = service.check(&check, connection);
+    Ok(reports.iter().map(|report| answer::to_json(report, &shared.root)).collect())
 }
 
 /// A file that this process has locked for as long as it is open, or `None` if others have locked all of them.

@@ -1,0 +1,8 @@
+{
+ "about": "control: native_decide, unchanged file",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

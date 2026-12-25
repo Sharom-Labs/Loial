@@ -5,6 +5,8 @@ import all Lean.Elab.Frontend
 public import LoialWorker.Imports
 public import LoialWorker.Recording
 public import LoialWorker.Replay
+public import LoialWorker.ShortForm
+import LoialWorker.Facts
 import Lean.Compiler.LCNF.EmitC
 
 /-!
@@ -52,8 +54,8 @@ public structure Worker where
   /-- Numbers the modules that the worker makes itself. -/
   public made : Nat := 0
 
-/-- Each kept state has tables of its own, so there must be a limit. -/
-public def keptStatesLimit : Nat := 64
+/-- Each kept state has tables of its own, with 30 to 150 MB for our library. The shared states are kept in addition. -/
+public def keptStatesLimit : Nat := 4
 
 /-- The snapshot that Lean would have after the header, with the commands running. -/
 private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSyntax)
@@ -78,10 +80,20 @@ private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSynta
         metaSnap := .finished header { diagnostics, infoTree? := some tree }
         result? := some { cmdState := state, firstCmdSnap := { stx? := none, cancelTk? := none, task := commands } } } } }
 
-/-- One line for the driver, in a single step. Any other line is output of the files that are being checked. -/
-public def send (mark : String) (value : Json) : IO Unit := do
-  let output ← IO.getStdout
-  output.putStr s!"\x1e{mark} {value.compress}\n"
+/--
+Where answers go. It isn't the standard output: code in the files can write there, and so can programs that it starts.
+-/
+private initialize answers : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
+
+/-- Opens the pipe that the driver has made, and says that it needn't keep its name any longer. -/
+public def openAnswers : IO Unit := do
+  let some path ← IO.getEnv "LOIAL_ANSWERS" | throw <| IO.userError "`loial` starts this program; it can't run alone"
+  answers.set (some (← IO.FS.Handle.mk path .write))
+
+/-- One line for the driver, in a single step. -/
+public def send (value : Json) : IO Unit := do
+  let some output ← answers.get | throw <| IO.userError "there is nobody to answer"
+  output.putStr (value.compress ++ "\n")
   output.flush
 
 /-- The recordings of the file in the order of their blocks: a number for a replayed one, or a new one. -/
@@ -90,9 +102,7 @@ private def recordingsOf (session : Session) : Array Json :=
   blocks.map fun block =>
     match block.content with
     | .inl number => toJson number
-    | .inr recording =>
-      -- A finished proof leaves nothing to prove.
-      (toJson recording).mergeObj (json% { "kind": "proof", "remaining": $("".pushn '0' 32) })
+    | .inr recording => toJson recording
 
 /-- Keeps a new state for later files. -/
 public def Worker.keep (worker : Worker) (state : KeptState) (report : StateReport) : Worker :=
@@ -113,6 +123,25 @@ private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Json
       texts := texts.push (← message.toJson)
   return (texts, hasErrors)
 
+/-- Files that are being checked, and whether another one ran at the same time at any point. -/
+private initialize activeFiles : IO.Ref (NameMap Bool) ← IO.mkRef {}
+
+/--
+If a shared reference has changed while several files were checked, it isn't known which of them did it, and what the
+others have seen. So none of them counts.
+-/
+private def checkingWithOthers (file : Name) (sees : Name → Bool) (check : IO Json) : IO Json := do
+  activeFiles.modify fun files =>
+    let others : NameMap Bool := files.foldl (fun files name _ => files.insert name true) {}
+    others.insert file !files.isEmpty
+  let answer ← try check finally pure ()
+  let hadCompany ← activeFiles.modifyGet fun files => ((files.find? file).getD true, files.erase file)
+  if hadCompany then
+    for (name, mod) in ← findChangedReferences do
+      if sees mod then
+        return json% { "ok": false, "refused": $(s!"{name} has changed while several files were checked") }
+  return answer
+
 /--
 Prepares the check of a file, and returns the rest as an action that can run beside others. States are made here, one
 after the other, because imports can run initializers.
@@ -126,13 +155,19 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
     let texts ← messages.toList.mapM (·.toJson)
     return (worker, return json% { "ok": false, "messages": $(texts) })
   let imports := setup.imports?.getD (headerToImports header)
-  let (state, report) ← makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports
+  if (HeaderSyntax.isModule header) != worker.settings.isModule then
+    throw <| IO.userError s!"{request.source} and this worker don't both use the module system"
+  let (state, report) ← match ← makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports with
+    | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })
+    | .inr made => pure made
   let worker := worker.keep state report
   let env ← state.startFile setup imports
+  let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options
   let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
     (headerStx? := header)
-  return (worker, finish request inputCtx header parserState messages env options report)
+  let check := finish request inputCtx header parserState messages env options report
+  return (worker, checkingWithOthers setup.name state.sees check)
 where
   finish (request : CheckRequest) (inputCtx : Parser.InputContext) (header : HeaderSyntax)
     (parserState : Parser.ModuleParserState) (messages : MessageLog) (env : Environment) (options : Options)
@@ -151,6 +186,7 @@ where
     "leanVersion": $(Lean.versionString),
     "addedModules": $(report.addedModules),
     "widenedModules": $(report.widenedModules),
+    "steps": $(report.steps),
     "messages": $(messages),
     "resolveMilliseconds": $(report.resolveMilliseconds),
     "buildMilliseconds": $(report.buildMilliseconds),
@@ -159,11 +195,14 @@ where
     "searched": $((recorded.blocks.filter (·.content matches .inr _)).size),
     "replayMilliseconds": $(recorded.replayMicroseconds / 1000),
     "searchMilliseconds": $(recorded.blocks.foldl (fun sum block => sum + block.content.elim (fun _ => 0) (·.microseconds)) 0 / 1000),
+    "tactics": $(Json.mkObj (recorded.tactics.toList.map fun (name, costs) => (name, toJson costs))),
     "reasons": $(Json.mkObj (recorded.reasons.toList.map fun (reason, count) => (reason, toJson count))),
     "recordings": $(recordingsOf recorded)
   }
   if hasErrors then
     return answer
+  let axioms := (additionalAxioms final.env).map fun (name, axioms) => (name.toString, axioms.map toString)
+  let answer := answer.mergeObj (json% { "axioms": $(axioms) })
   let mut env := final.env
   let logTasks := Language.Lean.foldCmdSnaps? snapshot #[]
     (· ++ ·.elabSnap.resultSnap.get.codeQualityEntryTasks) |>.getD #[]

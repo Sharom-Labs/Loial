@@ -1,0 +1,12 @@
+{
+ "about": "recording file edited: proof of something else (control)",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1,
+ "edit_recording": [
+  "good",
+  "evil"
+ ]
+}

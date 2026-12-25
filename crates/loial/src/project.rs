@@ -79,6 +79,11 @@ impl Compiled {
         self.trace.parts.iter().map(|part| format!("{part:016x}")).collect::<Vec<_>>().join("-")
     }
 
+    /// What Lake wrote down when it compiled the module.
+    pub fn record(&self, module: &str) -> PathBuf {
+        library(&self.tree).join(relative_module_path(module, "trace"))
+    }
+
     pub fn paths(&self, module: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
         compiled_parts(&library(&self.tree), module)
     }
@@ -141,17 +146,51 @@ impl Project {
 
     /// The module and everything of the project that it imports, directly or not.
     pub fn closure<'a>(&'a self, module: &'a str) -> HashSet<&'a str> {
-        let mut seen = HashSet::from([module]);
-        let mut open = vec![module];
+        self.closure_of(std::iter::once(module))
+    }
+
+    pub fn closure_of<'a>(&'a self, modules: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
+        let mut seen: HashSet<&str> = modules.collect();
+        let mut open: Vec<&str> = seen.iter().copied().collect();
         while let Some(module) = open.pop() {
             open.extend(self.imports(module).filter(|import| seen.insert(import)));
         }
         seen
     }
 
+    /// Everything that imports the module, directly or not.
+    pub fn importers(&self, module: &str) -> HashSet<String> {
+        let mut importers = HashSet::new();
+        for other in &self.order {
+            if self.imports(other).any(|import| import == module || importers.contains(import)) {
+                importers.insert(other.clone());
+            }
+        }
+        importers
+    }
+
+    /// What to say if the module imports a file that the project should have but doesn't.
+    pub fn missing_import(&self, module: &str) -> Option<String> {
+        let first = |name: &str| name.split('.').next().unwrap_or_default().to_string();
+        let is_own = |name: &str| self.sources.keys().any(|other| first(other) == first(name));
+        let imports = self.sources.get(module)?.header.imports.iter().map(|import| &import.module);
+        let missing = imports.into_iter().find(|name| !self.sources.contains_key(*name) && is_own(name))?;
+        let similar = similar_names(missing, self.sources.keys().map(String::as_str));
+        let hint = if similar.is_empty() { String::new() } else { format!("; similar: {}", similar.join(", ")) };
+        Some(format!("there is no file for its import {missing}{hint}"))
+    }
+
     /// Compiled versions of a module, whatever its source says now.
     pub fn compiled(&self, module: &str, cache: &mut Cache) -> Vec<Compiled> {
-        let read = |tree: &PathBuf| Some(Compiled { trace: cache.trace(tree, module)?, tree: tree.clone() });
+        // Lake can leave its record behind without the files.
+        let is_complete = |compiled: &Compiled| {
+            let (parts, code) = compiled.paths(module);
+            !parts.is_empty() && parts.len() + code.len() == compiled.trace.parts.len()
+        };
+        let read = |tree: &PathBuf| {
+            let compiled = Compiled { trace: cache.trace(tree, module)?, tree: tree.clone() };
+            is_complete(&compiled).then_some(compiled)
+        };
         self.trees.iter().filter_map(read).collect()
     }
 
@@ -187,6 +226,37 @@ fn find_sources(root: &Path, folder: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// Up to three names that differ from `name` by a few letters, the closest first.
+pub fn similar_names<'a>(name: &str, others: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let wanted: Vec<char> = name.chars().collect();
+    let limit = (wanted.len() / 5).clamp(1, 4);
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for other in others {
+        let letters: Vec<char> = other.chars().collect();
+        if letters.len().abs_diff(wanted.len()) <= limit {
+            let distance = distance(&wanted, &letters);
+            if distance <= limit {
+                found.push((distance, other));
+            }
+        }
+    }
+    found.sort_unstable();
+    found.into_iter().take(3).map(|(_, other)| other).collect()
+}
+
+/// How many letters have to be added, removed, or replaced.
+fn distance(first: &[char], second: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=second.len()).collect();
+    for (line, a) in first.iter().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], line + 1);
+        for (column, b) in second.iter().enumerate() {
+            let best = (diagonal + usize::from(a != b)).min(row[column] + 1).min(row[column + 1] + 1);
+            diagonal = std::mem::replace(&mut row[column + 1], best);
+        }
+    }
+    row[second.len()]
+}
+
 /// The module of a source file, from its path below the project's folder.
 pub fn module_name(path: &Path) -> String {
     let stem = path.with_extension("");
@@ -197,4 +267,16 @@ pub fn module_name(path: &Path) -> String {
         if is_plain { part.into_owned() } else { format!("«{part}»") }
     });
     parts.collect::<Vec<_>>().join(".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::similar_names;
+
+    #[test]
+    fn finds_misspelled_names() {
+        let names = ["Small.Middle", "Small.Muddles", "Small.Leaf"];
+        assert_eq!(similar_names("Small.Muddle", names.into_iter()), ["Small.Middle", "Small.Muddles"]);
+        assert!(similar_names("Small.Other", names.into_iter()).is_empty());
+    }
 }

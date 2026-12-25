@@ -5,13 +5,14 @@
 
 use crate::header::Import;
 use crate::jobs::{Jobs, VARIABLE};
+use crate::lake::{Trace, source_hash};
 use crate::module_graph::{ModuleGraph, ModuleIndex, relative_module_path};
 use crate::recordings::{Fingerprint, Kind, Recording, RecordingFile};
 use crate::setup::{merge_setups, read_setup};
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Worker};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,14 +35,15 @@ pub struct Configuration {
     /// Libraries with compiled tactics, loaded in addition to those of the setup files.
     pub libraries: Vec<String>,
     pub jobs: Jobs,
+    pub recordings: Recorded,
     pub time_limit: Duration,
     pub modules: Vec<String>,
     pub output: PathBuf,
 }
 
 impl Configuration {
-    /// `jobs` is what the command line says.
-    pub fn read(path: &Path, jobs: Option<&str>) -> Result<Configuration, String> {
+    /// `jobs` and `recordings` are what the command line says.
+    pub fn read(path: &Path, jobs: Option<&str>, recordings: Option<&str>) -> Result<Configuration, String> {
         let settings = read_setup(path)?;
         let text = |key: &str| settings[key].as_str().ok_or_else(|| format!("{}: {key} is missing", path.display()));
         let number = |key: &str| settings[key].as_u64().ok_or_else(|| format!("{}: {key} is missing", path.display()));
@@ -63,6 +65,7 @@ impl Configuration {
             arguments: list("arguments")?,
             libraries: list("libraries")?,
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &settings["jobs"])?,
+            recordings: Recorded::choose(recordings.or(settings["recordings"].as_str()))?,
             time_limit: Duration::from_secs(number("time_limit_seconds")?),
             modules: list("modules")?,
             output: directory.join(text("output")?),
@@ -88,7 +91,11 @@ impl Configuration {
 
 /// What a worker says about its work, copied into the results: how it made the state for the file, and how many blocks
 /// it replayed and searched, and why.
-const WORKER_DETAILS: [&str; 10] = [
+const WORKER_DETAILS: [&str; 14] = [
+    "tactics",
+    "refused",
+    "steps",
+    "axioms",
     "addedModules",
     "widenedModules",
     "resolveMilliseconds",
@@ -107,6 +114,30 @@ struct Check {
     setup: Value,
     known: Vec<Recording>,
     sent: Instant,
+    /// The hash of the source when it was sent.
+    source: Option<u64>,
+}
+
+/// The files that a worker can check, in groups that it has to take one after the other.
+type Groups = Vec<Vec<Check>>;
+
+/// What is written down about a proof. Where the chosen form isn't possible, the worker takes the other one or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// The finished proofs of whole `by` blocks. Large, and the fastest to replay.
+    Proofs,
+    /// What single searches found, such as `simp only [a, b]`. Small, but everything else in a block runs again.
+    Searches,
+}
+
+impl Recorded {
+    pub fn choose(name: Option<&str>) -> Result<Recorded, String> {
+        match name {
+            None | Some("proofs") => Ok(Recorded::Proofs),
+            Some("searches") => Ok(Recorded::Searches),
+            Some(name) => Err(format!("recordings are \"proofs\" or \"searches\", not {name:?}")),
+        }
+    }
 }
 
 /// How the files of a run are checked.
@@ -203,17 +234,19 @@ impl Experiment<'_> {
             .spawn()
             .map_err(|problem| format!("can't start {}: {problem}", self.configuration.lean.display()))?;
         let (status, usage) = wait_with_usage(&mut process).map_err(|problem| problem.to_string())?;
+        // Code in a file can end the process without an error, before everything is checked.
+        let ok = status.success() && self.output_path(file, "olean")?.is_file();
         let result = json!({
             "step": step,
             "module": self.name(file),
-            "ok": status.success(),
+            "ok": ok,
             "elapsed_ms": milliseconds(start.elapsed()),
             "processor_ms": milliseconds(usage.processor_time),
             "resident_bytes": usage.peak_resident_bytes,
             "private_bytes": usage.peak_private_bytes,
         });
         self.write_result(&result)?;
-        Ok(status.success())
+        Ok(ok)
     }
 
     /// As many files side by side as there are cores. Each `lean` has the fewest threads that it can have, but these are
@@ -230,6 +263,10 @@ impl Experiment<'_> {
 
     /// Runs `lean` with the arguments that Lake gives it.
     fn check_standard(&self, file: ModuleIndex) -> Result<bool, String> {
+        if let Some(import) = self.stale_import(file) {
+            self.write_stale(file, &import)?;
+            return Ok(false);
+        }
         let (setup, _) = self.write_setup(file)?;
         let mut command = self.configuration.command(&self.configuration.lean);
         command.arg(&self.graph.modules[file].source);
@@ -249,27 +286,56 @@ impl Experiment<'_> {
             .map(|(&file, setup)| {
                 // Without a readable file, everything is searched.
                 let known = RecordingFile::read(&self.recording_path(file)).map(|file| file.recordings);
-                Check { file, setup: setup.clone(), known: known.unwrap_or_default(), sent: Instant::now() }
+                Check {
+                    file,
+                    setup: setup.clone(),
+                    known: known.unwrap_or_default(),
+                    sent: Instant::now(),
+                    source: None,
+                }
             })
             .collect();
+        let mut stale = Vec::new();
+        waiting.retain(|check| {
+            let import = self.stale_import(check.file);
+            stale.extend(import.as_ref().map(|import| (check.file, import.clone())));
+            import.is_none()
+        });
+        for (file, import) in stale {
+            self.write_stale(file, &import)?;
+        }
         while let Some(first) = waiting.front() {
             let first = first.file;
             let mut running = Vec::new();
-            let problem = match self.start_worker(files, first, &setups) {
+            let problem = match self.start_worker(first, &setups, &mut waiting) {
                 Err(problem) => {
                     running.extend(waiting.pop_front());
                     problem
                 }
-                Ok(mut worker) => {
+                Ok((mut worker, mut groups)) => {
                     let loading = worker.usage().processor_time;
-                    let result = self.use_worker(&mut worker, &mut waiting, &mut running);
+                    let result = groups.iter_mut().try_for_each(|group| {
+                        let mut group_waiting = VecDeque::from(std::mem::take(group));
+                        let result = self
+                            .prepare_group(&mut worker, &group_waiting)
+                            .and_then(|()| self.use_worker(&mut worker, &mut group_waiting, &mut running));
+                        *group = group_waiting.into();
+                        result
+                    });
                     self.stop_worker(worker, first, loading)?;
+                    // The next worker takes what this one has left.
+                    for check in groups.into_iter().flatten().rev() {
+                        waiting.push_front(check);
+                    }
                     match result {
                         Ok(()) => continue,
                         Err(problem) => problem,
                     }
                 }
             };
+            if running.is_empty() {
+                running.extend(waiting.pop_front());
+            }
             for check in running {
                 let module = self.name(check.file);
                 self.write_result(&json!({"step": "fallback", "module": module, "problem": problem}))?;
@@ -292,6 +358,7 @@ impl Experiment<'_> {
                 && let Some(mut check) = waiting.pop_front()
             {
                 check.sent = Instant::now();
+                check.source = self.source_hash(check.file);
                 let request = self.request(&check)?;
                 running.push(check);
                 worker.send(&request)?;
@@ -303,6 +370,13 @@ impl Experiment<'_> {
             }
             let position = running.iter().position(|check| Some(check.file as u64) == answer.id());
             let check = running.remove(position.ok_or("the worker answered for a file that it doesn't have")?);
+            if let Some(reason) = answer.value["refused"].as_str() {
+                // It could notice what other files have left in the process. So it gets a process of its own.
+                let module = self.name(check.file);
+                self.write_result(&json!({"step": "refused", "module": module, "problem": reason}))?;
+                self.check_standard(check.file)?;
+                continue;
+            }
             // A file that has to be checked again is the next one.
             if let Some(again) = self.take_answer(check, &answer)? {
                 waiting.push_front(again);
@@ -322,8 +396,13 @@ impl Experiment<'_> {
         }))
     }
 
-    /// Starts a worker with states that fit many of the files. `first` is the file that needs it now.
-    fn start_worker(&self, files: &[ModuleIndex], first: ModuleIndex, setups: &[Value]) -> Result<Worker, String> {
+    /// Starts a worker, and takes those files out of `waiting` that it can check. `first` is the file that needs it now.
+    fn start_worker(
+        &self,
+        first: ModuleIndex,
+        setups: &[Value],
+        waiting: &mut VecDeque<Check>,
+    ) -> Result<(Worker, Groups), String> {
         let start = Instant::now();
         let mut worker = Worker::start(self.configuration.command(&self.configuration.worker))?;
         let header = &self.graph.modules[first].header;
@@ -331,7 +410,8 @@ impl Experiment<'_> {
             "command": "load",
             "setup": merge_setups(setups)?,
             "isModule": header.is_module,
-            "files": some_of(files, SAMPLE).map(|file| self.imports_to_json(file)).collect::<Vec<_>>(),
+            "recordsProofs": self.configuration.recordings == Recorded::Proofs,
+            "files": waiting.iter().map(|check| self.imports_to_json(check.file)).collect::<Vec<_>>(),
         });
         let answer = match worker.ask(&request, self.configuration.time_limit) {
             Ok(answer) => answer,
@@ -346,9 +426,85 @@ impl Experiment<'_> {
             "ok": true,
             "elapsed_ms": milliseconds(start.elapsed()),
             "processor_ms": milliseconds(worker.usage().processor_time),
-            "sharedStates": answer.value["sharedStates"],
         }))?;
-        Ok(worker)
+        let mut checks: Vec<Option<Check>> = waiting.drain(..).map(Some).collect();
+        let processes = answer.value["processes"].as_array();
+        let groups = processes.and_then(|processes| processes.first()?.as_array()).cloned().unwrap_or_default();
+        let mut take = |number: &Value| checks.get_mut(usize::try_from(number.as_u64()?).ok()?)?.take();
+        let groups: Groups =
+            groups.iter().map(|group| group.as_array().into_iter().flatten().filter_map(&mut take).collect()).collect();
+        waiting.extend(checks.into_iter().flatten());
+        if groups.iter().all(Vec::is_empty) {
+            self.stop_worker(worker, first, Duration::ZERO)?;
+            return Err("the worker takes no file".into());
+        }
+        Ok((worker, groups))
+    }
+
+    /// Lets the worker make states from which many files of a group can start.
+    fn prepare_group(&self, worker: &mut Worker, group: &VecDeque<Check>) -> Result<(), String> {
+        let Some(first) = group.front() else { return Ok(()) };
+        let start = Instant::now();
+        let files: Vec<ModuleIndex> = group.iter().map(|check| check.file).collect();
+        let files: Vec<Value> = some_of(&files, SAMPLE).map(|file| self.imports_to_json(file)).collect();
+        let answer = worker.ask(&json!({"command": "prepare", "files": files}), self.configuration.time_limit)?;
+        self.write_result(&json!({
+            "step": "prepare",
+            "module": self.name(first.file),
+            "elapsed_ms": milliseconds(start.elapsed()),
+            "files": group.len(),
+            "sharedStates": answer.value["sharedStates"],
+        }))
+    }
+
+    fn source_hash(&self, file: ModuleIndex) -> Option<u64> {
+        std::fs::read_to_string(&self.graph.modules[file].source).ok().map(|text| source_hash(&text))
+    }
+
+    /// An import of the project itself, direct or not, whose compiled file belongs to another version of its source.
+    fn stale_import(&self, file: ModuleIndex) -> Option<String> {
+        let mut seen = HashSet::from([file]);
+        let mut open = vec![file];
+        while let Some(module) = open.pop() {
+            for import in &self.graph.modules[module].header.imports {
+                if let Some(import) = self.graph.find(&import.module)
+                    && seen.insert(import)
+                {
+                    open.push(import);
+                }
+            }
+        }
+        seen.remove(&file);
+        let mut stale: Vec<ModuleIndex> = seen.into_iter().filter(|&import| self.is_stale(import)).collect();
+        stale.sort_unstable();
+        stale.first().map(|&import| self.name(import).to_string())
+    }
+
+    fn is_stale(&self, module: ModuleIndex) -> bool {
+        let source = &self.graph.modules[module].source;
+        let is_own = source.strip_prefix(&self.configuration.directory).is_ok_and(|path| !path.starts_with(".lake"));
+        if !is_own {
+            return false;
+        }
+        let name = self.name(module);
+        let compiled = std::env::split_paths(&self.configuration.lean_path)
+            .map(|folder| folder.join(relative_module_path(name, "olean")))
+            .find(|path| path.is_file());
+        // Without a compiled file, Lean says so itself.
+        let Some(compiled) = compiled else { return false };
+        let record = compiled.with_extension("trace");
+        if let Some(trace) = Trace::read(&record, name) {
+            return self.source_hash(module) != Some(trace.source);
+        }
+        // Lake's records don't name the source if the compiled file came from its cache. Then the file is as old as in
+        // the cache, and the record is from the last time that Lake looked.
+        let changed = |path: &Path| std::fs::metadata(path).and_then(|data| data.modified()).ok();
+        changed(source) > changed(&compiled).max(changed(&record))
+    }
+
+    fn write_stale(&self, file: ModuleIndex, import: &str) -> Result<(), String> {
+        let problem = format!("its import {import} has changed since it was compiled");
+        self.write_result(&json!({"step": "check", "module": self.name(file), "ok": false, "problem": problem}))
     }
 
     fn imports_to_json(&self, file: ModuleIndex) -> Value {
@@ -371,7 +527,17 @@ impl Experiment<'_> {
     /// Writes down what the worker says about a file. Returns the file if it has to be checked again.
     fn take_answer(&self, mut check: Check, answer: &Answer) -> Result<Option<Check>, String> {
         let details = &answer.value;
+        if self.source_hash(check.file) != check.source {
+            let problem = "the file has changed during the check";
+            self.write_result(
+                &json!({"step": "check", "module": self.name(check.file), "ok": false, "problem": problem}),
+            )?;
+            return Ok(None);
+        }
         let ok = details["ok"] == true;
+        if ok && !self.output_path(check.file, "olean")?.is_file() {
+            return Err("the worker has written no compiled file".into());
+        }
         if !ok && details["replayed"].as_u64().is_some_and(|count| count > 0) {
             // A replayed proof may be the reason. Without recordings, everything is searched.
             self.write_result(&check_result("failed replay", self.name(check.file), &check, details))?;
@@ -499,20 +665,23 @@ echo '{"severity":"warning"}'
 
     /// Ends when it is asked to check `Broken`. Can't replay the recording of `Second`.
     const FAKE_WORKER: &str = r#"#!/bin/sh
+exec 3> "$LOIAL_ANSWERS"
+answer() { printf '%s\n' "$1" >&3; }
 while read -r request; do
   case $request in
-    *'"command":"load"'*) printf '\036loial {}\n'; continue ;;
+    *'"command":"load"'*) answer '{"processes":[[[0,1],[2,3]]]}'; continue ;;
+    *'"command":"prepare"'*) answer '{}'; continue ;;
     *Broken.lean*) exit 1 ;;
   esac
   id=$(printf '%s' "$request" | sed 's/.*"id":\([0-9]*\).*/\1/')
   echo compiled > "$(printf '%s' "$request" | sed 's/.*"olean":"\([^"]*\)".*/\1/')"
   case $request in
     *'"recordings":[]'*)
-      printf '\036loial {"id":%d,"ok":true,"replayed":0,"searched":1,"leanVersion":"4","recordings":[' "$id"
-      printf '{"declaration":"d","goal":"%032d","tactic":"%032d","remaining":"%032d",' 1 2 3
-      printf '"kind":"proof","text":"p","microseconds":5}]}\n' ;;
-    *Second.lean*) printf '\036loial {"id":%d,"ok":false,"replayed":1}\n' "$id" ;;
-    *) printf '\036loial {"id":%d,"ok":true,"replayed":1,"leanVersion":"4","recordings":[0]}\n' "$id" ;;
+      prints=$(printf '"goal":"%032d","tactic":"%032d","remaining":"%032d"' 1 2 3)
+      recording="{\"declaration\":\"d\",$prints,\"kind\":\"proof\",\"text\":\"p\",\"microseconds\":5}"
+      answer "{\"id\":$id,\"ok\":true,\"replayed\":0,\"searched\":1,\"leanVersion\":\"4\",\"recordings\":[$recording]}" ;;
+    *Second.lean*) answer "{\"id\":$id,\"ok\":false,\"replayed\":1}" ;;
+    *) answer "{\"id\":$id,\"ok\":true,\"replayed\":1,\"leanVersion\":\"4\",\"recordings\":[0]}" ;;
   esac
 done
 "#;
@@ -547,7 +716,7 @@ done
             "modules": modules, "output": "output",
         });
         std::fs::write(root.join("experiment.json"), settings.to_string()).unwrap();
-        let configuration = Configuration::read(&root.join("experiment.json"), None).unwrap();
+        let configuration = Configuration::read(&root.join("experiment.json"), None, None).unwrap();
         Project { tree, configuration }
     }
 
@@ -560,7 +729,11 @@ done
             let mark = if result["ok"] == false { "!" } else { "" };
             format!("{} {}{mark}", result["step"].as_str().unwrap(), result["module"].as_str().unwrap())
         };
-        results.lines().filter(|line| !line.contains(r#""step":"run""#)).map(show).collect()
+        results
+            .lines()
+            .filter(|line| !line.contains(r#""step":"run""#) && !line.contains(r#""step":"prepare""#))
+            .map(show)
+            .collect()
     }
 
     #[test]
@@ -600,9 +773,10 @@ done
         let project = project();
         steps(&project, "standard", Method::Standard);
         steps(&project, "loial", Method::Loial);
-        let text = report(&project.configuration.output, "standard", &["loial".into()]).unwrap();
+        let (text, is_same) = report(&project.configuration.output, "standard", &["loial".into()]).unwrap();
         assert!(text.contains("| loial | 4 |"), "{text}");
         // `loial facts` hasn't run.
         assert!(text.contains("no facts for Broken, First"), "{text}");
+        assert!(!is_same);
     }
 }
