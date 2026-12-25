@@ -439,8 +439,7 @@ impl Build<'_> {
         files.push((compiled.with_extension("ilean"), record.outputs.ilean, "ilean"));
         files.push((self.plan.code_path(module), record.outputs.c, "c"));
         for (path, hash, extension) in files {
-            let is_this =
-                std::fs::read_to_string(hash_path(&path)).is_ok_and(|text| text.trim() == format!("{hash:016x}"));
+            let is_this = self.cache.hash_text(&hash_path(&path)).is_some_and(|text| *text == *format!("{hash:016x}"));
             if path.is_file() && is_this {
                 continue;
             }
