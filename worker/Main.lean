@@ -35,6 +35,8 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let options := internal.cmdlineSnapshots.setIfNotSet options true
   let options := Elab.async.setIfNotSet options true
   let options := options.mergeBy (fun _ _ fromSetup => fromSetup) setup.options.toOptions
+  -- See `shareForever`.
+  let options ← unsafe Runtime.markPersistent options
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
   recordsProofs.set (request.recordsProofs?.getD true)

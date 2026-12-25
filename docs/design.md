@@ -165,6 +165,10 @@ For our 3,617 files, with modules added to the best state that has nothing the f
   one process can take one after the other, and into several processes if that isn't enough. In our library, 3,618
   files have three different sets of modules with initializers, each within the next, so one process is enough.
   Sometimes Lean skips initializers of a module but marks it as done. The worker keeps its own list for this.
+- **What an initializer's value can reach** is never freed again: Lean stops counting references to it, and an extension
+  can reach the environment that it was made in. If other threads count references to the same objects at that time, one
+  can be freed too early, and the worker crashes. So the worker itself does that to what environments share, the parts of
+  compiled files and the options, before other threads can know them.
 - **State that initializers create** can be changed by any code later, and the next file would see that. The worker
   doesn't try to notice each change. It judges what an initializer declares: if the type of the value can hold a
   reference, seen through definitions, structures, and the state of extensions, or if the initializer or a function

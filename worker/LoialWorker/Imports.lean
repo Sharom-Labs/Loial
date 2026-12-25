@@ -116,7 +116,17 @@ public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap
   modules.facts.modify fun prints => before.fold (init := prints) fun prints name _ => prints.erase name
   modules.sources.set sources
 
-public def ReadModules.add (modules : ReadModules) (key : String) (module : ReadModule) : BaseIO Unit :=
+/--
+Stops counting references to a value, for good. Lean itself does that to everything that an initializer's value can reach,
+and an extension can reach the environment that it was made in. If another thread counts references to the same at that
+time, the counts are wrong afterwards, and something is freed that is still in use. So whatever a new environment has in
+common with running threads must have gone through here before, while only one thread knew it.
+-/
+private def shareForever (value : α) : BaseIO α :=
+  unsafe Runtime.markPersistent value
+
+public def ReadModules.add (modules : ReadModules) (key : String) (module : ReadModule) : BaseIO Unit := do
+  let module ← shareForever module
   modules.known.modify (·.insert key module)
 
 public def ReadModules.find? (modules : ReadModules) (key : String) : BaseIO (Option ReadModule) :=
