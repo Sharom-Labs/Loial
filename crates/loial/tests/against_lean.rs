@@ -6,6 +6,8 @@
 
 use loial::experiment::{Configuration, Experiment, Method};
 use loial::facts::{compare, read_facts, write_facts};
+use loial::header::parse_header;
+use loial::lake::{hash_of_bytes, mix_all, source_hash};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,10 @@ impl Case {
         self.about[key].as_array().unwrap().iter().map(|name| name.as_str().unwrap().into()).collect()
     }
 
+    fn optional_list(&self, key: &str) -> Vec<String> {
+        if self.about[key].is_array() { self.list(key) } else { Vec::new() }
+    }
+
     fn write(&self, module: &str, text: &str) {
         std::fs::write(self.folder.join(format!("{module}.lean")), text).unwrap();
         let is_module = text.trim_start().starts_with("module");
@@ -62,6 +68,7 @@ impl Case {
         }
     }
 
+    /// Compiles a module, and writes down what Lake would.
     fn compile(&self, module: &str) {
         let path = |folder: &str, extension: &str| self.folder.join(format!("{folder}{module}.{extension}"));
         let status = Command::new(&self.lean)
@@ -73,6 +80,21 @@ impl Case {
             .env("LEAN_PATH", self.folder.join("build"))
             .status();
         assert!(status.unwrap().success(), "{module}");
+        let hash = |path: PathBuf| std::fs::read(path).ok().map(|bytes| format!("{:016x}", hash_of_bytes(&bytes)));
+        let parts = ["olean", "olean.server", "olean.private"].map(|part| hash(path("build/", part)));
+        let text = std::fs::read_to_string(path("", "lean")).unwrap();
+        let header = parse_header(&text).unwrap();
+        let mut inputs = vec![json!([path("", "lean"), format!("{:016x}", source_hash(&text))])];
+        for import in header.imports.iter().map(|import| &import.module) {
+            // The module system has more parts, and shows only the first one.
+            if let Ok(bytes) = std::fs::read(self.folder.join(format!("build/{import}.olean"))) {
+                let kind = if header.is_module { "importArts" } else { "importAllArts" };
+                let combined = format!("{:016x}", mix_all([hash_of_bytes(&bytes)].into_iter()));
+                inputs.push(json!([format!("{import}:{kind}"), combined]));
+            }
+        }
+        let trace = json!({"outputs": {"o": parts.iter().flatten().collect::<Vec<_>>()}, "inputs": inputs});
+        std::fs::write(path("build/", "trace"), trace.to_string()).unwrap();
     }
 
     /// Runs Lean and Loial. Returns what each accepts, and the differences between accepted files.
@@ -88,7 +110,8 @@ impl Case {
         for module in self.list("check").iter().filter(|module| lean[*module] && loial[*module]) {
             let facts = |run: &String| read_facts(&configuration.output, run, module).unwrap();
             let difference = compare(&facts(&runs[0]), &facts(&runs[1]));
-            different.extend(difference.changed.iter().map(|name| format!("{module}: {name}")));
+            let names = difference.changed.iter().chain(&difference.entries);
+            different.extend(names.map(|name| format!("{module}: {name}")));
         }
         (lean, loial, different)
     }
@@ -177,9 +200,9 @@ fn loial_agrees_with_lean() {
             });
             for round in rounds {
                 case.take_files(round);
-                if round == 0 {
-                    case.list("compile").iter().for_each(|module| case.compile(module));
-                }
+                // Some cases compile only a part of the files again.
+                let modules = if round == 0 { case.list("compile") } else { case.optional_list("compile_again") };
+                modules.iter().for_each(|module| case.compile(module));
                 // Only a finished proof names what it uses.
                 let are_searches = std::env::var("LOIAL_RECORDINGS").is_ok_and(|recordings| recordings == "searches");
                 let is_edited = round > 0 && !are_searches;
@@ -226,4 +249,78 @@ fn memory_stays_bounded() {
     let (few, many) = (largest(80), largest(640));
     eprintln!("private memory: {} MB for 80 files, {} MB for 640", few >> 20, many >> 20);
     assert!(many < few + few / 2, "{few} {many}");
+}
+
+/// Pairs of texts that importers can tell apart.
+const PAIRS: [(&str, &str, &str); 17] = [
+    ("binder_swap", "def sub (n m : Nat) : Nat := n - m", "def sub (m n : Nat) : Nat := m - n"),
+    ("binder_rename", "theorem foo (p : Prop) (h : p) : p := h", "theorem foo (p : Prop) (hp : p) : p := hp"),
+    (
+        "instance_priority",
+        "class V where v : Nat\ninstance a : V := ⟨1⟩\ninstance b : V := ⟨2⟩",
+        "class V where v : Nat\n@[instance low] def a : V := ⟨1⟩\ninstance b : V := ⟨2⟩",
+    ),
+    (
+        "instance_prio2",
+        "class V where v : Nat\ninstance a : V := ⟨1⟩\ninstance (priority := low) b : V := ⟨2⟩",
+        "class V where v : Nat\ninstance a : V := ⟨1⟩\ninstance b : V := ⟨2⟩",
+    ),
+    (
+        "simp_other",
+        "@[simp] theorem a : 1 = 1 := rfl\ntheorem b : 2 = 2 := rfl",
+        "theorem a : 1 = 1 := rfl\n@[simp] theorem b : 2 = 2 := rfl",
+    ),
+    ("no_simp", "@[simp] theorem a : 1 = 1 := rfl", "theorem a : 1 = 1 := rfl"),
+    ("reducible", "@[reducible] def r : Nat := 1", "def r : Nat := 1"),
+    ("implemented", "def e : Nat := 2\n@[implemented_by e] def d : Nat := 1", "def e : Nat := 2\ndef d : Nat := 1"),
+    ("macro_body", r#"macro "val%" : term => `(1)"#, r#"macro "val%" : term => `(2)"#),
+    (
+        "precedence",
+        r#"notation:65 a:65 " +++ " b:66 => Nat.sub a b"#,
+        r#"notation:65 a:66 " +++ " b:65 => Nat.sub a b"#,
+    ),
+    (
+        "scoped",
+        "namespace N\nclass V where v : Nat\ninstance a : V := ⟨1⟩\nend N",
+        "namespace N\nclass V where v : Nat\nscoped instance a : V := ⟨1⟩\nend N",
+    ),
+    (
+        "alias",
+        "namespace X\ndef x := 1\nend X\nnamespace Y\ndef x := 2\nend Y\nexport X (x)",
+        "namespace X\ndef x := 1\nend X\nnamespace Y\ndef x := 2\nend Y\nexport Y (x)",
+    ),
+    ("partial_", "partial def f (n : Nat) : Nat := f (n+1)", "partial def f (n : Nat) : Nat := f (n+2)"),
+    ("unsafe_", "unsafe def f (n : Nat) : Nat := n", "def f (n : Nat) : Nat := n"),
+    ("ctor_order", "inductive A | x | y", "inductive A | y | x"),
+    ("class_struct", "class A where a : Nat", "structure A where a : Nat"),
+    (
+        "default_inst",
+        "class U (α : Type) where u : Nat\n@[default_instance] instance i : U Nat := ⟨1⟩\n@[default_instance low] instance j : U Bool := ⟨2⟩",
+        "class U (α : Type) where u : Nat\n@[default_instance low] instance i : U Nat := ⟨1⟩\n@[default_instance] instance j : U Bool := ⟨2⟩",
+    ),
+];
+
+/// Two texts that differ only in a proof.
+const PROOFS: [&str; 2] = ["theorem t (p : Prop) : p → p := fun h => h", "theorem t (p : Prop) : p → p := fun i => i"];
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn the_comparison_sees_every_difference() {
+    let mut names: Vec<&str> = PAIRS.iter().map(|pair| pair.0).collect();
+    names.push("proof");
+    let case = Case::with("pairs", json!({"compile": [], "check": names, "jobs": 2}));
+    let configuration = case.configuration();
+    let runs = ["first", "second"].map(String::from);
+    for (number, run) in runs.iter().enumerate() {
+        PAIRS.iter().for_each(|pair| case.write(pair.0, &format!("{}\n", [pair.1, pair.2][number])));
+        case.write("proof", PROOFS[number]);
+        Experiment::run(&configuration, run, Method::Standard).unwrap();
+    }
+    write_facts(&configuration, &runs).unwrap();
+    for name in names {
+        let facts = |run: &String| read_facts(&configuration.output, run, name).unwrap();
+        let difference = compare(&facts(&runs[0]), &facts(&runs[1]));
+        let is_same = difference.changed.is_empty() && difference.entries.is_empty();
+        assert_eq!(is_same, name == "proof", "{name}: {:?} {:?}", difference.changed, difference.entries);
+    }
 }

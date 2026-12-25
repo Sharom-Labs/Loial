@@ -22,7 +22,7 @@ Steps of a proof search, the finished proofs, the order of modules, and the byte
 
 **Loial never calls something checked that Lean would reject.** There is one exception, and Loial says when it applies:
 a proof that is reused or replayed is checked by the kernel, but whether its search would still succeed today isn't
-tested. `--fresh` and every release run without that. `crates/loial/tests/cases` has all ways we know in which Loial once
+tested. The answer counts these proofs. `--fresh` and every release run without that. `crates/loial/tests/cases` has all ways we know in which Loial once
 accepted what Lean rejects, or understood it in another way. A test compares both on each of them.
 
 ## Parts
@@ -168,13 +168,60 @@ and instances that were tried without success, names that were not there, and wh
 This is good enough to propose imports, and to decide what has to be rechecked after a change. It isn't a proof that a
 standard build would give the same.
 
-## Rechecking only what uses a change
+## When a result still counts
+
+**One key decides, and Loial never judges whether a change matters.** A result for a file, whether from Lake, from Loial, or
+in the memory of a worker, counts only for exactly one key. The key is Lake's own hash (`depHash`), computed again from the
+sources each time. It covers
+
+- the text of the file, its options and arguments, its package, and the version of Lean, and
+- for each import, one hash of everything that the import shows. That is the hash of the bytes of its compiled files, without
+  the part for private data, combined with the same for everything that it imports in turn.
+
+Why no change can be missed:
+
+1. Lean gives a file nothing from its imports but these compiled files. Everything that can matter in them, such as binder
+   names, attributes, priorities, macros, instances, options, and axioms, is in their bytes. The key takes all bytes, not a
+   list of things that matter, so what we haven't thought of counts as a change.
+2. A key contains the keys of the imports. A change anywhere below reaches every file that can see it, however far away.
+   Before a file is checked, everything below it either has a result for its own current key, or is checked first. No import is
+   ever assumed to be the same.
+3. If a file is checked again and shows the same bytes as before, the files above keep their keys, and nothing happens to
+   them. That is what makes a changed proof cheap: proofs are in the private part. So the fast case needs no exception.
+
+What a file imports privately isn't visible to its own importers. Lean doesn't load it for them, so Lake leaves it out of
+their keys. Modules without the module system show everything, also their proofs.
+
+What this rests on, and what we do about it:
+
+- *The key belongs to the file that is read.* Compiled files are found by their hash in Lake's record. Loial compares the hash
+  that Lake keeps beside a file, not the bytes each time, so a file that was changed by hand isn't noticed.
+- *A worker has loaded what the key says.* A state that a worker keeps is used again only for the same files, by their hashes.
+  A changed downloaded package, option of the worker, or version of Lean starts a new worker.
+- *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
+  result, and are read again. Files that other elaborators open are invisible to both.
+- *Something may be hidden by the text itself.* If a text has `include_str`, or could have switched off the warning for
+  `sorry`, a compiled file from Lake isn't used for `loial check`.
+
+Two results don't follow from the key, and are looked up in each answer: whether anything among all imports rests on `sorry`,
+and whether it declares an axiom that `"axioms"` in `loial.json` doesn't allow. A new axiom changes the key, but Lake accepts
+it. `sorry` is never allowed, also not in an `example`. For compiled files, a worker reads this from the private part, and the
+driver remembers it by the hash of that part.
+
+**Folders that count as the user's.** Packages given by a path are edited like the project, so Loial checks them like the
+project's own files. Downloaded packages have to match their records. Otherwise the answer is "not checked", with the command
+that gets them.
+
+## Idea: rechecking only what uses a change
+
+**Not built, and not used for any answer.** An attack on an early version with such a table found that most wrong answers came
+from it. It may return as an estimate of the order in which files are worth checking.
 
 Lake rebuilds a module if the hash of any module that it can see has changed (`lake/Lake/Build/Module.lean:342`). Proofs
-aren't in that hash, but every public statement is, so a new lemma rebuilds all importers. Loial compares
-declarations.
+aren't in that hash, but every public statement is, so a new lemma rebuilds all importers. Comparing
+declarations could avoid that.
 
-**After checking a file, the driver compares its facts with those of the last build** and reports the changed ones.
+**After checking a file, the driver would compare its facts with those of the last build.**
 A fact is anything that another file can depend on:
 
 | Change in a file | Who is rechecked |
@@ -190,21 +237,19 @@ A fact is anything that another file can depend on:
 | A changed extension that Loial doesn't know | all importers |
 | An import line | all files that see other modules because of it |
 
-Local and private commands affect only their own file. **In case of doubt, the file is rechecked.** Files that search
+Local and private commands affect only their own file. **In case of doubt, the file would be rechecked.** Files that search
 the whole environment (`exact?` and similar) are rechecked after every change.
 
 Definitions need the closure, because a proof can unfold `f` and then `g` without naming `g`. Theorems don't: their
 proofs aren't visible to importers.
 
 Known gaps are tactics that build names while running and test whether they exist. A clean build finds what was
-missed: Loial has a mode that rebuilds everything, compares the declarations, and reports every file that should have
-been rechecked. Releases always use it.
+missed, so releases would always need one.
 
 **An unchanged importer's compiled file stays valid.** It has the names of its imports but no hashes or module numbers
 of them (`ModuleData`, `Environment.lean:109`). Lake would still rebuild it, because the hash of the inputs is in the
 `.trace` file beside it (`lake/Lake/Build/Common.lean:57` and `213`). Loial could write that hash itself, but this
-would tell Lake something that wasn't checked in Lake's sense. So Loial keeps its own records, and a standard build
-comes only before a release.
+would tell Lake something that wasn't checked in Lake's sense.
 
 ### An estimate from history
 
@@ -287,11 +332,17 @@ recorded are blocks that use `sorry` or an additional axiom, that print messages
 extension, since a later command could notice it. Options such as `debug.skipKernelTC` turn recordings off. After every
 file, the worker reports the axioms beyond Lean's three on which its declarations rest.
 
+**Recordings are used in proofs only.** Lean decides some things about a theorem while it elaborates the statement, or after it
+has looked at the proof, for example which `variable`s are included. So a block is replayed only if it stands after the `:=`
+of a `theorem` or `lemma` command, and only the finished proof is taken. A block in a statement, a definition, an instance, or
+a command that a macro makes runs normally.
+
 **The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
 proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
-same, and if everything that the proof names still says the same. Also, nothing may have changed that the text could
-notice: everything before the theorem, except for other proofs, is the same; the declarations whose names occur in the
-text say the same; and the options are the same. This needs no files of its own, and works for the first check.
+same, and if everything that the proof names still says the same. The text of the proof isn't run then. The kernel checks the
+proof in today's surroundings, and the answer says how many proofs were taken over in this way, in the file and in what it
+imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. This
+needs no files of its own, and works for the first check.
 
 A replayed block has no info trees and gives no warnings from inside, so `.ilean` data and linter messages are
 incomplete. Builds that need them, such as releases, run without replay.
@@ -308,6 +359,9 @@ order in the file.
   The names of hypotheses count, because tactics can refer to them.
 - **The tactic** counts by its words and symbols, without spaces and comments, by what the names in it stand for today,
   with their statements, and by the options.
+- **The syntax** that is active: a fingerprint of the files of all imports that define syntax, macros, or elaborators, and of
+  the text above in the same file, without theorems. The same words can mean something else after a new macro. Comments
+  above count, too, because telling them from the content of strings would need Lean's parser.
 - A recording of the same declaration is tried first. One from another declaration can be used, too: its goal and text
   are the same, and the proof is checked in its new place.
 
@@ -389,19 +443,17 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
 - **The edited declaration comes first.** Commands before the edit are kept with their results, as in an editor. Its
   answer comes as soon as it has one, with the time that it took itself and the time that Loial added.
 - **The rest of the file** is elaborated again, with the proofs of unchanged theorems from the last version.
-- **Then the files that import it**, if they name something that says something else now. The others are counted as open.
-- **Imports without a compiled file** for their source are checked first, and stay in memory.
-- **Never an old answer.** Sources are compared by content at the start and at the end. Compiled files count if Lake's
-  trace says that they were made from this source and these imports. If Lake took them from its artifact cache, the trace
-  doesn't name the source. Then the source must not be newer than the trace.
+- **Imports that aren't up to date are checked first**, at any depth. See "When a result still counts".
+- **The files that import it** are only counted, if they see a change. `--importers` checks them.
+- **Never an old answer.** Sources are compared by content at the start and at the end.
 - **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
   checked". Lean gives no message for a command that is stopped, so nothing of a stopped check is used.
-- `sorry`, and axioms that weren't there before, are never passed.
+- `sorry` and additional axioms are never passed, wherever they are among the imports.
 
 For agents:
 
 - One command does everything. It starts or finds the process, and notices what has changed. Without a file name, it
-  checks what differs from the last commit, and what depends on it.
+  checks what differs from the last commit.
 - The output is short, and its form doesn't change. Success is one line with the number of declarations, the proofs that
   were replayed and searched, and the time. A failure has the place, the declaration, Lean's message, and the
   remaining goals. Long ones are cut, with a note on how to see all. `--json` is for programs.
@@ -428,34 +480,38 @@ The first request after the start took 4.7 s and 10.6 s. One run of Lean over th
 statements and three to five of proofs; four shared files; and two of the most expensive below 90 s.
 `loial experiment CONFIGURATION RUN standard` checks them with one `lean` process per file, and `... loial` with one
 worker. The first run with Loial records, and the next one replays. `loial facts` and `loial report` compare all
-declarations.
+declarations, and the content of all entries of extensions. Any difference gives exit code 1.
 
 Four cores, one run each, on a machine with other builds, so the times are provisional:
 
 | | Processor time | Elapsed |
 |---|--:|--:|
 | `lean`, four files at once | 362 s | 97 s |
-| Loial, recording | 284 s | 145 s |
-| Loial, replaying | 65 s | 42 s |
+| Loial, recording | 235 s | 85 s |
+| Loial, replaying | 60 s | 29 s |
 
-- All 796 declarations that have a place in the source say the same as with `lean`, both times: statements, values, and
-  axioms. Another 1,995 were added by Lean, such as `match_1`, and count where they are used. Entries of extensions differ
-  in number after a replay, because Lean writes down fewer facts such as `foo.eq_1` when no tactic asks for them.
+- **Without replays, the files are the same as those of Lake, byte for byte**, with one exception: in 14 of 54 files, a list in
+  the private part (`extraModUses`, a set) has another order.
+- With replays, all 796 declarations that have a place in the source say the same, and so does every extension. Lean itself has
+  added 1,995 more, such as `match_1` or `foo.eq_1`. With replays there are only 36 of these, because nothing asks for the
+  others. They and what extensions say about them are left out of the comparison. So are messages of linters, the order of
+  `extraModUses`, and the numbers of local variables in compiled code. Everything else is compared by content.
+- So a replayed file can have another key than one built from its text, and what imports it is built again once.
 - All 311 recorded blocks were replayed. Not recorded: 227 blocks outside of plain theorems, and 2 that change an extension.
 - Every file but the first ones extended a kept state. With checkpoints, finding the state and extending it took 5.5 s in
   total in one replay and 7.5 s in another on a busier machine, after 14.3 s before. The goal is below 2 s. What is left:
   computing extensions again after the last common checkpoint (3.3 to 4.5 s, `simp` most of all), copying the tables of
   constants (0.9 to 1.2 s), and finding a file's modules (0.7 to 1.0 s).
-- The worker had 2.7 to 2.8 GB of private memory at its peak.
+- The worker had 2.7 to 2.9 GB of private memory at its peak.
 - The recordings are large: 45.6 MB for 0.79 MB of source, 11.1 MB with zstd, and 10.7 MB in a Git pack.
   In an earlier run, they lost 4% of their size without the 180 searches below 100 ms, and 40% without those below 1 s,
   but then 22% of the search time came back. So leaving out cheap proofs isn't enough.
 
 ## Next steps
 
-1. `loial check`, finished, with tests for everything that could make it say "passed" wrongly.
-2. Full builds: compiled files that Lake accepts, going on after an interruption, the planned order, remembered costs.
-3. Rechecks by declaration in full builds, and a mode that compares with a clean build.
+1. Full builds of a whole library, compared with those of Lake.
+2. Installation in one step.
+3. `loial check`: faster first answers, and messages that say what to do next.
 4. Shared compiled files (below).
 5. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.
 6. Imports, found and written automatically.
@@ -482,4 +538,8 @@ would give wrong answers, and one endless proof could hold up everyone. Finished
 
 ## Open questions
 
+- **A known gap: references inside other values.** Loial notices if a file changes a global reference of a library, and then
+  doesn't use the process for others. It doesn't see a reference that is a field of a structure, or part of an extension's
+  state. A macro that counts in such a place would give the next file in the same process another value than a new process
+  does. We know only made-up examples. Building with one process per file isn't affected.
 - Do all of Mathlib's extensions compute the same state when they are extended?

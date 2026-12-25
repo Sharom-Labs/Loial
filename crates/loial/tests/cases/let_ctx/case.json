@@ -1,0 +1,8 @@
+{
+ "about": "let values in the goal",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

@@ -23,6 +23,8 @@ pub struct Settings {
     pub jobs: Jobs,
     /// Options for every file, such as `-DmaxHeartbeats=0`.
     pub arguments: Vec<String>,
+    /// Axioms that proofs may rest on, besides the three of Lean's library. A `*` at the end stands for any rest.
+    pub axioms: Vec<String>,
     /// Other folders in which Lake has built a version of the project. Only their compiled files are read.
     pub compiled: Vec<PathBuf>,
     /// Otherwise, the worker for the project's version of Lean is built when it is needed.
@@ -59,6 +61,7 @@ impl Settings {
         Ok(Settings {
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &project["jobs"])?,
             arguments: texts(&project, "arguments")?,
+            axioms: texts(&project, "axioms")?,
             compiled: texts(&machine, "compiled")?.into_iter().map(PathBuf::from).collect(),
             worker: machine["worker"].as_str().map(PathBuf::from),
             run_with: texts(&machine, "run_with")?,

@@ -1,0 +1,8 @@
+{
+ "about": "linter switched to error after recording",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

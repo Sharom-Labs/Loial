@@ -1,7 +1,9 @@
-//! `loial check` in a small project, from the command line. Most cases are ways to get a wrong "checked".
+//! `loial check` in small projects, from the command line. Most cases are ways to get a wrong "checked".
 //!
 //! This needs a built worker, and `lean` and `lake` on the path:
 //! `cargo test --test check -- --ignored`.
+
+mod changes;
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -83,8 +85,7 @@ impl Project {
         project.write("lean-toolchain", &toolchain);
         project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
         project.write(".gitignore", ".lake\n");
-        let worker = worker_folder.join(".lake/build/bin/loial-worker");
-        project.write("../settings.json", &format!("{{\"worker\": {:?}}}", worker));
+        project.write("../settings.json", &format!("{{\"worker\": {:?}}}", worker_path()));
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Other", OTHER)] {
             project.write_module(file, text);
         }
@@ -179,6 +180,10 @@ fn wait(mut child: Child) -> (i32, String) {
     read(child.wait_with_output().unwrap())
 }
 
+fn worker_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/.lake/build/bin/loial-worker").canonicalize().unwrap()
+}
+
 const LEAF_FILE: &str = "Small/Leaf.lean";
 
 #[test]
@@ -246,16 +251,19 @@ fn changes_in_imports_are_seen() {
     project.expect(&["Small/Middle.lean"], 1, &["error in three_eq"]);
     project.expect(&[LEAF_FILE], 1, &["Small.Middle"]);
     // Lake has compiled the new version by now, so nothing has changed since the last build. The importers count.
-    project.expect(&["Small/Base.lean"], 0, &["not checked: 3 files that import it"]);
+    project.expect(&["Small/Base.lean"], 0, &["not checked: 3 importers"]);
     project.write_module("Base", &BASE.replace("Nat := 3", "Nat := 5"));
-    let output = project.expect(&["Small/Base.lean"], 1, &["Small.Middle", "three"]);
+    let output = project.expect(&["--importers", "Small/Base.lean"], 1, &["Small.Middle", "three"]);
     assert_eq!(output.matches("error in three_eq").count(), 1, "{output}");
     project.write_module("Base", BASE);
     project.build(&["Leaf"]);
-    // Only a proof changes. But `simp` lets Lean write down an equation of `three`, which importers could notice.
+    // Only a proof changes, so importers see no change.
+    project.write_module("Base", &BASE.replace("by decide\n\nprivate", "(by decide)\n\nprivate"));
+    let output = project.expect(&["Small/Base.lean"], 0, &["anew"]);
+    assert!(!output.contains("importer"), "{output}");
+    // But `simp` lets Lean write down an equation of `three`, which importers could notice.
     project.write_module("Base", &BASE.replace("decide\n\nprivate", "simp [three]\n\nprivate"));
-    let output = project.expect(&["Small/Base.lean"], 0, &["2 anew", "backwardDefeqAttr"]);
-    assert!(!output.contains("Kinds") && !output.contains("Axioms"), "{output}");
+    project.expect(&["Small/Base.lean"], 0, &["3 importers"]);
     // An error in an import.
     project.write_module("Base", &BASE.replace("0 < three := by decide", "0 < three := by omega"));
     project.expect(&[LEAF_FILE], 1, &["Small.Base"]);
@@ -265,7 +273,7 @@ fn changes_in_imports_are_seen() {
     // A declaration that is gone.
     project.write_module("Base", BASE);
     project.write_module("Middle", &MIDDLE.replace("three_eq", "three_is_three"));
-    project.expect(&["Small/Middle.lean"], 1, &["Small.Leaf", "three_eq"]);
+    project.expect(&["--importers", "Small/Middle.lean"], 1, &["Small.Leaf", "three_eq"]);
     project.write_module("Middle", MIDDLE);
     project.expect(&["Small/Middle.lean", LEAF_FILE], 0, &[]);
 }

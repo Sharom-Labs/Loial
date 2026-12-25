@@ -1,0 +1,8 @@
+{
+ "about": "two theorems with the same block in the statement, the second is new",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

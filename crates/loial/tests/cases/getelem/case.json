@@ -1,0 +1,8 @@
+{
+ "about": "a[i] in a statement with a variable for the bound",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

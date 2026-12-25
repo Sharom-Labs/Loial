@@ -1,0 +1,8 @@
+{
+ "about": "replay and the rfl attribute",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

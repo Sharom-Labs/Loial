@@ -1,0 +1,8 @@
+{
+ "about": "a new lemma; block in the statement: first | (simp; done) | exact h",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

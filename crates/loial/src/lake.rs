@@ -56,7 +56,8 @@ pub fn source_hash(text: &str) -> u64 {
 /// The record that Lake keeps beside a compiled module.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trace {
-    pub source: u64,
+    /// Unknown if Lake took the module from its artifact cache.
+    pub source: Option<u64>,
     /// The hashes of `.olean`, `.olean.server`, `.olean.private`, `.ir.sig`, and `.ir`.
     pub parts: Vec<u64>,
     /// For each import, which of its parts were visible, and their combined hash.
@@ -94,7 +95,8 @@ impl Trace {
                 imports.push((import.to_string(), parts, hash(value)?));
             }
         }
-        Some(Trace { source: source?, parts, imports })
+        let is_complete = source.is_some() || trace["synthetic"] == true;
+        is_complete.then_some(Trace { source, parts, imports })
     }
 
     /// Whether this module was compiled against exactly this version of an import.
@@ -137,12 +139,12 @@ mod tests {
 
     #[test]
     fn an_import_that_was_compiled_again_is_noticed() {
-        let import = Trace { source: 1, parts: vec![0xf690_0f5f_09ea_b7d2, 2, 3, 4, 5], imports: Vec::new() };
+        let import = Trace { source: Some(1), parts: vec![0xf690_0f5f_09ea_b7d2, 2, 3, 4, 5], imports: Vec::new() };
         let text = r#"{"outputs": {"o": ["0a.olean"], "rs": "0b.ir.sig", "r": "0c.ir"}, "inputs": [
             ["deps", [["imports", [["A.B:importArts", "f14829b49aeae2fb"], ["A.B transitive imports (public)", "01"]]]]],
             ["/project/A/C.lean", "0d"], ["isModule: true", "0e"]]}"#;
         let trace = Trace::parse(text, "A.C").unwrap();
-        assert_eq!((trace.source, &trace.parts[..]), (13, &[10, 11, 12][..]));
+        assert_eq!((trace.source, &trace.parts[..]), (Some(13), &[10, 11, 12][..]));
         assert!(trace.saw("A.B", &import));
         assert!(!trace.saw("A.B", &Trace { parts: vec![7], ..import }));
     }

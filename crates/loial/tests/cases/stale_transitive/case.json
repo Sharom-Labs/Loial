@@ -1,0 +1,14 @@
+{
+ "about": "A edited and rebuilt, B (uses A) not rebuilt; C sees both",
+ "compile": [
+  "A",
+  "B"
+ ],
+ "check": [
+  "C"
+ ],
+ "jobs": 1,
+ "compile_again": [
+  "A"
+ ]
+}

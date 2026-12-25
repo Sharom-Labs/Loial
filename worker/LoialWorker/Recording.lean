@@ -9,6 +9,7 @@ import all Lean.ScopedEnvExtension
 import all Lean.ExtraModUses
 import all Lean.Environment
 import Lean.Elab.Tactic.BuiltinTactic
+import all Lean.DeclarationRange
 
 /-!
 # Recording and replaying `by` blocks
@@ -18,8 +19,8 @@ that can't say what they found. The recording is tied to the statement (with eve
 block's text, not to its place in the file.
 
 A replayed proof is an ordinary proof: the kernel checks it with the rest of the theorem. For that reason, blocks are
-replayed only in plain theorems that go to the kernel. In a definition, the proof could also change what is defined,
-because it decides which section variables become arguments.
+replayed only in the proofs of plain theorems that go to the kernel. In a definition or a statement, the proof could also
+change what is said, because it decides which section variables become arguments.
 
 Not recorded: goals that aren't propositions, goals with metavariables or `let` variables, blocks that leave
 something open, proofs that need a new inductive type or rest on an additional axiom, and blocks that do more than to
@@ -79,21 +80,27 @@ public structure Session where
   public tactics : Std.HashMap String Costs := {}
   /-- What all replays took together, without the kernel's check. -/
   public replayMicroseconds : Nat := 0
+  private text : String
+  /-- What stands for the syntax, macros, and elaborators of the imports. -/
+  private syntaxPrint : Fingerprint
+  /-- The fingerprint of the text above a command, by the start of the command. -/
+  private above : Std.HashMap Nat Fingerprint := {}
 
-public def Session.new (recordings : Array Recording) : Session :=
+public def Session.new (text : String) (syntaxPrint : Fingerprint) (recordings : Array Recording) : Session :=
   let known := (recordings.mapIdx fun number recording => (number, recording)).foldr (init := {})
     fun (number, recording) known => known.alter (recording.goal, recording.tactic) fun others =>
       some ((number, recording) :: others.getD [])
-  { known }
+  { known, text, syntaxPrint }
 
 /-- One for each file that is being checked. Its proofs run in parallel, so changes must be single steps. -/
 private initialize sessions : IO.Ref (NameMap Session) ← IO.mkRef {}
 
-public def startSession (file : Name) (recordings : Array Recording) : BaseIO Unit :=
-  sessions.modify (·.insert file (Session.new recordings))
+public def startSession (file : Name) (text : String) (syntaxPrint : Fingerprint) (recordings : Array Recording) :
+    BaseIO Unit :=
+  sessions.modify (·.insert file (Session.new text syntaxPrint recordings))
 
 public def endSession (file : Name) : BaseIO Session :=
-  sessions.modifyGet fun all => ((all.find? file).getD (Session.new #[]), all.erase file)
+  sessions.modifyGet fun all => ((all.find? file).getD (Session.new "" default #[]), all.erase file)
 
 /-- Whether blocks of this file are recorded and replayed. -/
 public def isRecording (file : Name) : BaseIO Bool :=
@@ -105,8 +112,57 @@ private def changeSession (change : Session → Session) : TacticM Unit := do
     | some session => all.insert file (change session)
     | none => all
 
-/-- Set in plain theorems, by `elabTheorem`. -/
+/-- Where the proof starts, in plain theorems. `elabTheorem` sets it. -/
 public def insideTheorem : Name := `loial.insideTheorem
+
+/-- Where the command starts that this theorem comes from. -/
+public def commandStart : Name := `loial.commandStart
+
+/--
+Whether some syntax is in the proof of a plain theorem, and not in its statement. There, a block can decide which section
+variables become arguments.
+-/
+private def isInProof (stx : Syntax) (options : Options) : Bool :=
+  match options.get? insideTheorem, stx.getPos? with
+  | some (start : Nat), some position => start ≤ position.byteIdx
+  | _, _ => false
+
+/-- Whether the text of a declaration is that of a `theorem` command. Other commands can make theorems, and more. -/
+public def isTheoremCommand (text : String) (fileMap : FileMap) (range : DeclarationRanges) : Bool :=
+  let before := String.Pos.Raw.extract text (fileMap.ofPosition range.range.pos) (fileMap.ofPosition range.selectionRange.pos)
+  ((before.splitToList Char.isWhitespace).filter (!·.isEmpty)).getLast?.any (· ∈ ["theorem", "lemma"])
+
+/-- The text up to a position, without some parts that end before it. -/
+public def textWithout (text : String) (parts : Array (String.Pos.Raw × String.Pos.Raw)) (before : String.Pos.Raw) :
+    Array String := Id.run do
+  let mut left := #[]
+  let mut last : String.Pos.Raw := 0
+  for (first, next) in parts.qsort (·.1 < ·.1) do
+    if last ≤ first && next ≤ before then
+      left := left.push (String.Pos.Raw.extract text last first)
+      last := next
+  return left.push (String.Pos.Raw.extract text last before)
+
+/--
+The fingerprint of everything above the current command, except for other theorems. The same words in a block can mean something else
+after a new notation, macro, `open`, or option.
+-/
+private def fingerprintAbove : TacticM Fingerprint := do
+  let env ← getEnv
+  let some session := (← sessions.get).find? env.mainModule | return default
+  let some (start : Nat) := (← getOptions).get? commandStart | return default
+  if let some known := session.above[start]? then
+    return known
+  let fileMap := session.text.toFileMap
+  let mut theorems := #[]
+  for (name, range) in declRangeExt.getState (asyncMode := .local) env do
+    if (env.findAsync? name).any (·.kind matches .thm) && isTheoremCommand session.text fileMap range then
+      theorems := theorems.push (fileMap.ofPosition range.range.pos, fileMap.ofPosition range.range.endPos)
+  let left := textWithout session.text theorems ⟨start⟩
+  let words := left.toList.flatMap fun part => (part.splitToList Char.isWhitespace).filter (!·.isEmpty)
+  let print := session.syntaxPrint.mix (fingerprintText (" ".intercalate words))
+  changeSession fun session => { session with above := session.above.insert start print }
+  return print
 
 /-- Set while the outermost block runs, because its proof contains those of the blocks inside. -/
 private def insideBlock : Name := `loial.insideBlock
@@ -240,11 +296,11 @@ private def record (goal : MVarId) (locals : Array Expr) (before : Environment) 
   return (← proofToText proof |> pure).map ((toJson uses).compress ++ "\n" ++ ·)
 
 /--
-The fingerprint of a block: its text, what the names in it stand for, and the options. If the text would mean something
+The fingerprint of a block: its text, what is above it, what the names in it stand for, and the options. If the text would mean something
 else today, or if a name is gone, it is another block.
 -/
 private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
-  let mut print := fingerprintSyntax stx
+  let mut print := (← fingerprintAbove).mix (fingerprintSyntax stx)
   let env ← getEnv
   for name in namesIn stx do
     for (constant, fields) in ← resolveGlobalName name do
@@ -253,7 +309,7 @@ private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
         print := print.mix (fingerprintExpr env info.sig.get.type)
   let mut options := #[]
   for (name, value) in ← getOptions do
-    if name != insideTheorem && name != insideBlock then
+    if name ∉ [insideTheorem, commandStart, insideBlock] then
       options := options.push s!"{name}={value}"
   return print.mix (fingerprintText (" ".intercalate (options.qsort (· < ·)).toList))
 
@@ -279,10 +335,13 @@ private def runBlock : Tactic := fun stx => do
   let some current := (← sessions.get).find? (← getEnv).mainModule | throwUnsupportedSyntax
   if (← getOptions).getBool insideBlock then
     throwUnsupportedSyntax
+  -- It can prove something else without a change of its text.
+  if (stx.find? (·.isOfKind ``includeStr)).isSome then
+    throwUnsupportedSyntax
   let [goal] ← getGoals | throwUnsupportedSyntax
   let options ← getOptions
-  if !options.getBool insideTheorem || debug.skipKernelTC.get options then
-    countReason "not recordable: not in a plain theorem that the kernel checks"
+  if !isInProof stx options || debug.skipKernelTC.get options then
+    countReason "not recordable: not in the proof of a plain theorem that the kernel checks"
     throwUnsupportedSyntax
   let (statement, locals, names) ← match ← goal.withContext (closedStatement goal) with
     | .ok closed => pure closed

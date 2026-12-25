@@ -8,6 +8,7 @@ public import LoialWorker.Replay
 public import LoialWorker.ShortForm
 import LoialWorker.Facts
 import Lean.Compiler.LCNF.EmitC
+import all Lean.Elab.BuiltinTerm
 
 /-!
 # Checking one file
@@ -26,6 +27,8 @@ public structure CheckRequest where
   public ilean : System.FilePath
   public c : System.FilePath
   public recordings : Array Recording
+  /-- Modules that were finished since the last request, with a hash of everything that they were made from. -/
+  public origins? : Option (Array (String × String))
   deriving FromJson
 
 /-- The last finished check of a file that is being edited. It may have had errors. -/
@@ -33,9 +36,14 @@ public structure OpenFile where
   public name : Name
   /-- What the file saw: its header, and the keys of all modules. -/
   public header : String
+  public options : String
   public keys : Array String
   public input : Parser.InputContext
   public parserState : Parser.ModuleParserState
+  /-- Other files that it has read, with hashes of what was in them. -/
+  public filesRead : Array (System.FilePath × UInt64)
+  /-- Theorems whose proofs were taken from an earlier version, so that their text wasn't tested. -/
+  public untested : Array String
   public start : Command.State
   public commands : Language.Lean.CommandParsedSnapshot
   public proofs : Earlier
@@ -51,8 +59,6 @@ public structure Worker where
   public kept : Array KeptState := #[]
   /-- Files that were checked while someone edits them, from the oldest to the one used last. -/
   public opened : Array OpenFile := #[]
-  /-- Numbers the modules that the worker makes itself. -/
-  public made : Nat := 0
 
 /-- Each kept state has tables of its own, with 30 to 150 MB for our library. The shared states are kept in addition. -/
 public def keptStatesLimit : Nat := 4
@@ -89,6 +95,27 @@ private initialize answers : IO.Ref (Option IO.FS.Handle) ← IO.mkRef none
 public def openAnswers : IO Unit := do
   let some path ← IO.getEnv "LOIAL_ANSWERS" | throw <| IO.userError "`loial` starts this program; it can't run alone"
   answers.set (some (← IO.FS.Handle.mk path .write))
+
+/-- What files have read while they were elaborated, by the name of the module. Changes are single steps. -/
+private initialize filesRead : IO.Ref (NameMap (Array (System.FilePath × UInt64))) ← IO.mkRef {}
+
+public def takeFilesRead (module : Name) : BaseIO (Array (System.FilePath × UInt64)) :=
+  filesRead.modifyGet fun all => ((all.find? module).getD #[], all.erase module)
+
+/-- Does what Lean does, and notes which file the text depends on. -/
+private def elabIncludeStr : Term.TermElab := fun stx expected? => do
+  let `(include_str $path:term) := stx | throwUnsupportedSyntax
+  let some folder := (System.FilePath.mk (← getFileName)).parent | throwUnsupportedSyntax
+  let path := folder / (← Term.evalFilePath path)
+  let content := hash (← IO.FS.readBinFile path)
+  let module := (← getEnv).mainModule
+  filesRead.modify fun all => all.insert module (((all.find? module).getD #[]).push (path, content))
+  Term.elabIncludeStr stx expected?
+
+initialize Term.termElabAttribute.addBuiltin ``includeStr `Loial.elabIncludeStr elabIncludeStr
+
+public def filesReadToJson (files : Array (System.FilePath × UInt64)) : Json :=
+  toJson <| files.map fun (path, content) => json% [ $(path.toString), $(toString content) ]
 
 /-- One line for the driver, in a single step. -/
 public def send (value : Json) : IO Unit := do
@@ -157,7 +184,9 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let imports := setup.imports?.getD (headerToImports header)
   if (HeaderSyntax.isModule header) != worker.settings.isModule then
     throw <| IO.userError s!"{request.source} and this worker don't both use the module system"
-  let (state, report) ← match ← makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports with
+  worker.modules.addOrigins (request.origins?.getD #[])
+  let (state, report) ← match ← makeState (wantsSyntaxPrint := true) worker.settings worker.modules
+      (worker.shared ++ worker.kept) imports with
     | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })
     | .inr made => pure made
   let worker := worker.keep state report
@@ -175,7 +204,7 @@ where
     (parserState : Parser.ModuleParserState) (messages : MessageLog) (env : Environment) (options : Options)
     (report : StateReport) : IO Json := do
   let setup := request.setup
-  startSession setup.name request.recordings
+  startSession setup.name inputCtx.inputString report.syntaxPrint request.recordings
   let snapshot ← startCommands inputCtx header parserState messages env options
   let snapshots := Language.toSnapshotTree snapshot
   let (messages, hasErrors) ← collectMessages snapshots
@@ -194,6 +223,7 @@ where
     "buildMilliseconds": $(report.buildMilliseconds),
     "extensionProblem": $(report.extensionProblem),
     "replayed": $((recorded.blocks.filter (·.content matches .inl _)).size),
+    "filesRead": $(filesReadToJson (← takeFilesRead setup.name)),
     "searched": $((recorded.blocks.filter (·.content matches .inr _)).size),
     "replayMilliseconds": $(recorded.replayMicroseconds / 1000),
     "searchMilliseconds": $(recorded.blocks.foldl (fun sum block => sum + block.content.elim (fun _ => 0) (·.microseconds)) 0 / 1000),

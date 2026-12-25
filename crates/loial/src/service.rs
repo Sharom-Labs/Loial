@@ -1,20 +1,23 @@
 //! `loial check`: answers for the files of one project folder while they are being edited.
 //!
-//! An answer is about the sources as they were when the check began. Nothing is taken from memory unless its source and
-//! everything that it sees have the same content as at that time.
+//! An answer is about the sources as they were when the check began. Nothing is taken from memory or from a build unless
+//! it was made from the same text, with the same options, and with imports that show the same. See `versions`.
 
-use crate::inputs::{Input, Inputs, Made, mentions};
-use crate::lake::source_hash;
-use crate::module_graph::relative_module_path;
-use crate::project::{Cache, Compiled, Project, Stamp, module_name, stamp};
+use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
+use crate::interface::{Inputs, PARTS};
+use crate::lake::{Trace, hash_of_bytes, source_hash};
+use crate::plan::Plan;
+use crate::project::{Cache, stamp};
 use crate::settings::Settings;
-use crate::setup::read_setup;
 use crate::usage::Usage;
+use crate::versions::{Made, Seen, Version};
 use crate::worker::{Event, Worker};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::workspace::Workspace;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a worker may take after a request to stop, before it is ended.
@@ -66,14 +69,12 @@ pub struct Report {
     pub changed: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    /// Imported files that were compiled before something changed in what they import. They don't name it.
-    pub assumed: Vec<String>,
+    /// Theorems of the file and of its imports whose proofs were reused, so that their text wasn't run.
+    pub untested: u64,
     pub importers_checked: u64,
     pub importers_failed: Vec<String>,
-    /// Files that import this one but don't name what has changed. They weren't checked.
+    /// Files that import this one, directly or not, and that see a change. They weren't checked.
     pub importers_open: u64,
-    /// Something changed that has effects without being named, such as a `simp` lemma or an instance.
-    pub silent_changes: Vec<String>,
 }
 
 impl Report {
@@ -91,11 +92,10 @@ impl Report {
             changed: Vec::new(),
             added: Vec::new(),
             removed: Vec::new(),
-            assumed: Vec::new(),
+            untested: 0,
             importers_checked: 0,
             importers_failed: Vec::new(),
             importers_open: 0,
-            silent_changes: Vec::new(),
         }
     }
 }
@@ -107,7 +107,7 @@ pub struct CheckRequest {
     /// Reuse no proofs.
     pub fresh: bool,
     /// Go on with the files that import the given ones.
-    pub dependents: bool,
+    pub importers: bool,
     pub settings: Settings,
     /// When the user started the command, in milliseconds since 1970.
     pub started: u64,
@@ -125,6 +125,8 @@ struct Running {
     worker: Worker,
     /// Everything that is fixed when a worker starts.
     key: String,
+    /// The modules of packages that it can have in memory, with the hashes of what they were made from.
+    packages: HashMap<String, u64>,
 }
 
 pub struct Service {
@@ -133,12 +135,11 @@ pub struct Service {
     scratch: PathBuf,
     cache: Cache,
     running: Option<Running>,
-    /// What the running worker has in memory. It ends with the worker.
+    /// For each module, the last version that a worker has made.
     made: BTreeMap<String, Made>,
-    /// The folder of the Lean version that a `lean-toolchain` file names.
-    system_root: Option<(String, PathBuf)>,
-    /// What Lake says about files, for one configuration of the project.
-    setups: (Vec<Option<Stamp>>, HashMap<String, Value>),
+    /// Numbers these versions.
+    count: u64,
+    findings: Option<KnownFindings>,
 }
 
 /// Why a file has no result.
@@ -155,12 +156,25 @@ impl From<String> for Problem {
     }
 }
 
+impl From<&str> for Problem {
+    fn from(text: &str) -> Problem {
+        Problem::Stopped(text.into())
+    }
+}
+
 /// One request while it is worked on.
 struct Check<'a> {
-    project: Project,
+    seen: Seen,
     request: &'a CheckRequest,
     asker: &'a mut dyn Asker,
     report: &'a mut Report,
+}
+
+impl Check<'_> {
+    fn inputs(&self, module: usize) -> Result<Inputs, String> {
+        let inputs = self.seen.plan.inputs(module, &self.seen.interfaces);
+        inputs.ok_or_else(|| format!("an import of {} isn't known", self.seen.module(module).name))
+    }
 }
 
 impl Service {
@@ -171,8 +185,8 @@ impl Service {
             cache: Cache::default(),
             running: None,
             made: BTreeMap::new(),
-            system_root: None,
-            setups: Default::default(),
+            count: 0,
+            findings: None,
         }
     }
 
@@ -181,7 +195,6 @@ impl Service {
     }
 
     pub fn stop_worker(&mut self) {
-        self.made.clear();
         if let Some(running) = self.running.take() {
             running.worker.stop();
         }
@@ -225,158 +238,261 @@ impl Service {
         asker: &mut dyn Asker,
         report: &mut Report,
     ) -> Result<(), Problem> {
-        let mut trees = vec![self.root.clone()];
-        trees.extend(request.settings.compiled.iter().cloned());
-        let project = Project::read(&self.root, &trees, &mut self.cache)?;
-        let path = file.strip_prefix(&self.root).map_err(|_| "it isn't in this project".to_string())?;
-        let target = module_name(path);
-        if !project.sources.contains_key(&target) {
-            // This says why.
-            self.cache.source(file)?;
-            return Err(Problem::Stopped("it isn't one of the project's files".into()));
-        }
-        let mut check = Check { project, request, asker, report };
-        if let Some(reason) = check.project.missing_import(&target) {
-            return Err(Problem::Failed(Some(reason)));
-        }
-        self.start_worker(&mut check, &target)?;
-        let mut seen: HashSet<String> = check.project.closure(&target).into_iter().map(String::from).collect();
-        let result = self.check_target(&mut check, &target, &mut seen);
+        let workspace = {
+            let asker = std::cell::RefCell::new(&mut *asker);
+            Arc::new(Workspace::read(&self.root, &request.settings, &|line| asker.borrow_mut().say(line))?)
+        };
+        let Some(target) = workspace.module_of(file) else {
+            return Err(Problem::Stopped("it belongs to no library of the project".into()));
+        };
+        let jobs = request.settings.jobs.count();
+        // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
+        let plan = Plan::read(workspace.clone(), std::slice::from_ref(&target), &self.cache, jobs);
+        let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
+        let mut check = Check { seen: Seen::new(plan), request, asker, report };
+        let number = check.seen.plan.find(&target).ok_or_else(|| format!("{target} isn't in the plan"))?;
+        let result = self.check_target(&mut check, number);
         // A file that was changed meanwhile isn't rejected either: the errors are about a text that is gone.
-        let changed = check.project.changed_since(&seen, &mut self.cache);
+        let changed = self.changed_since(&check.seen);
         if !changed.is_empty() {
             return Err(Problem::Stopped(format!("changed during the check: {}", changed.join(", "))));
         }
-        result
+        result?;
+        self.check_importers(&mut check, &target)
     }
 
-    fn check_target(&mut self, check: &mut Check, target: &str, seen: &mut HashSet<String>) -> Result<(), Problem> {
-        let inputs = self.inputs_of(check, target)?;
-        check.report.assumed = inputs.assumed().into_iter().map(String::from).collect();
-        let made = self.check_module(check, target, &inputs, true)?;
+    /// Looks at all files again that went into the answer.
+    fn changed_since(&self, seen: &Seen) -> Vec<String> {
+        let is_changed = |&number: &usize| {
+            let then = &seen.module(number).source;
+            let is_made = |version: &Version| matches!(version, Version::Made(made) if !made.is_current());
+            !self.cache.source(&then.path).is_ok_and(|now| now.hash == then.hash)
+                || seen.versions[number].as_ref().is_some_and(is_made)
+        };
+        let local = (0..seen.plan.modules.len()).filter(|&number| seen.plan.is_own(number));
+        local.filter(is_changed).map(|number| seen.module(number).name.clone()).collect()
+    }
+
+    fn check_target(&mut self, check: &mut Check, target: usize) -> Result<(), Problem> {
+        for module in 0..check.seen.plan.modules.len() {
+            if module != target {
+                self.resolve(check, module)?;
+            }
+        }
+        let inputs = check.inputs(target)?;
+        let known = self.made_version(check, target, &inputs).filter(|_| !check.request.fresh);
+        let made = match known {
+            Some(made) => made,
+            None => self.check_module(check, target, &inputs, true)?,
+        };
         let answer = &made.answer;
         check.report.declarations = answer["declarations"].as_u64().unwrap_or(0);
-        if made.baseline.is_some() {
+        if answer["compared"] == true {
             check.report.changed = texts_in(&answer["changed"]);
             check.report.added = texts_in(&answer["added"]);
             check.report.removed = texts_in(&answer["removed"]);
         }
-        if let Some(reason) = refusal(answer) {
-            return Err(Problem::Failed(Some(reason)));
+        check.seen.set(target, Version::Made(Box::new(made.clone())), made.interface.clone());
+        let untested = check.seen.versions.iter().flatten().map(|version| match version {
+            Version::Made(made) => made.untested.len() as u64,
+            Version::Compiled { .. } => 0,
+        });
+        check.report.untested = untested.sum();
+        // In every answer, also if nothing is checked anew.
+        self.look_for_axioms(check, target)?;
+        match self.refusals(check).into_iter().next() {
+            None => Ok(()),
+            Some((number, reason)) if number == target => Err(Problem::Failed(Some(reason))),
+            Some((number, reason)) => {
+                let name = &check.seen.module(number).name;
+                Err(Problem::Failed(Some(format!("its import {name} has {reason}"))))
+            }
         }
-        if check.request.dependents {
-            self.check_dependents(check, target, inputs, made, seen)?;
+    }
+
+    /// The modules in which something isn't proved, with the reasons.
+    fn refusals(&self, check: &Check) -> Vec<(usize, String)> {
+        let allowed = &check.request.settings.axioms;
+        let reason = |number: usize| match check.seen.versions[number].as_ref()? {
+            Version::Made(made) => refusal(&made.findings, allowed),
+            Version::Compiled { parts, .. } if check.seen.plan.is_own(number) => {
+                refusal(&self.findings.as_ref()?.get(parts)?, allowed)
+            }
+            Version::Compiled { .. } => None,
+        };
+        (0..check.seen.versions.len()).filter_map(|number| Some((number, reason(number)?))).collect()
+    }
+
+    /// Finds or makes a version of a module whose imports are known. Returns whether it was checked now.
+    fn resolve(&mut self, check: &mut Check, module: usize) -> Result<bool, Problem> {
+        let inputs = check.inputs(module)?;
+        if let Some((version, parts)) = self.find(check, module, &inputs)? {
+            check.seen.set(module, version, inputs.interface(parts));
+            return Ok(false);
+        }
+        let name = check.seen.module(module).name.clone();
+        check.asker.say(&format!("checking {name}, too"));
+        let made = self.check_module(check, module, &inputs, false).map_err(|problem| match problem {
+            Problem::Failed(reason) => {
+                let reason = reason.map_or(String::new(), |reason| format!(": {reason}"));
+                Problem::Failed(Some(format!("its import {name} has errors{reason}")))
+            }
+            stopped => stopped,
+        })?;
+        let interface = made.interface.clone();
+        check.seen.set(module, Version::Made(Box::new(made)), interface);
+        Ok(true)
+    }
+
+    /// A version that was made from exactly these inputs.
+    fn find(&mut self, check: &Check, module: usize, inputs: &Inputs) -> Result<Option<(Version, Vec<u64>)>, Problem> {
+        let plan = &check.seen.plan;
+        if !check.seen.plan.is_own(module) {
+            let record = plan.record(module, None, &self.cache);
+            let Some(record) = record else {
+                return Err(Problem::Stopped(plan.package_problem(module, "has no compiled file")));
+            };
+            // Lake hashes what such a library needs besides Lean files, which only Lake knows.
+            if record.inputs != inputs.hash && !plan.library(module).has_targets {
+                return Err(Problem::Stopped(plan.package_problem(module, "was compiled from something else")));
+            }
+            let name = &check.seen.module(module).name;
+            let is_known =
+                self.running.as_ref().is_some_and(|worker| worker.packages.get(name) == Some(&record.inputs));
+            // The worker finds these files itself.
+            if !is_known && plan.locate(module, None, &record).is_none() {
+                return Err(Problem::Stopped(plan.package_problem(module, "has no compiled file")));
+            }
+            let parts = record.outputs.parts.clone();
+            return Ok(Some((Version::compiled(Vec::new(), parts.clone()), parts)));
+        }
+        let folders =
+            std::iter::once(None).chain(check.request.settings.compiled.iter().map(|path| Some(path.as_path())));
+        for folder in folders.filter(|_| plan.is_open(module)) {
+            if let Some(record) = plan.record(module, folder, &self.cache)
+                && record.inputs == inputs.hash
+                && !record.has_sorry
+                && let Some(paths) = plan.locate(module, folder, &record)
+            {
+                let parts = record.outputs.parts.clone();
+                return Ok(Some((Version::compiled(paths, parts.clone()), parts)));
+            }
+        }
+        let made = self.made_version(check, module, inputs);
+        let made = made.filter(|made| !check.request.fresh || made.untested.is_empty());
+        Ok(made.map(|made| {
+            let parts = made.interface.parts.clone();
+            (Version::Made(Box::new(made)), parts)
+        }))
+    }
+
+    fn made_version(&self, check: &Check, module: usize, inputs: &Inputs) -> Option<Made> {
+        let made = self.made.get(&check.seen.module(module).name)?;
+        (made.inputs == inputs.hash && made.is_current()).then(|| made.clone())
+    }
+
+    /// Makes sure that it is known for each compiled file of the project whether something in it isn't proved.
+    fn look_for_axioms(&mut self, check: &mut Check, target: usize) -> Result<(), Problem> {
+        let path = self.root.join(".lake/build/loial/axioms.json");
+        let findings = self.findings.get_or_insert_with(|| KnownFindings::read(path));
+        let mut open = Vec::new();
+        for (number, version) in check.seen.versions.iter().enumerate() {
+            if let Some(Version::Compiled { paths, parts, .. }) = version
+                && check.seen.plan.is_own(number)
+                && findings.get(parts).is_none()
+            {
+                let data = paths.iter().take(3).cloned().collect::<Vec<_>>();
+                open.push((parts.clone(), data));
+            }
+        }
+        if open.is_empty() {
+            return Ok(());
+        }
+        self.start_worker(check, target)?;
+        let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
+        let request = request_for(&files, check.request.settings.jobs.count());
+        let Some(running) = &mut self.running else { return Err("there is no worker".to_string().into()) };
+        let answer = running.worker.ask(&request, LOAD_LIMIT)?;
+        let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
+        if found.len() != open.len() {
+            return Err("the worker's answer about axioms is incomplete".to_string().into());
+        }
+        if let Some(findings) = &mut self.findings {
+            for ((parts, _), found) in open.iter().zip(found) {
+                findings.add(parts, found);
+            }
+            findings.write();
         }
         Ok(())
     }
 
-    /// Versions of all modules that `target` sees. What has no compiled file for its source is checked first.
-    fn inputs_of(&mut self, check: &mut Check, target: &str) -> Result<Inputs, Problem> {
-        let mut inputs = Inputs::default();
-        let closure: HashSet<String> = check.project.closure(target).into_iter().map(String::from).collect();
-        for module in check.project.order.clone() {
-            if module == target || !closure.contains(&module) {
-                continue;
-            }
-            let input = match inputs.find(&check.project, &module, &self.made, &mut self.cache) {
-                Some(input) => input,
-                None => {
-                    let made = self.check_module(check, &module, &inputs, false).map_err(|problem| match problem {
-                        Problem::Failed(reason) => {
-                            let reason = reason.map_or(String::new(), |reason| format!(": {reason}"));
-                            Problem::Failed(Some(format!("its import {module} has errors{reason}")))
-                        }
-                        stopped => stopped,
-                    })?;
-                    if let Some(reason) = refusal(&made.answer) {
-                        return Err(Problem::Failed(Some(format!("its import {module} has {reason}"))));
-                    }
-                    Input::Made(made)
-                }
-            };
-            inputs.0.insert(module, input);
-        }
-        Ok(inputs)
-    }
-
-    /// Checks the files that import `target`, directly or not, and name something that has changed. The others only
-    /// count, unless a build of them fits.
-    fn check_dependents(
-        &mut self,
-        check: &mut Check,
-        target: &str,
-        mut inputs: Inputs,
-        made: Made,
-        seen: &mut HashSet<String>,
-    ) -> Result<(), Problem> {
-        let importers = check.project.importers(target);
-        if importers.is_empty() {
+    /// Looks which files import `target`, directly or not, and aren't up to date with it. With `importers`, these are
+    /// checked, and otherwise only counted.
+    fn check_importers(&mut self, check: &mut Check, target: &str) -> Result<(), Problem> {
+        let workspace = check.seen.plan.workspace.clone();
+        let jobs = check.request.settings.jobs.count();
+        let importers = Plan::read_own(&workspace, &self.cache, jobs)?.with_importers(vec![target.into()]);
+        if importers.len() < 2 {
             return Ok(());
         }
-        let needed = check.project.closure_of(importers.iter().map(String::as_str));
-        let needed: HashSet<String> = needed.into_iter().map(String::from).collect();
-        let mut silent_changes = made.silent_changes.clone();
-        let mut names = if made.same_interface { BTreeSet::new() } else { made.changed.clone() };
-        inputs.0.insert(target.into(), Input::Made(made));
-        let mut failed: HashSet<String> = HashSet::new();
-        for module in check.project.order.clone() {
-            if !needed.contains(&module) || inputs.0.contains_key(&module) {
+        let plan = match Plan::read(workspace, &importers, &self.cache, jobs) {
+            Ok(plan) => plan,
+            Err(problem) if check.request.importers => {
+                return Err(Problem::Failed(Some(format!("a file that imports it is wrong: {problem}"))));
+            }
+            Err(_) => {
+                check.report.importers_open = importers.len() as u64 - 1;
+                return Ok(());
+            }
+        };
+        let known = std::mem::replace(&mut check.seen, Seen::new(plan));
+        for (number, module) in known.plan.modules.iter().enumerate() {
+            if let Some(place) = check.seen.plan.find(&module.name)
+                && let (Some(version), Some(interface)) = (&known.versions[number], &known.interfaces[number])
+            {
+                check.seen.set(place, version.clone(), interface.clone());
+            }
+        }
+        let importers: Vec<usize> = importers.iter().filter_map(|name| check.seen.plan.find(name)).collect();
+        for module in 0..check.seen.plan.modules.len() {
+            if check.seen.versions[module].is_some() {
                 continue;
             }
-            // Checking a file again for each importer wouldn't tell more.
-            let import = check.project.imports(&module).find(|import| failed.contains(*import)).map(String::from);
-            if let Some(import) = import {
-                check.report.importers_failed.push(format!("{module} (its import {import} has errors)"));
-                failed.insert(module);
+            let is_importer = importers.contains(&module);
+            let imports = &check.seen.module(module).imports;
+            if imports.iter().flatten().any(|&import| check.seen.interfaces[import].is_none()) {
+                check.report.importers_open += u64::from(is_importer);
                 continue;
             }
-            let found = inputs.find(&check.project, &module, &self.made, &mut self.cache);
-            if !importers.contains(&module) {
-                inputs.0.extend(found.map(|input| (module, input)));
-                continue;
-            }
-            if let Some(input) = found {
-                match &input {
-                    Input::Compiled { is_assumed, .. } => check.report.importers_open += u64::from(*is_assumed),
-                    Input::Made(made) => {
-                        if let Some(reason) = refusal(&made.answer) {
-                            check.report.importers_failed.push(format!("{module} ({reason})"));
-                        }
-                    }
+            if !check.request.importers {
+                let inputs = check.inputs(module)?;
+                match self.find(check, module, &inputs) {
+                    Ok(Some((version, parts))) => check.seen.set(module, version, inputs.interface(parts)),
+                    _ => check.report.importers_open += u64::from(is_importer),
                 }
-                inputs.0.insert(module, input);
                 continue;
             }
-            let path = &check.project.sources[&module].path;
-            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !mentions(&text, names.iter()) {
-                check.report.importers_open += 1;
-                continue;
-            }
-            check.report.importers_checked += 1;
-            seen.extend(check.project.closure(&module).into_iter().map(String::from));
-            let own_inputs = self.inputs_of(check, &module);
-            let result = own_inputs.and_then(|inputs| self.check_module(check, &module, &inputs, false));
-            match result {
-                Ok(made) => {
-                    if let Some(reason) = refusal(&made.answer) {
-                        check.report.importers_failed.push(format!("{module} ({reason})"));
-                    }
-                    silent_changes.extend(made.silent_changes.iter().cloned());
-                    names.extend(made.changed.iter().cloned());
-                    inputs.0.insert(module, Input::Made(made));
-                }
+            match self.resolve(check, module) {
+                Ok(is_checked) => check.report.importers_checked += u64::from(is_checked && is_importer),
                 Err(Problem::Failed(reason)) => {
-                    let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
-                    check.report.importers_failed.push(format!("{module}{reason}"));
-                    failed.insert(module);
+                    let reason = reason.unwrap_or_default();
+                    check.report.importers_failed.push(reason.replace("its import ", ""));
                 }
                 Err(stopped) => return Err(stopped),
             }
         }
-        silent_changes.sort_unstable();
-        silent_changes.dedup();
-        check.report.silent_changes = silent_changes;
+        if check.request.importers {
+            if let Some(&last) = importers.last() {
+                self.look_for_axioms(check, last)?;
+            }
+            for (number, reason) in self.refusals(check) {
+                check.report.importers_failed.push(format!("{} has {reason}", check.seen.module(number).name));
+            }
+            let changed = self.changed_since(&check.seen);
+            if !changed.is_empty() {
+                return Err(Problem::Stopped(format!("changed during the check: {}", changed.join(", "))));
+            }
+        }
         let failed = &check.report.importers_failed;
         if failed.is_empty() {
             return Ok(());
@@ -387,71 +503,83 @@ impl Service {
         ))))
     }
 
-    /// Checks one module, or takes the result for the same content.
+    /// Checks one module.
     fn check_module(
         &mut self,
         check: &mut Check,
-        module: &str,
+        module: usize,
         inputs: &Inputs,
         is_target: bool,
     ) -> Result<Made, Problem> {
-        let source = check.project.sources[module].clone();
-        let keys = inputs.keys_of_imports(&check.project, module);
-        if let Some(made) = self.made.get(module)
-            && made.source == source.hash
-            && made.inputs == keys
-            && !check.request.fresh
-        {
-            return Ok(made.clone());
+        let plan = &check.seen.plan;
+        if let Some(reason) = plan.only_lake(module) {
+            return Err(Problem::Stopped(format!("{reason}, which only Lake can build")));
         }
-        if !is_target {
-            check.asker.say(&format!("checking {module}, too"));
-        }
+        let name = check.seen.module(module).name.clone();
+        let source = check.seen.module(module).source.clone();
         let text = std::fs::read_to_string(&source.path).map_err(|problem| problem.to_string())?;
         if source_hash(&text) != source.hash {
             return Err(Problem::Stopped("the file was changed during the check".into()));
         }
-        let compiled = check.project.compiled(module, &mut self.cache).into_iter().next();
-        // With other options, the same text could mean something else.
-        let same_options = compiled
+        // The last build, whatever it was made from. It says what has changed, and has proofs that may still fit.
+        let compiled = plan.record(module, None, &self.cache).and_then(|record| {
+            let paths = plan.locate(module, None, &record)?;
+            Some(Version::compiled(paths, record.outputs.parts.clone()))
+        });
+        let earlier_text = compiled
             .as_ref()
-            .filter(|compiled| is_configured_alike(&self.root, &compiled.tree, &compiled.record(module)));
-        let compiled_text = same_options.and_then(|compiled| text_of(compiled, &text, &source.path));
-        // What has changed in other files is known only from the versions that they were compared with.
-        let is_comparable = compiled.as_ref().is_some_and(|compiled| {
-            source.header.imports.iter().all(|import| match inputs.0.get(&import.module) {
-                None => true,
-                Some(Input::Compiled { trace, .. }) => compiled.trace.saw(&import.module, trace),
-                Some(Input::Made(made)) => {
-                    made.baseline.as_ref().is_none_or(|trace| compiled.trace.saw(&import.module, trace))
-                }
-            })
-        });
-        let compiled_source = compiled.as_ref().map(|compiled| {
-            let (parts, code) = compiled.paths(module);
-            json!({"key": compiled.key(), "parts": parts, "irParts": code})
-        });
-        let interface = self.scratch.join("interface.olean");
-        let setup = self.setup(check, module)?;
-        let quick = json!({
+            .and_then(|_| compiled_text(&plan.compiled_path(module, "trace"), &name, &text, &source.path));
+        let library = plan.library(module);
+        let options: Map<String, Value> =
+            library.options.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect();
+        let arguments = [&library.weak_arguments[..], &library.arguments[..]].concat();
+        if let Some(other) = arguments.iter().find(|argument| !argument.starts_with("-D")) {
+            return Err(Problem::Stopped(format!("Lake calls Lean with {other} for it, which Loial can't do")));
+        }
+        let mut sources = Vec::new();
+        let mut changed = BTreeSet::new();
+        for import in check.seen.local_imports(module) {
+            let version = check.seen.versions[import].as_ref().ok_or("an import isn't known")?;
+            sources.push(json!([check.seen.module(import).name, version.to_json()]));
+            if let Version::Made(made) = version {
+                changed.extend(made.changed.iter().cloned());
+            }
+        }
+        self.count += 1;
+        let folder = self.scratch.join("made").join(self.count.to_string());
+        std::fs::create_dir_all(&folder).map_err(|problem| format!("{}: {problem}", folder.display()))?;
+        let key = format!("made:{}", self.count);
+        let mut quick = json!({
             "command": "quick",
-            "name": module,
+            "name": name,
             "file": source.path,
             "text": text,
-            "package": setup["package"],
-            "sources": inputs.to_json(),
-            "compiled": compiled_source,
-            "compiledText": compiled_text.filter(|_| is_comparable),
-            "changed": inputs.changed_names(),
+            "package": plan.package(module).id,
+            "options": options,
+            "arguments": arguments,
+            "sources": sources,
+            "compiled": compiled.as_ref().map(Version::to_json),
+            "compiledText": earlier_text,
+            "changed": changed,
             "fresh": check.request.fresh,
+            "distrusted": [],
             "limitMilliseconds": check.request.limit.as_millis() as u64,
-            "interface": interface,
+            "key": key,
+            "olean": folder.join("M.olean"),
         });
+        self.start_worker(check, module)?;
+        let before = check.report.clone();
         let mut answer = self.exchange(check, module, &quick, is_target)?;
         if answer["refused"].is_string() {
             // Another file has left something in the process that this one could notice.
             self.stop_worker();
             self.start_worker(check, module)?;
+            answer = self.exchange(check, module, &quick, is_target)?;
+        }
+        if answer["misfits"].as_array().is_some_and(|misfits| !misfits.is_empty()) {
+            // The kernel has rejected earlier proofs. That says nothing about the text.
+            *check.report = before;
+            quick["distrusted"] = answer["misfits"].clone();
             answer = self.exchange(check, module, &quick, is_target)?;
         }
         if let Some(reason) = answer["refused"].as_str() {
@@ -468,32 +596,48 @@ impl Service {
         if answer["ok"] != true {
             return Err(Problem::Failed(None));
         }
-        let same_interface = compiled.as_ref().is_some_and(|compiled| {
-            let parts = compiled.paths(module).0;
-            let (Some(first), Ok(now)) = (parts.first(), std::fs::read(&interface)) else { return false };
-            std::fs::read(first).is_ok_and(|before| before == now)
-        });
+        let mut paths = Vec::new();
+        let mut parts = Vec::new();
+        for part in if source.header.is_module { &PARTS[..] } else { &PARTS[..1] } {
+            let path = folder.join(format!("M.{part}"));
+            let bytes = std::fs::read(&path).map_err(|problem| format!("{}: {problem}", path.display()))?;
+            parts.push(hash_of_bytes(&bytes));
+            paths.push(path);
+        }
+        let mut findings = findings_from_json(&answer["axioms"]);
+        for line in answer["unproved"].as_array().into_iter().flatten() {
+            findings.push((format!("line {line}"), vec!["sorryAx".into()]));
+        }
+        let file = |file: &Value| Some((PathBuf::from(file[0].as_str()?), file[1].as_str()?.parse().ok()?));
+        let files_read = answer["filesRead"].as_array().into_iter().flatten().map(file).collect::<Option<Vec<_>>>();
+        let files_read = files_read.ok_or("unreadable names of files")?;
         let mut changed = BTreeSet::new();
-        for field in ["changed", "removed", "added", "affected"] {
-            changed.extend(texts_in(&answer[field]));
+        if compiled.is_some() {
+            answer["compared"] = true.into();
+            for field in ["changed", "removed", "added"] {
+                changed.extend(texts_in(&answer[field]));
+            }
         }
         let made = Made {
-            source: source.hash,
-            inputs: keys,
-            key: answer["key"].as_str().ok_or_else(|| "the answer has no key".to_string())?.into(),
-            baseline: compiled.map(|compiled| compiled.trace),
-            same_interface,
+            inputs: inputs.hash,
+            files_read,
+            folder,
+            key,
+            paths,
+            interface: inputs.interface(parts),
             changed,
-            silent_changes: texts_in(&answer["extensions"]),
+            untested: texts_in(&answer["untested"]),
+            findings,
             answer,
         };
-        self.made.insert(module.into(), made.clone());
+        if let Some(old) = self.made.insert(name, made.clone()) {
+            let _ = std::fs::remove_dir_all(old.folder);
+        }
         Ok(made)
     }
-
     /// Sends a request to the worker, passes on what it says about each command, and returns its answer. A worker that
     /// is lost or doesn't stop is ended, so that no late answer can be taken for one to a later request.
-    fn exchange(&mut self, check: &mut Check, module: &str, quick: &Value, is_target: bool) -> Result<Value, Problem> {
+    fn exchange(&mut self, check: &mut Check, module: usize, quick: &Value, is_target: bool) -> Result<Value, Problem> {
         let mut running = self.running.take().ok_or_else(|| "there is no worker".to_string())?;
         match self.wait_for_answer(&mut running.worker, check, module, quick, is_target) {
             Ok(result) => {
@@ -501,7 +645,6 @@ impl Service {
                 result.map_err(Problem::Stopped)
             }
             Err(problem) => {
-                self.made.clear();
                 running.worker.stop();
                 Err(Problem::Stopped(problem))
             }
@@ -513,14 +656,13 @@ impl Service {
         &mut self,
         worker: &mut Worker,
         check: &mut Check,
-        module: &str,
+        module: usize,
         quick: &Value,
         is_target: bool,
     ) -> Result<Result<Value, String>, String> {
         worker.send(quick)?;
-        let own = HashSet::from([module.to_string()]);
-        let path = check.project.sources[module].path.clone();
-        let path = path.strip_prefix(&self.root).unwrap_or(&path);
+        let source = check.seen.module(module).source.clone();
+        let path = source.path.strip_prefix(&self.root).unwrap_or(&source.path);
         let mut last_sign = Instant::now();
         let mut allowed = LOAD_LIMIT + check.request.limit;
         let mut stopping: Option<(Instant, String)> = None;
@@ -554,7 +696,7 @@ impl Service {
             }
             last_look = Instant::now();
             let mut reason = check.asker.stop_reason();
-            if reason.is_none() && !check.project.changed_since(&own, &mut self.cache).is_empty() {
+            if reason.is_none() && !self.cache.source(&source.path).is_ok_and(|now| now.hash == source.hash) {
                 reason = Some("the file was changed during the check".into());
             }
             if reason.is_none() && last_sign.elapsed() > allowed {
@@ -567,152 +709,72 @@ impl Service {
         }
     }
 
-    /// Makes sure that a worker runs that fits the file's options, the packages, and the number of cores.
-    fn start_worker(&mut self, check: &mut Check, module: &str) -> Result<(), Problem> {
+    /// Makes sure that a worker runs that fits the settings, and that has no other versions of the packages in memory.
+    fn start_worker(&mut self, check: &mut Check, module: usize) -> Result<(), Problem> {
         let settings = &check.request.settings;
-        let read = |name: &str| std::fs::read_to_string(self.root.join(name)).unwrap_or_default();
-        let (toolchain, manifest) = (read("lean-toolchain"), read("lake-manifest.json"));
-        let mut setup = self.setup(check, module)?;
-        setup["name"] = "_loial".into();
-        setup["package"] = Value::Null;
-        let is_module = check.project.sources[module].header.is_module;
+        let plan = &check.seen.plan;
+        let workspace = plan.workspace.clone();
         let jobs = settings.jobs.count();
-        let packages = package_folders(&self.root, &manifest);
-        let asker = std::cell::RefCell::new(&mut *check.asker);
-        let worker = settings.worker(&self.root, &|line| asker.borrow_mut().say(line))?;
-        let stamps: Vec<_> = packages.iter().chain([&worker]).map(|path| stamp(path)).collect();
+        let worker = {
+            let asker = std::cell::RefCell::new(&mut *check.asker);
+            settings.worker(&self.root, &|line| asker.borrow_mut().say(line))?
+        };
+        let packages: Vec<&PathBuf> =
+            workspace.packages.iter().filter(|package| !package.is_local).map(|package| &package.compiled).collect();
         let arguments = &settings.arguments;
-        let key = json!([toolchain, manifest, setup, is_module, jobs, arguments, format!("{stamps:?}")]).to_string();
-        if self.running.as_ref().is_some_and(|running| running.key == key) {
+        let lean = (&workspace.lean_text, &workspace.system_root);
+        let key = json!([lean, packages, format!("{:?}", stamp(&worker)), jobs, arguments]).to_string();
+        let mut seen = Vec::new();
+        for number in plan.closure(module) {
+            if !check.seen.plan.is_own(number)
+                && let Some(record) = plan.record(number, None, &self.cache)
+            {
+                seen.push((check.seen.module(number).name.clone(), record.inputs));
+            }
+        }
+        let fits = |running: &Running| {
+            let is_same =
+                |(name, inputs): &(String, u64)| running.packages.get(name).is_none_or(|known| known == inputs);
+            running.key == key && seen.iter().all(is_same)
+        };
+        if let Some(running) = self.running.as_mut().filter(|running| fits(running)) {
+            running.packages.extend(seen);
             return Ok(());
         }
         self.stop_worker();
         check.asker.say(&format!("starting a worker for up to {jobs} cores"));
-        let system_root = self.find_system_root(&toolchain)?;
         let mut command = settings.command(&worker);
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);
-        command.env("LEAN_SYSROOT", &system_root).env("LEAN_NUM_THREADS", jobs.to_string());
+        command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());
         let mut worker = Worker::start(command)?;
-        let load = json!({"command": "load", "setup": setup, "isModule": is_module, "files": []});
+        let setup = json!({
+            "name": "_loial", "package": null, "isModule": true, "options": {}, "plugins": [], "dynlibs": [],
+            "importArts": {},
+        });
+        let load = json!({"command": "load", "setup": setup, "isModule": true, "files": []});
         let answer = worker.ask(&load, LOAD_LIMIT)?;
-        let expected = output_of(Command::new(system_root.join("bin/lean")).arg("--short-version"))?;
         let version = answer.value["leanVersion"].as_str().unwrap_or("unknown");
-        if version != expected {
+        if version != workspace.lean_version {
+            let expected = &workspace.lean_version;
             let text = format!("the worker was built for Lean {version}, but the project uses {expected}");
             return Err(Problem::Stopped(text));
         }
-        self.running = Some(Running { worker, key });
+        self.running = Some(Running { worker, key, packages: seen.into_iter().collect() });
         Ok(())
     }
-
-    fn find_system_root(&mut self, toolchain: &str) -> Result<PathBuf, String> {
-        if let Some((known, path)) = &self.system_root
-            && known == toolchain
-        {
-            return Ok(path.clone());
-        }
-        let path = PathBuf::from(output_of(Command::new("lean").arg("--print-prefix").current_dir(&self.root))?);
-        self.system_root = Some((toolchain.into(), path.clone()));
-        Ok(path)
-    }
-
-    /// What Lake would tell Lean about a file, without its imports. The project's options are in it.
-    fn setup(&mut self, check: &Check, module: &str) -> Result<Value, String> {
-        let trees: Vec<PathBuf> =
-            std::iter::once(&self.root).chain(&check.request.settings.compiled).map(|tree| tree.join("")).collect();
-        let stamps: Vec<_> = PROJECT_FILES.iter().map(|name| stamp(&self.root.join(name))).collect();
-        if self.setups.0 != stamps {
-            self.setups = (stamps, HashMap::new());
-        }
-        if let Some(setup) = self.setups.1.get(module) {
-            return Ok(setup.clone());
-        }
-        let known = trees.iter().find_map(|tree| known_setup(&self.root, tree, module));
-        let mut setup = match known {
-            Some(setup) => setup,
-            None => ask_lake(&self.root, &check.project.sources[module].path)?,
-        };
-        setup["importArts"] = json!({});
-        self.setups.1.insert(module.into(), setup.clone());
-        Ok(setup)
-    }
-}
-
-/// Everything that Lake takes a file's options from.
-const PROJECT_FILES: [&str; 4] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"];
-
-/// What Lake has written for the last build of a file, if the project was configured in the same way then.
-fn known_setup(root: &Path, tree: &Path, module: &str) -> Option<Value> {
-    let path = tree.join(".lake/build/ir").join(relative_module_path(module, "setup.json"));
-    if is_configured_alike(root, tree, &path) { read_setup(&path).ok() } else { None }
-}
-
-/// Whether Lake would give files in `tree` the same options as those in `root`, and also did when it wrote `file`.
-fn is_configured_alike(root: &Path, tree: &Path, file: &Path) -> bool {
-    let changed = |path: &Path| std::fs::metadata(path).and_then(|data| data.modified()).ok();
-    let Some(written) = changed(file) else { return false };
-    PROJECT_FILES.iter().all(|name| {
-        let file = tree.join(name);
-        changed(&file).is_none_or(|time| time < written)
-            && std::fs::read(&file).ok() == std::fs::read(root.join(name)).ok()
-    })
-}
-
-/// Lake doesn't build anything for this, since it is told that the file has no imports.
-fn ask_lake(root: &Path, file: &Path) -> Result<Value, String> {
-    let mut command = Command::new("lake");
-    command.args(["--no-build", "setup-file"]).arg(file).arg(r#"{"imports": [], "isModule": true}"#).current_dir(root);
-    serde_json::from_str(&output_of(&mut command)?).map_err(|problem| format!("unreadable answer from Lake: {problem}"))
-}
-
-fn output_of(command: &mut Command) -> Result<String, String> {
-    let program = command.get_program().to_string_lossy().into_owned();
-    let output = command.output().map_err(|problem| format!("can't run {program}: {problem}"))?;
-    if !output.status.success() {
-        return Err(format!("{program}: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// The text that a module was compiled from: the file as it is now, or as it is in the last commit.
-fn text_of(compiled: &Compiled, now: &str, path: &Path) -> Option<String> {
-    if source_hash(now) == compiled.trace.source {
+fn compiled_text(record: &Path, module: &str, now: &str, path: &Path) -> Option<String> {
+    let compiled = Trace::read(record, module)?;
+    if Some(source_hash(now)) == compiled.source {
         return Some(now.into());
     }
     let name = format!("HEAD:./{}", path.file_name()?.to_str()?);
     let output = Command::new("git").arg("show").arg(name).current_dir(path.parent()?).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?;
-    (source_hash(&text) == compiled.trace.source).then_some(text)
-}
-
-/// Where the compiled files of the packages are. The project's own aren't among them: they can be out of date.
-fn package_folders(root: &Path, manifest: &str) -> Vec<PathBuf> {
-    let manifest: Value = serde_json::from_str(manifest).unwrap_or_default();
-    let packages = root.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
-    let folder = |package: &Value| {
-        let folder = match package["type"].as_str() {
-            Some("path") => root.join(package["dir"].as_str()?),
-            _ => packages.join(package["name"].as_str()?),
-        };
-        Some(folder.join(".lake/build/lib/lean"))
-    };
-    manifest["packages"].as_array().into_iter().flatten().filter_map(folder).collect()
-}
-
-/// Why a file without errors still doesn't count as checked.
-fn refusal(answer: &Value) -> Option<String> {
-    let entries = |field: &str| answer[field].as_array().cloned().unwrap_or_default();
-    let name = |entry: &Value| entry[0].as_str().unwrap_or_default().to_string();
-    let is_open = |entry: &Value| texts_in(&entry[1]).iter().any(|axiom| axiom == "sorryAx");
-    let open: Vec<String> = entries("axioms").iter().filter(|entry| is_open(entry)).map(name).collect();
-    if !open.is_empty() {
-        return Some(format!("`sorry` in {}", open.join(", ")));
-    }
-    let new = entries("newAxioms");
-    let new: Vec<String> =
-        new.iter().map(|entry| format!("{} ({})", name(entry), texts_in(&entry[1]).join(", "))).collect();
-    (!new.is_empty()).then(|| format!("rests on additional axioms: {}", new.join(", ")))
+    (Some(source_hash(&text)) == compiled.source).then_some(text)
 }
 
 fn texts_in(list: &Value) -> Vec<String> {

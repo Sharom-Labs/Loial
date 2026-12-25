@@ -1,0 +1,8 @@
+{
+ "about": "private names and local notation",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

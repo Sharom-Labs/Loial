@@ -75,9 +75,9 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
     | .sort level => pure <| (seeded 21).mix (ofLevel level)
     | .const name levels => do pure <| levels.foldl (·.mix <| ofLevel ·) (← ofConstant name)
     | .app function argument => do pure <| (seeded 22).mix (← ofExprUnsafe function) |>.mix (← ofExprUnsafe argument)
-    | .lam _ type body info => do pure <| (← binder 23 type body).mix (seeded info.toUInt64)
-    | .forallE _ type body info => do pure <| (← binder 24 type body).mix (seeded info.toUInt64)
-    | .letE _ type value body _ => do pure <| (← binder 25 type body).mix (← ofExprUnsafe value)
+    | .lam name type body info => do pure <| (← binder 23 name type body).mix (seeded info.toUInt64)
+    | .forallE name type body info => do pure <| (← binder 24 name type body).mix (seeded info.toUInt64)
+    | .letE name type value body _ => do pure <| (← binder 25 name type body).mix (← ofExprUnsafe value)
     | .lit (.natVal number) => pure <| (seeded 26).mix (fingerprintText (toString number))
     | .lit (.strVal text) => pure <| (seeded 27).mix (fingerprintText text)
     | .proj type index value => do pure <| (← ofConstant type).mix (seeded index.toUInt64) |>.mix (← ofExprUnsafe value)
@@ -87,8 +87,10 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
   modify fun s => { s with seen := s.seen.insert address result }
   return result
 where
-  binder (tag : UInt64) (type body : Expr) : FingerprintM Fingerprint :=
-    return (seeded tag).mix (← ofExprUnsafe type) |>.mix (← ofExprUnsafe body)
+  /-- Names of arguments count, because `f (x := 1)` uses them. -/
+  binder (tag : UInt64) (name : Name) (type body : Expr) : FingerprintM Fingerprint :=
+    return (seeded tag).mix (fingerprintText name.eraseMacroScopes.toString) |>.mix (← ofExprUnsafe type)
+      |>.mix (← ofExprUnsafe body)
   /-- Names that Lean has made up, such as `match_1`, can change when something is added before them. -/
   ofConstant (name : Name) : FingerprintM Fingerprint := do
     if !hasMadeUpName name then
@@ -130,9 +132,11 @@ public def fingerprintConstant (info : ConstantInfo) : FingerprintM Fingerprint 
   let levels := info.levelParams.foldl (·.mix <| fingerprintText ·.toString) (seeded kind)
   let statement := levels.mix (← fingerprintExprM info.type)
   match info with
-  | .defnInfo definition => return statement.mix (← fingerprintExprM definition.value)
+  | .defnInfo definition =>
+    let safety : UInt64 := match definition.safety with | .safe => 70 | .unsafe => 71 | .partial => 72
+    return statement.mix (seeded safety) |>.mix (← fingerprintExprM definition.value)
   | .opaqueInfo definition => return statement.mix (← fingerprintExprM definition.value)
-  | _ => return statement
+  | _ => return if info.isUnsafe then statement.mix (seeded 71) else statement
 
 /-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
 public partial def fingerprintSyntax : Syntax → Fingerprint

@@ -39,6 +39,9 @@ pub struct Configuration {
     pub time_limit: Duration,
     pub modules: Vec<String>,
     pub output: PathBuf,
+    /// Lake has just found the project up to date. Files from its artifact cache have records that don't name what
+    /// they were made from. Without this promise they count as outdated.
+    pub is_up_to_date: bool,
 }
 
 impl Configuration {
@@ -69,6 +72,7 @@ impl Configuration {
             time_limit: Duration::from_secs(number("time_limit_seconds")?),
             modules: list("modules")?,
             output: directory.join(text("output")?),
+            is_up_to_date: settings["is_up_to_date"] == true,
             directory,
         })
     }
@@ -480,26 +484,35 @@ impl Experiment<'_> {
         stale.first().map(|&import| self.name(import).to_string())
     }
 
+    /// Whether a compiled file belongs to another version of its source or of its imports. Only Lake's record says that:
+    /// times can lie, so a file without a record counts as stale.
     fn is_stale(&self, module: ModuleIndex) -> bool {
-        let source = &self.graph.modules[module].source;
-        let is_own = source.strip_prefix(&self.configuration.directory).is_ok_and(|path| !path.starts_with(".lake"));
-        if !is_own {
-            return false;
+        let trace = match self.own_trace(module) {
+            None => return false,
+            Some(None) => return true,
+            Some(Some(trace)) => trace,
+        };
+        if trace.source.is_none() {
+            return !self.configuration.is_up_to_date;
         }
+        let is_other = |import: &str| {
+            let Some(import) = self.graph.find(import) else { return false };
+            self.own_trace(import).is_some_and(|other| !other.is_some_and(|other| trace.saw(self.name(import), &other)))
+        };
+        self.source_hash(module) != trace.source
+            || self.graph.modules[module].header.imports.iter().any(|import| is_other(&import.module))
+    }
+
+    /// Lake's record of a module of the project. The outer `None` says that there is nothing to look at: the module
+    /// belongs to a package, or it has no compiled file, which Lean says itself.
+    fn own_trace(&self, module: ModuleIndex) -> Option<Option<Trace>> {
+        let source = &self.graph.modules[module].source;
+        source.strip_prefix(&self.configuration.directory).ok().filter(|path| !path.starts_with(".lake"))?;
         let name = self.name(module);
         let compiled = std::env::split_paths(&self.configuration.lean_path)
             .map(|folder| folder.join(relative_module_path(name, "olean")))
-            .find(|path| path.is_file());
-        // Without a compiled file, Lean says so itself.
-        let Some(compiled) = compiled else { return false };
-        let record = compiled.with_extension("trace");
-        if let Some(trace) = Trace::read(&record, name) {
-            return self.source_hash(module) != Some(trace.source);
-        }
-        // Lake's records don't name the source if the compiled file came from its cache. Then the file is as old as in
-        // the cache, and the record is from the last time that Lake looked.
-        let changed = |path: &Path| std::fs::metadata(path).and_then(|data| data.modified()).ok();
-        changed(source) > changed(&compiled).max(changed(&record))
+            .find(|path| path.is_file())?;
+        Some(Trace::read(&compiled.with_extension("trace"), name))
     }
 
     fn write_stale(&self, file: ModuleIndex, import: &str) -> Result<(), String> {

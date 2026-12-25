@@ -17,7 +17,8 @@ still means the same, its proof is taken from there and only checked by the kern
 The proof has to be the one that this text gives today, apart from what a search finds. So nothing may have changed that
 the text could notice:
 
-- everything in the file before the theorem is the same, except for the text of other theorems, from their name on,
+- everything in the file before the theorem is the same, except for the text of other `theorem` commands, from their
+  name on,
 - every declaration whose name occurs in the text says the same, and no such name is new or gone, and
 - everything that the proof uses says the same.
 
@@ -52,6 +53,11 @@ public structure Earlier where
   private changed : Std.HashSet String
   /-- Proofs that aren't reused because their commands had messages, which would be lost. -/
   private withMessages : NameSet
+  /-- Theorems whose proofs aren't reused because they don't fit anymore. -/
+  private distrusted : Array String := #[]
+
+public def Earlier.without (earlier : Earlier) (theorems : Array String) : Earlier :=
+  { earlier with distrusted := theorems }
 
 private def interval (fileMap : FileMap) (range : DeclarationRanges) : String.Pos.Raw × String.Pos.Raw :=
   (fileMap.ofPosition range.selectionRange.pos, fileMap.ofPosition range.range.endPos)
@@ -62,15 +68,9 @@ private def surroundings (text : String) (ranges : Ranges) (isTheorem : Name →
   let fileMap := text.toFileMap
   let mut intervals := #[]
   for (name, range) in ranges do
-    if isTheorem name then
+    if isTheorem name && isTheoremCommand text fileMap range then
       intervals := intervals.push (interval fileMap range)
-  let mut parts := #[]
-  let mut last : String.Pos.Raw := 0
-  for (first, next) in intervals.qsort (·.1 < ·.1) do
-    if last ≤ first && next ≤ before then
-      parts := parts.push (String.Pos.Raw.extract text last first)
-      last := next
-  return "".intercalate (parts.push (String.Pos.Raw.extract text last before)).toList
+  return "".intercalate (textWithout text intervals before).toList
 
 private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantInfo) (ranges : Ranges)
     (changed : Std.HashSet String) (withMessages : NameSet) : Earlier := Id.run do
@@ -168,7 +168,8 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
     TermElabM (Option Expr) := do
   let some name ← Term.getDeclName? | return none
   let some (.thmInfo info) := earlier.constants[name]? | return none
-  if earlier.texts.find? name != some text || earlier.withMessages.contains name then
+  if earlier.texts.find? name != some text || earlier.withMessages.contains name ||
+      earlier.distrusted.any (·.toName.isSuffixOf (privateToUserName name)) then
     return none
   let mut locals := #[]
   for declaration in ← getLCtx do
@@ -198,12 +199,19 @@ private def elabReusable : Term.TermElab := fun stx expected? => do
 private def elabTheorem : Command.CommandElab := fun stx => do
   let earlier ← earlierVersions.get
   let decl := stx[1]
+  -- An example leaves nothing behind except for this warning, so it can't be switched off.
+  if decl.isOfKind ``Parser.Command.example && !warn.sorry.get (← getOptions) then
+    return ← Command.withScope (fun scope => { scope with opts := warn.sorry.set scope.opts true }) do
+      Command.elabDeclaration stx
   unless decl.isOfKind ``Parser.Command.theorem && decl[3].isOfKind ``Parser.Command.declValSimple do
     throwUnsupportedSyntax
   let value := decl[3]
+  let some proofStart := value.getPos? | throwUnsupportedSyntax
+  let some start := stx.getPos? | throwUnsupportedSyntax
   -- Only these are sure to go to the kernel as a whole, with a type that the proof has no influence on.
   let elabMarked (stx : Syntax) : Command.CommandElabM Unit :=
-    Command.withScope (fun scope => { scope with opts := scope.opts.setBool insideTheorem true }) do
+    let mark (options : Options) := options.set insideTheorem proofStart.byteIdx |>.set commandStart start.byteIdx
+    Command.withScope (fun scope => { scope with opts := mark scope.opts }) do
       Command.elabDeclaration stx
   -- `termination_by`, `decreasing_by`, or `where`.
   unless value[2].getArgs.all (·.isNone) && value[3].isNone do

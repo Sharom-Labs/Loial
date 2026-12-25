@@ -1,0 +1,8 @@
+{
+ "about": "a new lemma; block in the statement: simp [*]",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

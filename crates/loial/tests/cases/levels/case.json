@@ -1,0 +1,8 @@
+{
+ "about": "universe names, instances and let in goals",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

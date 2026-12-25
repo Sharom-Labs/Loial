@@ -58,7 +58,7 @@ pub struct Difference {
     pub declarations: usize,
     /// Declarations that only one build has, or that say something else or need other axioms.
     pub changed: Vec<String>,
-    /// Extensions with another number of entries. Their entries can matter to later files, for example `simp` lemmas.
+    /// Extensions with other entries. These can matter to later files, for example instances and `simp` lemmas.
     pub entries: Vec<String>,
     /// Declarations that Lean has added and that aren't compared by themselves, in both builds.
     pub left_out: [u64; 2],
@@ -78,7 +78,7 @@ pub fn compare(left: &Value, right: &Value) -> Difference {
     Difference {
         declarations: of(left, "declarations").len(),
         changed: differing("declarations"),
-        entries: differing("entries"),
+        entries: differing("contents"),
         left_out: [left, right].map(|facts| facts["leftOut"].as_u64().unwrap_or(0)),
     }
 }
@@ -94,8 +94,8 @@ mod tests {
 
     #[test]
     fn statements_axioms_and_missing_names_count() {
-        let left = json!({"declarations": {"a": ["1", []], "b": ["2", []], "c": ["3", []]}, "entries": {"simp": 1}});
-        let right = json!({"declarations": {"a": ["1", []], "b": ["2", ["sorryAx"]], "d": ["3", []]}, "entries": {}});
+        let left = json!({"declarations": {"a": ["1", []], "b": ["2", []], "c": ["3", []]}, "contents": {"simp": "1"}});
+        let right = json!({"declarations": {"a": ["1", []], "b": ["2", ["sorryAx"]], "d": ["3", []]}, "contents": {"simp": "2"}});
         let difference = compare(&left, &right);
         assert_eq!(difference.declarations, 3);
         assert_eq!(difference.changed, ["b", "c", "d"]);

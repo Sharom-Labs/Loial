@@ -99,6 +99,8 @@ pub struct Package {
     pub id_text: String,
     pub id_hash: u64,
     pub folder: PathBuf,
+    /// Whether it is a folder of the user, which can be edited like the project, and not a downloaded version.
+    pub is_local: bool,
     /// Where the compiled files are, and where the C files are.
     pub compiled: PathBuf,
     pub code: PathBuf,
@@ -120,7 +122,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn read(root: &Path, settings: &Settings, say: &(dyn Fn(&str) + Sync)) -> Result<Workspace, String> {
+    pub fn read(root: &Path, settings: &Settings, say: &dyn Fn(&str)) -> Result<Workspace, String> {
         let packages = package_folders(root)?;
         if let Some((name, folder)) = packages.iter().find(|(_, folder)| !folder.is_dir()) {
             let command = if packages.iter().any(|(name, _)| name == "mathlib") {
@@ -259,6 +261,10 @@ fn parse(root: &Path, description: &Value) -> Option<Workspace> {
     let text = |value: &Value| value.as_str().map(String::from);
     let path = |value: &Value| value.as_str().map(PathBuf::from);
     let hash = |value: &Value| u64::from_str_radix(value.as_str()?, 16).ok();
+    let manifest = std::fs::read_to_string(root.join("lake-manifest.json")).unwrap_or_default();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap_or_default();
+    let local = manifest["packages"].as_array().into_iter().flatten().filter(|package| package["type"] == "path");
+    let local: Vec<&str> = local.filter_map(|package| package["name"].as_str()).collect();
     let mut packages = Vec::new();
     let mut libraries = Vec::new();
     for (number, package) in description["packages"].as_array()?.iter().enumerate() {
@@ -268,6 +274,7 @@ fn parse(root: &Path, description: &Value) -> Option<Workspace> {
             id_text: text(&package["idText"])?,
             id_hash: hash(&package["idHash"])?,
             folder: path(&package["folder"])?,
+            is_local: number == 0 || local.contains(&package["name"].as_str()?),
             compiled: path(&package["compiled"])?,
             code: path(&package["code"])?,
             default_targets: texts(&package["defaultTargets"])?,

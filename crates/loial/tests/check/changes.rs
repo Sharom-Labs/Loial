@@ -1,0 +1,308 @@
+//! Changes in files, options, and imports that an answer has to notice, although the text of the checked file is the
+//! same. Lake builds the same texts in another folder, and has to come to the same result.
+
+use crate::{read, worker_path};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lake {
+    /// Lake comes to the same result.
+    Agrees,
+    /// Lake accepts `sorry` and new axioms.
+    Accepts,
+    /// Lake rejects the text of a proof that the kernel has checked again. Loial says that the text wasn't run.
+    RejectsText,
+}
+use Lake::{Accepts, Agrees, RejectsText};
+
+const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
+
+struct Twins {
+    /// One for Loial, and one for Lake.
+    folders: [PathBuf; 2],
+    settings: PathBuf,
+}
+
+impl Twins {
+    fn new(name: &str, files: &[(&str, &str)]) -> Twins {
+        let folder = std::env::temp_dir().join(format!("loial-changes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let twins = Twins { folders: ["loial", "lake"].map(|name| folder.join(name)), settings: folder.join("s.json") };
+        std::fs::write(&twins.settings, format!("{{\"worker\": {:?}}}", worker_path())).unwrap();
+        let toolchain =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/lean-toolchain"));
+        twins.edit(&[("lakefile.toml", LIBRARY), ("lean-toolchain", &toolchain.unwrap())]);
+        twins.edit(files);
+        twins
+    }
+
+    fn edit(&self, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let name = if name.contains(['.', '-']) { name.to_string() } else { format!("P/{name}.lean") };
+            for folder in &self.folders {
+                let path = folder.join(&name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+    }
+
+    fn lake(&self, folder: &Path, target: &str) -> bool {
+        let mut command = Command::new("lake");
+        command.args(["build", target]).current_dir(folder).env("LAKE_ARTIFACT_CACHE", "false");
+        command.output().unwrap().status.success()
+    }
+
+    /// Lake builds in Loial's folder, too.
+    fn build(&self, target: &str) {
+        assert!(self.lake(&self.folders[0], target), "{target}");
+    }
+
+    fn check(&self, arguments: &[&str]) -> (i32, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
+        command.arg("check").args(arguments).args(["-j", "2"]).current_dir(&self.folders[0]);
+        command.env("LOIAL_SETTINGS", &self.settings).env_remove("LOIAL_JOBS");
+        read(command.output().unwrap())
+    }
+
+    fn expect(&self, file: &str, options: &[&str], code: i32, lake: Lake) -> String {
+        let path = format!("P/{file}.lean");
+        let (found, output) = self.check(&[options, &[&path]].concat());
+        assert_eq!(found, code, "{file} {options:?}\n{output}");
+        let accepted = self.lake(&self.folders[1], &format!("P.{file}"));
+        let expected = match lake {
+            Agrees => code == 0,
+            Accepts => true,
+            RejectsText => false,
+        };
+        assert_eq!(accepted, expected, "Lake and {file} {options:?}\n{output}");
+        assert!(lake != RejectsText || output.contains("from earlier versions"), "{output}");
+        output
+    }
+}
+
+impl Drop for Twins {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_loial"))
+            .arg("stop")
+            .current_dir(&self.folders[0])
+            .env("LOIAL_SETTINGS", &self.settings)
+            .output();
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(self.settings.parent().unwrap());
+        }
+    }
+}
+
+/// Builds `first`, checks C, makes the change, and checks C twice, because an answer from memory can be another one.
+fn after_change(name: &str, first: &[(&str, &str)], change: &[(&str, &str)], code: i32, lake: Lake) -> Twins {
+    let twins = Twins::new(name, first);
+    twins.build("P");
+    // Nothing is in memory yet for the first of these.
+    for is_known in [false, true] {
+        if is_known {
+            twins.edit(first);
+            twins.expect("C", &[], 0, Agrees);
+        }
+        twins.edit(change);
+        for _ in 0..2 {
+            twins.expect("C", &[], code, lake);
+        }
+    }
+    twins
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_change_two_imports_away() {
+    let files = [
+        ("A", "def width : Nat := 80\n"),
+        ("B", "import P.A\ndef b : Nat := 7\n"),
+        ("C", "import P.B\ntheorem c : width = 80 := rfl\n"),
+    ];
+    let twins = after_change("far", &files, &[("A", "def width : Nat := 100\n")], 1, Agrees);
+    // The change shows from the other side, too.
+    let output = twins.expect("A", &[], 0, Agrees);
+    assert!(output.contains("not checked: 1 importer"), "{output}");
+    let (code, output) = twins.check(&["--importers", "P/A.lean"]);
+    assert!(code == 1 && output.contains("P.C"), "{output}");
+    // The file is gone, or its start can't be read.
+    twins.edit(&files);
+    twins.expect("C", &[], 0, Agrees);
+    twins.edit(&[("A", "/- open\ndef width : Nat := 80\n")]);
+    twins.expect("C", &[], 1, Agrees);
+    twins.folders.iter().for_each(|folder| std::fs::remove_file(folder.join("P/A.lean")).unwrap());
+    twins.expect("C", &[], 1, Agrees);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn changes_that_no_text_names() {
+    let states = |x: &str| format!("import P.B\ntheorem c : x = {x} := rfl\n");
+    let cases = [
+        // The macro that B uses, and an instance that is found first.
+        ("macro", "macro \"val%\" : term => `(1)\n", "macro \"val%\" : term => `(2)\n", "def x : Nat := val%\n"),
+        (
+            "instance",
+            "class V where v : Nat\ninstance one : V := ⟨1⟩\n",
+            "class V where v : Nat\ninstance one : V := ⟨1⟩\ninstance two : V := ⟨2⟩\n",
+            "def x : Nat := V.v\n",
+        ),
+        (
+            "arguments",
+            "def sub (n m : Nat) : Nat := n - m\n",
+            "def sub (m n : Nat) : Nat := m - n\n",
+            "def x : Nat := sub (n := 3) (m := 2)\n",
+        ),
+        (
+            "renamed",
+            "theorem foo (p : Prop) (h : p) : p := h\n",
+            "theorem foo (p : Prop) (hp : p) : p := hp\n",
+            "def x : Nat := 1\ntheorem b : True := foo True (h := trivial)\n",
+        ),
+    ];
+    for (name, before, after, uses) in cases {
+        let files = [("A", before), ("B", &format!("import P.A\n{uses}")), ("C", &states("1"))];
+        let first = files.map(|(name, text)| (name, text as &str));
+        after_change(name, &first, &[("A", after)], 1, Agrees);
+    }
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn axioms_and_sorry_are_found_in_every_answer() {
+    let uses = "import P.A\ntheorem c : 1 = 1 := foo\n";
+    let first = [("A", "theorem foo : 1 = 1 := rfl\n"), ("C", uses)];
+    let with_axiom = "axiom wish : False\ntheorem foo : 1 = 1 := wish.elim\n";
+    let twins = after_change("axiom", &first, &[("A", with_axiom)], 1, Accepts);
+    // Lake has built the axiom now, which makes it no better.
+    twins.build("P");
+    twins.expect("C", &[], 1, Accepts);
+    twins.edit(&[("loial.json", "{\"axioms\": [\"wish\"]}")]);
+    twins.expect("C", &[], 0, Agrees);
+    // C doesn't use what isn't proved.
+    let other = [("C", "import P.A\ntheorem d : 2 = 2 := rfl\n")];
+    twins.edit(&other);
+    for text in ["theorem foo : 1 = 1 := sorry\n", "example : 1 = 2 := sorry\n"] {
+        twins.edit(&[("A", text)]);
+        for _ in 0..2 {
+            twins.expect("C", &[], 1, Accepts);
+            twins.expect("A", &[], 1, Accepts);
+        }
+        twins.build("P");
+        twins.expect("C", &[], 1, Accepts);
+    }
+    twins.edit(&[("A", "set_option warn.sorry false\nexample : 1 = 2 := sorry\n")]);
+    twins.expect("A", &[], 1, Accepts);
+    twins.build("P");
+    twins.expect("C", &[], 1, Accepts);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn each_library_has_its_options() {
+    let library = |name: &str, value: &str| {
+        format!("[[lean_lib]]\nname = \"{name}\"\nglobs = [\"{name}.+\"]\nleanOptions = {{ autoImplicit = {value} }}\n")
+    };
+    let both = |p: &str, q: &str| format!("name = \"p\"\n{}{}", library("P", p), library("Q", q));
+    let any = "theorem any (x : α) : x = x := rfl\n";
+    let twins = Twins::new(
+        "options",
+        &[
+            ("lakefile.toml", &both("true", "false")),
+            ("Q/D.lean", "def d : Nat := 1\n"),
+            ("B", any),
+            ("C", "import P.B\nimport Q.D\ntheorem c : d = 1 := any 1\n"),
+        ],
+    );
+    twins.build("P");
+    twins.expect("C", &[], 0, Agrees);
+    // The other library doesn't have the option.
+    twins.edit(&[("Q/D.lean", &format!("def d : Nat := 1\n{}", any.replace("any", "other")))]);
+    twins.expect("C", &[], 1, Agrees);
+    twins.edit(&[("lakefile.toml", &both("true", "true"))]);
+    twins.expect("C", &[], 0, Agrees);
+    // An import was compiled with an option that isn't there anymore.
+    twins.edit(&[("lakefile.toml", &both("false", "true"))]);
+    twins.expect("C", &[], 1, Agrees);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn packages_in_other_folders_can_be_edited() {
+    let twins = Twins::new(
+        "package",
+        &[
+            (
+                "lakefile.toml",
+                &format!("name = \"p\"\n[[require]]\nname = \"dep\"\npath = \"dep\"\n{}", &LIBRARY[11..]),
+            ),
+            ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n"),
+            ("dep/Dep.lean", "import Dep.Basic\n"),
+            ("dep/Dep/Basic.lean", "def value : Nat := 1\n"),
+            ("C", "import Dep\ntheorem c : value = 1 := rfl\n"),
+        ],
+    );
+    for folder in &twins.folders {
+        assert!(Command::new("lake").arg("update").current_dir(folder).output().unwrap().status.success());
+    }
+    twins.build("P");
+    twins.expect("C", &[], 0, Agrees);
+    twins.edit(&[("dep/Dep/Basic.lean", "def value : Nat := 2\n")]);
+    twins.expect("C", &[], 1, Agrees);
+    assert!(twins.lake(&twins.folders[0], "Dep"));
+    twins.expect("C", &[], 1, Agrees);
+    twins.edit(&[("dep/Dep/Basic.lean", "def value : Nat := 1\n")]);
+    twins.expect("C", &[], 0, Agrees);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn reused_proofs_are_counted_and_have_to_fit() {
+    let macros =
+        |proof: &str| format!("theorem foo : 1 = 1 := rfl\nmacro \"myt\" : tactic => `(tactic| exact {proof})\n");
+    let first = [("A", &macros("foo") as &str), ("C", "import P.A\ntheorem c : 1 = 1 := by myt\n")];
+    let twins = after_change("text", &first, &[("A", &macros("(rfl : 1 = 2)"))], 0, RejectsText);
+    twins.expect("C", &["--fresh"], 1, Agrees);
+    // What the earlier proof uses says something else, but the text finds another proof.
+    let first = [
+        ("A", "def a : Nat := 1\ntheorem foo : a = 1 := rfl\n"),
+        ("B", "import P.A\ndef b : Nat := 1\n"),
+        ("C", "import P.B\ntheorem c : a = 1 := by have h := foo; simp_all\n"),
+    ];
+    let twins = Twins::new("misfit", &first);
+    twins.build("P");
+    twins.expect("C", &[], 0, Agrees);
+    twins.edit(&[("A", "def a : Nat := 1\ntheorem foo : a + 0 = 1 ∧ True := by decide\n")]);
+    twins.build("P.A");
+    twins.expect("C", &[], 0, Agrees);
+    // The name of a theorem comes from a command that makes more than that.
+    let command = "macro \"mk \" n:ident v:ident : command => `(theorem $n : 1 = 1 := rfl\nmacro \"myt\" : tactic => `(tactic| exact $v))\n";
+    let text = |proof: &str| {
+        format!(
+            "theorem good : 1 = 1 := rfl\ntheorem bad : 2 = 2 := rfl\nset_option hygiene false in\n{command}mk foo {proof}\n\
+             theorem c : 1 = 1 := by myt\n"
+        )
+    };
+    after_change("command", &[("C", &text("good"))], &[("C", &text("bad"))], 1, Agrees);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn other_files_that_a_text_reads() {
+    let twins = Twins::new(
+        "read",
+        &[("P/x.txt", "1"), ("C", "def s := include_str \"x.txt\"\ntheorem c : s = \"1\" := rfl\n")],
+    );
+    twins.expect("C", &[], 0, Agrees);
+    twins.edit(&[("D", "import P.C\ntheorem d : s = \"1\" := c\n"), ("P/x.txt", "2")]);
+    // Lake doesn't look at such files, and thinks that its own build is still good.
+    for file in ["C", "D"] {
+        assert_eq!(twins.check(&[&format!("P/{file}.lean")]).0, 1, "{file}");
+    }
+    twins.edit(&[("P/x.txt", "1")]);
+    assert_eq!(twins.check(&["P/D.lean"]).0, 0);
+}

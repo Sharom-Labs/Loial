@@ -195,3 +195,51 @@ fn chosen_files_and_changes_since_a_commit() {
     project.write_module("New", "module\n\nimport Small.Bose\n");
     assert_eq!(project.loial(&["Small/New.lean"]).0, 2);
 }
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn what_isnt_proved_is_reported_each_time() {
+    let project = Project::new("unproved");
+    let unproved = |answer: &Value| answer["unproved"].as_array().unwrap().len();
+    let texts = [
+        "theorem open_end : 1 = 2 := sorry\n",
+        "example : 1 = 2 := sorry\n",
+        "set_option warn.sorry false\nexample : 1 = 2 := sorry\n",
+        "axiom wish : 1 = 2\n",
+    ];
+    for text in texts {
+        project.write_module("Base", &format!("{BASE}\n{text}"));
+        // Lake accepts all of these.
+        assert!(project.run("lake", &["build", "Small.Base"]).status.success());
+        for _ in 0..2 {
+            let (code, answer) = project.loial(&[]);
+            assert_eq!((code, unproved(&answer)), (1, 1), "{text}");
+            assert_eq!(answer["unfinished"].as_array().unwrap().len(), 0, "{text}");
+        }
+        assert!(project.lake_agrees());
+    }
+    project.write("loial.json", "{\"axioms\": [\"Small.wi*\", \"wish\"]}");
+    assert_eq!(project.loial(&[]).0, 0);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn other_files_and_replayed_proofs_count() {
+    let project = Project::new("read");
+    project.write("Small/x.txt", "1");
+    let text = "def s := include_str \"x.txt\"\ntheorem same : s = \"1\" := by decide\n";
+    project.write_module("Old", text);
+    assert_eq!(project.loial(&[]).0, 0);
+    assert_eq!(project.loial(&[]).1["built"], 0);
+    project.write("Small/x.txt", "2");
+    assert_eq!(project.loial(&[]).0, 1);
+    project.write("Small/x.txt", "1");
+    assert_eq!(project.loial(&[]).0, 0);
+    // The second build of a changed file replays its proofs, and `--fresh` runs them.
+    project.write_module("Leaf", &format!("{LEAF}\ntheorem more : 1 = 1 := rfl\n"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"]), (0, &1.into()));
+    assert!(answer["replayed"].as_u64().unwrap() > 0, "{answer}");
+    assert_eq!(project.loial(&["--fresh"]).1["built"], 1);
+    assert_eq!(project.loial(&["--fresh"]).1["built"], 0);
+}

@@ -46,12 +46,11 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         "changed": report.changed,
         "added": report.added,
         "removed": report.removed,
-        "assumed": report.assumed,
+        "untested": report.untested,
         "importers": {
             "checked": report.importers_checked,
             "failed": report.importers_failed,
             "open": report.importers_open,
-            "silent_changes": report.silent_changes,
         },
     })
 }
@@ -113,6 +112,10 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
         (0, _) => {
             parts.push(plural(number(&report["declarations"]), "declaration"));
             parts.push(format!("{} reused, {} anew", number(&report["reused"]), number(&report["anew"])));
+            if number(&report["untested"]) > 0 {
+                let proofs = plural(number(&report["untested"]), "proof");
+                parts.push(format!("{proofs} from earlier versions, checked by the kernel (--fresh runs their texts)"));
+            }
         }
         (_, 0) => {}
         (_, errors) => parts.push(plural(errors as u64, "error")),
@@ -132,17 +135,8 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
         parts.push(format!("{} checked that import it", plural(number(&importers["checked"]), "file")));
     }
     if number(&importers["open"]) > 0 {
-        let files = plural(number(&importers["open"]), "file");
-        parts.push(format!("not checked: {files} that import it, but don't name a changed declaration"));
-        let silent = &importers["silent_changes"];
-        if silent.as_array().is_some_and(|changes| !changes.is_empty()) {
-            // `simp` lemmas, instances, and the like. Their names are those of Lean's environment extensions.
-            parts.push(format!("without a name in the text, this could matter to them: {}", short_list(silent, style)));
-        }
-    }
-    if report["assumed"].as_array().is_some_and(|assumed| !assumed.is_empty()) {
-        let files = short_list(&report["assumed"], style);
-        parts.push(format!("imports taken from an older build, since they don't name what has changed: {files}"));
+        let files = plural(number(&importers["open"]), "importer");
+        parts.push(format!("not checked: {files} that could see a change (--importers checks them)"));
     }
     let warnings = count("warning");
     if warnings > 0 && !style.full {

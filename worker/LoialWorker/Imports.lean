@@ -12,6 +12,9 @@ import Lean.Compiler.InitAttr
 import Lean.Compiler.ModPkgExt
 import all Lean.Util.CollectAxioms
 import all Lean.ExtraModUses
+import Lean.Parser.Extension
+import Lean.Elab.Tactic.Basic
+import Lean.Elab.Command
 
 /-!
 # States after imports, without reading a file twice
@@ -61,6 +64,8 @@ private structure ModuleFacts where
   print : Fingerprint
   /-- Whether any part of it has initializers. -/
   initializes : Bool
+  /-- Whether it can change what a text means: it has syntax, macros, or elaborators. -/
+  definesSyntax : Bool
   deriving Inhabited
 
 public structure ReadModules where
@@ -73,11 +78,17 @@ public structure ReadModules where
   private facts : IO.Ref (Std.HashMap Name ModuleFacts)
   /-- For the current request. Modules that aren't listed are found by Lean's search path. -/
   private sources : IO.Ref (Std.HashMap Name ModuleSource)
+  /-- For modules that the driver knows, a hash of everything that they were made from. -/
+  private origins : IO.Ref (Std.HashMap Name String)
+
+public def ReadModules.addOrigins (modules : ReadModules) (origins : Array (String × String)) : BaseIO Unit :=
+  modules.origins.modify fun known => origins.foldl (init := known) fun known (name, origin) =>
+    known.insert name.toName origin
 
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
   return {
     artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
-    sources := ← IO.mkRef {} }
+    sources := ← IO.mkRef {}, origins := ← IO.mkRef {} }
 
 public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit := do
   -- A module can have another key now, or none.
@@ -118,6 +129,14 @@ private def ReadModules.get (modules : ReadModules) (name : Name) : IO ReadModul
   modules.byName.modify (·.insert name read)
   return read
 
+/-- The extensions that decide how a text is read and elaborated, apart from what its names mean. -/
+private def syntaxExtensions : List Name := [
+  Parser.parserExtension.ext.name, Elab.macroAttribute.ext.ext.name, Elab.Term.termElabAttribute.ext.ext.name,
+  Elab.Command.commandElabAttribute.ext.ext.name, Elab.Tactic.tacticElabAttribute.ext.ext.name]
+
+private def hasEntriesOf (extensions : List Name) (data : ModuleData) : Bool :=
+  data.entries.any fun (name, entries) => !entries.isEmpty && extensions.contains name
+
 private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO ModuleFacts := do
   let source := (← modules.sources.get)[name]?
   if let some known := (← modules.facts.get)[name]? then
@@ -128,7 +147,8 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
   let initializes := (read.parts ++ read.irParts).any (hasInitializers ·.1)
   let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size
   modules.ids.modify (·.insert (name, key) id)
-  let facts := { id, key, print := fingerprintText key, initializes }
+  let definesSyntax := (read.parts ++ read.irParts).any (hasEntriesOf syntaxExtensions ·.1)
+  let facts := { id, key, print := fingerprintText key, initializes, definesSyntax }
   modules.facts.modify (·.insert name facts)
   return facts
 
@@ -191,6 +211,19 @@ where
         moduleNameMap := s.moduleNameMap.insert i.module mod
         moduleNames := s.moduleNames.push i.module }
 
+/-- Every environment is built with these settings, as `lean` does it for a file that starts with `module`. -/
+public structure ImportSettings where
+  options : Options
+  isModule : Bool
+  trustLevel : UInt32 := 1024
+
+/-- Extensions can read the options when they process imports, so a state is good only for the same ones. -/
+private def ImportSettings.isSame (one other : ImportSettings) : Bool :=
+  one.isModule == other.isModule && one.trustLevel == other.trustLevel && toString one.options == toString other.options
+
+private def ImportSettings.level (settings : ImportSettings) : OLeanLevel :=
+  if settings.isModule then .exported else .private
+
 /-- An environment as it is after a file's imports, before its first command. -/
 public structure KeptState where
   public env : Environment
@@ -206,6 +239,7 @@ public structure KeptState where
   private places : Array Nat
   /-- The numbers of the modules in that order. -/
   private sorted : Array Nat
+  private settings : ImportSettings
 
 /-- Whether the module is among the imports. -/
 public def KeptState.sees (state : KeptState) (name : Name) : Bool :=
@@ -243,15 +277,6 @@ private def _root_.Lean.ImportedModule.canBecome (kept wanted : ImportedModule) 
   if !fits || (!sameCode && (← wanted.needsInitialization)) then
     return none
   return some (!sameCode || kept.isExported != wanted.isExported || kept.hasData != wanted.hasData)
-
-/-- Every environment is built with these settings, as `lean` does it for a file that starts with `module`. -/
-public structure ImportSettings where
-  options : Options
-  isModule : Bool
-  trustLevel : UInt32 := 1024
-
-private def ImportSettings.level (settings : ImportSettings) : OLeanLevel :=
-  if settings.isModule then .exported else .private
 
 /-- The modules that a file sees, and how. -/
 public structure WantedModules where
@@ -632,7 +657,7 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   let context := { env := unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
   return ({
     env := { env with importRealizationCtx? := some context }, modules, prints, places, sorted
-    keys := state.keys ++ missingFacts.map (·.key), ids := state.ids ++ missingFacts.map (·.id), views := modules.map viewOf }, ← steps.get)
+    keys := state.keys ++ missingFacts.map (·.key), ids := state.ids ++ missingFacts.map (·.id), views := modules.map viewOf, settings }, ← steps.get)
 
 /-- How the state for a file was made. -/
 public structure StateReport where
@@ -646,6 +671,8 @@ public structure StateReport where
   public extensionProblem : String := ""
   public resolveMilliseconds : Nat
   public buildMilliseconds : Nat
+  /-- What stands for the syntax, macros, and elaborators of the imports, if it was asked for. -/
+  public syntaxPrint : Fingerprint
 
 public def resolve (settings : ImportSettings) (modules : ReadModules) (imports : Array Import) :
     IO WantedModules := do
@@ -659,6 +686,27 @@ public def resolve (settings : ImportSettings) (modules : ReadModules) (imports 
   for { id, .. } in facts, position in 0...* do
     placeOfId := placeOfId.set! id (position + 1)
   return { modules := wanted, facts, views := wanted.map viewOf, placeOfId, positions, initializing }
+
+/--
+Stands for all syntax, macros, and elaborators that a file sees. What a macro does can depend on everything that its
+module was made from, so this takes the origins of whole modules, but only of those that have any syntax.
+-/
+private def ReadModules.syntaxPrint (modules : ReadModules) (wanted : WantedModules) : IO Fingerprint := do
+  let mut print := fingerprintText ""
+  for mod in wanted.modules, facts in wanted.facts do
+    if facts.definesSyntax then
+      let origin ← match (← modules.origins.get)[mod.module]? with
+        | some origin => pure origin
+        | none =>
+          let read ← modules.get mod.module
+          let mut content : UInt64 := 0
+          for (_, region) in read.parts ++ read.irParts do
+            content := mixHash content (hash (← IO.FS.readBinFile region.filePath))
+          let origin := toString content
+          modules.origins.modify (·.insert mod.module origin)
+          pure origin
+      print := print.mix (fingerprintText s!"{mod.module} {origin}")
+  return print
 
 /-- Why a file with these imports can't be checked in this process, if so. -/
 public def WantedModules.whyNotHere? (wanted : WantedModules) : IO (Option String) :=
@@ -742,7 +790,7 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (imports : 
   let inOrder := Array.range modules.size
   return {
     env, modules, prints, places := inOrder, sorted := inOrder
-    keys := facts.map (·.key), ids := facts.map (·.id), views := modules.map viewOf }
+    keys := facts.map (·.key), ids := facts.map (·.id), views := modules.map viewOf, settings }
 
 /-- Lean takes the permission to run initializers back after every import. -/
 private def importing (act : IO α) : IO α := do
@@ -754,7 +802,7 @@ Makes a state that shows exactly what a file imports, from the kept state that n
 text if the file can't be checked in this process.
 -/
 public def makeState (settings : ImportSettings) (modules : ReadModules) (kept : Array KeptState)
-    (imports : Array Import) : IO (String ⊕ KeptState × StateReport) := importing do
+    (imports : Array Import) (wantsSyntaxPrint : Bool := false) : IO (String ⊕ KeptState × StateReport) := importing do
   let start ← IO.monoMsNow
   let clock ← IO.mkRef (← IO.monoNanosNow)
   let lap (name : String) : IO Step := do
@@ -771,6 +819,8 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
   let mut best : Option Fit := none
   let mut problem := ""
   for state in kept do
+    unless state.settings.isSame settings do
+      continue
     match ← state.fits wanted with
     | .error reason => if problem.isEmpty then problem := reason
     | .ok fit => if best.all (fit.cost < ·.cost) then best := some fit
@@ -792,6 +842,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     | none => pure (← stateOf false settings imports wanted.modules wanted.facts, wanted.modules.size, 0)
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
+    syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted else pure default
     resolveMilliseconds := resolvedAt - start
     buildMilliseconds := (← IO.monoMsNow) - resolvedAt })
 

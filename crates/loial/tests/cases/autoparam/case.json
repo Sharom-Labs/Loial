@@ -1,0 +1,8 @@
+{
+ "about": "replay in an automatic argument of the statement",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

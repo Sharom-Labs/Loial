@@ -4,12 +4,14 @@
 //! with the longest chain of work behind them come first. Finished files are written where Lake wants them, with Lake's
 //! records, so a build can be stopped at any time, and Lake or the next build goes on from there.
 
+use crate::axioms::{KnownFindings, refusal, request_for};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
-use crate::interface::{Inputs, Interface, Outputs, PARTS, Record};
-use crate::lake::{hash_of_bytes, source_hash};
+use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
+use crate::lake::{hash_of_bytes, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
 use crate::plan::{Plan, in_parallel};
+use crate::project::Cache;
 use crate::recordings::{Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::usage::wait_with_usage;
@@ -21,6 +23,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
@@ -45,6 +48,8 @@ pub struct BuildRequest {
     /// Also build everything that imports the targets.
     pub importers: bool,
     pub recordings: Recorded,
+    /// Replay nothing, and build everything again that has replayed proofs.
+    pub fresh: bool,
     pub settings: Settings,
 }
 
@@ -65,6 +70,10 @@ pub struct Summary {
     pub finished_before: usize,
     pub built: usize,
     pub unfinished: Vec<Unfinished>,
+    /// Proofs that were replayed instead of searched.
+    pub replayed: u64,
+    /// Finished files that rest on `sorry` or additional axioms.
+    pub unproved: Vec<(PathBuf, String)>,
     /// Files that import something unfinished.
     pub waiting: Vec<String>,
     pub warnings: usize,
@@ -80,12 +89,48 @@ pub struct Summary {
 impl Summary {
     pub fn exit_code(&self) -> u8 {
         let is_rejected = |file: &Unfinished| file.reason.is_none();
-        match (self.unfinished.is_empty(), self.unfinished.iter().any(is_rejected)) {
-            (true, _) => 0,
-            (_, true) => 1,
-            _ => 2,
+        if !self.unproved.is_empty() || self.unfinished.iter().any(is_rejected) {
+            1
+        } else if self.unfinished.is_empty() {
+            0
+        } else {
+            2
         }
     }
+}
+
+/// What Loial knows about a file from its last build, besides Lake's record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Note {
+    /// `Inputs::hash` at that time. The rest is good only for this, except for the time.
+    inputs: u64,
+    milliseconds: u64,
+    /// How many proofs were replayed.
+    replayed: u64,
+    /// Other files that were read, with the hashes of their content.
+    files_read: Vec<(PathBuf, u64)>,
+}
+
+fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
+    let notes = notes.iter().map(|(module, note)| {
+        let files: Vec<Value> = note.files_read.iter().map(|(path, hash)| json!([path, hash])).collect();
+        (module.clone(), json!([note.inputs, note.milliseconds, note.replayed, files]))
+    });
+    Value::Object(notes.collect()).to_string()
+}
+
+fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
+    let file = |file: &Value| Some((PathBuf::from(file[0].as_str()?), file[1].as_u64()?));
+    let note = |note: &Value| {
+        Some(Note {
+            inputs: note[0].as_u64()?,
+            milliseconds: note[1].as_u64()?,
+            replayed: note[2].as_u64()?,
+            files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
+        })
+    };
+    let notes: Value = serde_json::from_str(text).ok()?;
+    notes.as_object()?.iter().map(|(module, value)| Some((module.clone(), note(value)?))).collect()
 }
 
 /// What files must have in common to be checked by the same worker.
@@ -115,7 +160,11 @@ struct Build<'request> {
     importers: Vec<Vec<usize>>,
     /// The time from the start of a file to the end of the longest chain that needs it.
     chains: Vec<u64>,
-    costs: BTreeMap<String, u64>,
+    notes: BTreeMap<String, Note>,
+    findings: KnownFindings,
+    /// The project's modules that have an interface, in the order in which they got it.
+    finished: Vec<usize>,
+    cache: Cache,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
@@ -145,12 +194,13 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
         say("waiting for another build of this project");
         at(lock.lock(), &lock_path)?;
     }
-    let workspace = Workspace::read(&request.root, &request.settings, say)?;
-    let targets = find_targets(&workspace, request)?;
+    let workspace = Arc::new(Workspace::read(&request.root, &request.settings, say)?);
+    let cache = Cache::default();
+    let targets = find_targets(&workspace, request, &cache)?;
     if targets.is_empty() {
         return Ok(Summary { elapsed: start.elapsed(), ..Summary::default() });
     }
-    let plan = Plan::read(workspace, &targets, request.settings.jobs.count())?;
+    let plan = Plan::read(workspace, &targets, &cache, request.settings.jobs.count())?;
     let log_path = folder.join("log.jsonl");
     let log = at(File::create(&log_path), &log_path)?;
     let count = plan.modules.len();
@@ -160,15 +210,18 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
             importers[*import].push(number);
         }
     }
-    let costs = std::fs::read_to_string(folder.join("costs.json")).ok();
-    let costs: BTreeMap<String, u64> = costs.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    let notes = std::fs::read_to_string(folder.join("files.json")).ok();
+    let notes: BTreeMap<String, Note> = notes.and_then(|text| notes_from_json(&text)).unwrap_or_default();
     let mut build = Build {
         request,
         interfaces: vec![None; count],
         open_imports: Vec::new(),
         importers,
         chains: Vec::new(),
-        costs,
+        notes,
+        findings: KnownFindings::read(folder.join("axioms.json")),
+        finished: Vec::new(),
+        cache,
         ready: Vec::new(),
         refused: HashSet::new(),
         turns: HashMap::new(),
@@ -183,10 +236,11 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
     let _ = std::fs::remove_file(build.folder.join("worker.log"));
     build.find_finished()?;
     let result = build.run();
-    let costs_path = build.folder.join("costs.json");
-    at(std::fs::write(&costs_path, json!(build.costs).to_string()), &costs_path)?;
+    let notes_path = build.folder.join("files.json");
+    at(std::fs::write(&notes_path, notes_to_json(&build.notes)), &notes_path)?;
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
     result?;
+    build.look_for_axioms()?;
     build.summary.elapsed = start.elapsed();
     let named: HashSet<&String> = build.summary.unfinished.iter().map(|file| &file.module).collect();
     let is_waiting =
@@ -195,7 +249,7 @@ pub fn build(request: &BuildRequest, say: &(dyn Fn(&str) + Sync)) -> Result<Summ
     Ok(build.summary)
 }
 
-fn find_targets(workspace: &Workspace, request: &BuildRequest) -> Result<Vec<String>, String> {
+fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) -> Result<Vec<String>, String> {
     let root = &request.root;
     let mut targets = match &request.targets {
         Targets::Default => workspace.default_modules()?,
@@ -224,7 +278,7 @@ fn find_targets(workspace: &Workspace, request: &BuildRequest) -> Result<Vec<Str
         }
     };
     if request.importers && !targets.is_empty() {
-        let plan = Plan::read_own(workspace, request.settings.jobs.count())?;
+        let plan = Plan::read_own(workspace, cache, request.settings.jobs.count())?;
         targets = plan.with_importers(targets);
     }
     Ok(targets)
@@ -253,11 +307,9 @@ impl Build<'_> {
     /// Reads all records, and finds out what is left to do.
     fn find_finished(&mut self) -> Result<(), String> {
         let modules: Vec<usize> = (0..self.plan.modules.len()).collect();
-        let plan = &self.plan;
-        let records = in_parallel(&modules, self.request.settings.jobs.count(), |&module| {
-            let record = plan.record(module)?;
-            plan.locate(module, &record).is_some().then_some(record)
-        });
+        let jobs = self.request.settings.jobs.count();
+        // This reads the records, and later steps find them in memory.
+        let records = in_parallel(&modules, jobs, |&module| self.find_record(module));
         let (mut missing, mut stale) = (Vec::new(), Vec::new());
         for (module, record) in records.into_iter().enumerate() {
             let is_own = self.plan.is_own(module);
@@ -266,12 +318,15 @@ impl Build<'_> {
             // Lake hashes what such a library needs besides Lean files, which only Lake knows.
             let is_known = !self.plan.library(module).has_targets;
             match (inputs, record) {
-                (Some(inputs), Some(record)) if inputs.hash == record.inputs || (!is_own && !is_known) => {
+                (Some(inputs), Some(record))
+                    if (is_own && self.is_finished(module, &inputs, &record))
+                        || (!is_own && (inputs.hash == record.inputs || !is_known)) =>
+                {
                     if is_own && !self.make_local(module, &record)? {
                         continue;
                     }
                     self.summary.finished_before += usize::from(is_own);
-                    self.interfaces[module] = Some(inputs.interface(record.outputs.parts));
+                    self.set_interface(module, inputs.interface(record.outputs.parts.clone()));
                 }
                 (_, record) if !is_own => {
                     let list = if record.is_some() { &mut stale } else { &mut missing };
@@ -283,16 +338,9 @@ impl Build<'_> {
         // Only the first ones: others can be missing or out of date because of these.
         for (modules, problem) in [(missing, "has no compiled files"), (stale, "was compiled from something else")] {
             if let Some(&first) = modules.first() {
-                let package = &self.plan.package(first).name;
-                let command = if self.plan.workspace.packages.iter().any(|package| package.name == "mathlib") {
-                    "`lake exe cache get`, and then `lake build` for packages that aren't in that cache".to_string()
-                } else {
-                    format!("`lake build @{package}`")
-                };
                 let others = modules.len() - 1;
                 let others = if others == 0 { String::new() } else { format!(" ({others} more)") };
-                let name = self.name(first);
-                return Err(format!("{name} from the package {package} {problem}{others}. Get them with {command}."));
+                return Err(self.plan.package_problem(first, &format!("{problem}{others}")));
             }
         }
         for module in &self.plan.modules {
@@ -309,17 +357,41 @@ impl Build<'_> {
         Ok(())
     }
 
+    fn find_record(&self, module: usize) -> Option<Arc<Record>> {
+        let record = self.plan.record(module, None, &self.cache)?;
+        self.plan.locate(module, None, &record).is_some().then_some(record)
+    }
+
+    /// Whether the compiled files of a module say what its text says today.
+    fn is_finished(&self, module: usize, inputs: &Inputs, record: &Record) -> bool {
+        let note = self.notes.get(self.name(module)).filter(|note| note.inputs == record.inputs);
+        let is_known = match note {
+            Some(note) => are_current(&note.files_read) && !(self.request.fresh && note.replayed > 0),
+            None => self.plan.is_open(module),
+        };
+        inputs.hash == record.inputs && is_known
+    }
+
+    fn set_interface(&mut self, module: usize, interface: Interface) {
+        self.interfaces[module] = Some(interface);
+        if self.plan.is_own(module) {
+            self.finished.push(module);
+        }
+    }
+
     fn find_chains(&mut self) {
         let modules = &self.plan.modules;
-        let known = modules.iter().filter_map(|module| Some((self.costs.get(&module.name)?, module.bytes)));
+        let known =
+            modules.iter().filter_map(|module| Some((self.notes.get(&module.name)?.milliseconds, module.source.bytes)));
         let (milliseconds, bytes) = known.fold((0, 0), |(all, size), (cost, bytes)| (all + cost, size + bytes));
         let (milliseconds, bytes) = if bytes < 100_000 { (GUESS, 1024) } else { (milliseconds, bytes) };
         self.chains = vec![0; modules.len()];
         for (number, module) in modules.iter().enumerate().rev() {
             if self.interfaces[number].is_none() {
-                let guess = module.bytes * milliseconds / bytes;
+                let guess = module.source.bytes * milliseconds / bytes;
                 let after = self.importers[number].iter().map(|&importer| self.chains[importer]).max();
-                self.chains[number] = self.costs.get(&module.name).copied().unwrap_or(guess) + after.unwrap_or(0);
+                self.chains[number] =
+                    self.notes.get(&module.name).map_or(guess, |note| note.milliseconds) + after.unwrap_or(0);
             }
         }
     }
@@ -335,9 +407,12 @@ impl Build<'_> {
         files.push((compiled.with_extension("ilean"), record.outputs.ilean, "ilean"));
         files.push((self.plan.code_path(module), record.outputs.c, "c"));
         for (path, hash, extension) in files {
-            if path.is_file() {
+            let is_this =
+                std::fs::read_to_string(hash_path(&path)).is_ok_and(|text| text.trim() == format!("{hash:016x}"));
+            if path.is_file() && is_this {
                 continue;
             }
+            let _ = std::fs::remove_file(&path);
             let cached = self.plan.workspace.artifacts.join(format!("{hash:016x}.{extension}"));
             if !cached.is_file() {
                 return Ok(false);
@@ -349,28 +424,9 @@ impl Build<'_> {
         Ok(true)
     }
 
-    /// Why Loial can't build a module that Lake can build.
-    fn only_lake(&self, module: usize) -> Option<String> {
-        let own = self.plan.library(module);
-        let mut open = vec![module];
-        let mut seen = HashSet::from([module]);
-        while let Some(module) = open.pop() {
-            let library = self.plan.library(module);
-            // Libraries of packages are linked only if they are precompiled.
-            if library.is_precompiled {
-                return Some(format!("{} is loaded as machine code", library.name));
-            }
-            open.extend(self.plan.modules[module].imports.iter().flatten().filter(|import| seen.insert(**import)));
-        }
-        if own.has_targets {
-            return Some(format!("{} needs targets that aren't Lean files", own.name));
-        }
-        (own.platform_independent == Some(false)).then(|| format!("{} depends on the platform", own.name))
-    }
-
     /// All imports of a module are finished now. It can be up to date, although an import was built again.
     fn add_ready(&mut self, module: usize) {
-        if let Some(reason) = self.only_lake(module) {
+        if let Some(reason) = self.plan.only_lake(module) {
             let reason = format!("{reason}, which only Lake can build: `lake build {}`", self.name(module));
             self.fail(module, Some(reason), Vec::new());
             return;
@@ -386,20 +442,20 @@ impl Build<'_> {
     fn finish(&mut self, module: usize, interface: Interface) -> Result<(), String> {
         let mut open = vec![(module, interface)];
         while let Some((module, interface)) = open.pop() {
-            self.interfaces[module] = Some(interface);
+            self.set_interface(module, interface);
             for importer in self.importers[module].clone() {
                 self.open_imports[importer] -= 1;
                 if self.open_imports[importer] > 0 {
                     continue;
                 }
                 let inputs = self.plan.inputs(importer, &self.interfaces);
-                let record = self.plan.record(importer).filter(|record| self.plan.locate(importer, record).is_some());
+                let record = self.find_record(importer);
                 match (inputs, record) {
                     (Some(inputs), Some(record))
-                        if inputs.hash == record.inputs && self.make_local(importer, &record)? =>
+                        if self.is_finished(importer, &inputs, &record) && self.make_local(importer, &record)? =>
                     {
                         self.summary.finished_before += 1;
-                        open.push((importer, inputs.interface(record.outputs.parts)));
+                        open.push((importer, inputs.interface(record.outputs.parts.clone())));
                     }
                     _ => self.add_ready(importer),
                 }
@@ -409,7 +465,7 @@ impl Build<'_> {
     }
 
     fn fail(&mut self, module: usize, reason: Option<String>, messages: Vec<Value>) {
-        let file = self.plan.modules[module].source.clone();
+        let file = self.plan.modules[module].source.path.clone();
         let module = self.name(module).to_string();
         self.summary.unfinished.push(Unfinished { module, file, reason, messages });
     }
@@ -419,7 +475,7 @@ impl Build<'_> {
         let options: serde_json::Map<String, Value> =
             library.options.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect();
         Kind {
-            is_module: self.plan.modules[module].header.is_module,
+            is_module: self.plan.modules[module].source.header.is_module,
             options: Value::from(options).to_string(),
             arguments: [&library.weak_arguments[..], &library.arguments[..]].concat(),
         }
@@ -474,7 +530,7 @@ impl Build<'_> {
     fn artifacts(&self) -> Value {
         let modules: Vec<usize> = (0..self.plan.modules.len()).filter(|&module| !self.plan.is_own(module)).collect();
         let files = in_parallel(&modules, self.request.settings.jobs.count(), |&module| {
-            let paths = self.plan.locate(module, &self.plan.record(module)?)?;
+            let paths = self.plan.locate(module, None, self.plan.record(module, None, &self.cache)?.as_ref())?;
             let (data, code) = paths.split_at(paths.len().min(3));
             Some((self.name(module).to_string(), json!([data, code])))
         });
@@ -516,6 +572,7 @@ impl Build<'_> {
             "isModule": kind.is_module,
             "recordsProofs": self.request.recordings == Recorded::Proofs,
             "files": lists,
+            "origins": self.origins(&(0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect::<Vec<_>>()),
         });
         let answer = worker.ask(&request, LOAD_LIMIT)?;
         let version = answer.value["leanVersion"].as_str().unwrap_or("unknown");
@@ -540,6 +597,15 @@ impl Build<'_> {
             "turns": counts,
         }))?;
         Ok(worker)
+    }
+
+    /// For each module, the hash of everything that it was made from.
+    fn origins(&self, modules: &[usize]) -> Value {
+        let origin = |&module: &usize| {
+            let record = self.plan.record(module, None, &self.cache)?;
+            Some(json!([self.name(module), format!("{:016x}", record.inputs)]))
+        };
+        modules.iter().filter_map(origin).collect()
     }
 
     /// Lets the worker make states from which many files of a turn can start.
@@ -580,14 +646,14 @@ impl Build<'_> {
         while let Some((module, sees_all, is_meta)) = open.pop() {
             let module = &self.plan.modules[module];
             let mut next = Vec::new();
-            for (import, number) in module.header.imports.iter().zip(&module.imports) {
+            for (import, number) in module.source.header.imports.iter().zip(&module.imports) {
                 if !sees_all && !import.is_exported {
                     continue;
                 }
                 let is_meta = is_meta || import.is_meta;
                 match number.filter(|&number| self.plan.is_own(number)) {
                     Some(number) => {
-                        let sees_all = !module.header.is_module;
+                        let sees_all = !module.source.header.is_module;
                         if seen.insert((number, sees_all, is_meta), ()).is_none() {
                             next.push((number, sees_all, is_meta));
                         }
@@ -613,6 +679,7 @@ impl Build<'_> {
         let mut refused = Vec::new();
         let (mut answers, mut is_full) = (0, false);
         let mut turn = None;
+        let mut told = 0;
         let result = loop {
             if running.is_empty()
                 && !is_full
@@ -631,7 +698,9 @@ impl Build<'_> {
                 && let Some(place) = self.best_ready(self.is_for(&kind, turn))
             {
                 let module = self.ready.swap_remove(place);
-                let (check, request) = self.start_check(&kind, module, None)?;
+                let (check, mut request) = self.start_check(&kind, module, None)?;
+                request["origins"] = self.origins(&self.finished[told..]);
+                told = self.finished.len();
                 running.push(check);
                 if let Err(problem) = worker.send(&request) {
                     broken = Some(problem);
@@ -722,12 +791,12 @@ impl Build<'_> {
     ) -> Result<(Running, Value), String> {
         // Without a readable file, everything is searched.
         let read = || RecordingFile::read(&self.recording_path(module)).map(|file| file.recordings).unwrap_or_default();
-        let known = known.unwrap_or_else(read);
+        let known = known.unwrap_or_else(|| if self.request.fresh { Vec::new() } else { read() });
         let new = self.new_folder(module)?;
         let request = json!({
             "command": "check",
             "id": module,
-            "source": self.plan.modules[module].source,
+            "source": self.plan.modules[module].source.path,
             "setup": self.setup(kind, Some(module), json!({})),
             "olean": new.join("M.olean"),
             "ilean": new.join("M.ilean"),
@@ -749,10 +818,19 @@ impl Build<'_> {
         entry["milliseconds"] = milliseconds.into();
         self.write_log(&entry)?;
         let messages = details["messages"].as_array().cloned().unwrap_or_default();
+        let files = details["filesRead"].as_array().into_iter().flatten();
+        let files = files.map(|file| Some((PathBuf::from(file[0].as_str()?), file[1].as_str()?.parse().ok()?)));
+        let note = Note {
+            inputs: inputs.hash,
+            milliseconds,
+            replayed: details["replayed"].as_u64().unwrap_or(0),
+            files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
+        };
         if !self.take_files(module, inputs, details["ok"] == true, messages)? {
             return Ok(());
         }
-        self.costs.insert(self.name(module).to_string(), milliseconds);
+        self.summary.replayed += note.replayed;
+        self.notes.insert(self.name(module).to_string(), note);
         let path = self.recording_path(module);
         let recordings = recordings_from_answer(&details["recordings"], known)?;
         if recordings.is_empty() {
@@ -773,11 +851,12 @@ impl Build<'_> {
     ) -> Result<bool, String> {
         let new = self.new_folder(module)?;
         let source = &self.plan.modules[module];
-        if std::fs::read_to_string(&source.source).ok().map(|text| source_hash(&text)) != Some(source.hash) {
+        if std::fs::read_to_string(&source.source.path).ok().map(|text| source_hash(&text)) != Some(source.source.hash)
+        {
             self.fail(module, Some("the file has changed during the build".into()), Vec::new());
             return Ok(false);
         }
-        let extensions = if source.header.is_module { &PARTS[..] } else { &PARTS[..1] };
+        let extensions = if source.source.header.is_module { &PARTS[..] } else { &PARTS[..1] };
         let is_written = extensions.iter().chain(&["ilean", "c"]).all(|part| new.join(format!("M.{part}")).is_file());
         if !is_accepted || !is_written {
             let is_error = |message: &Value| message["severity"] == "error";
@@ -806,8 +885,13 @@ impl Build<'_> {
         let ilean = place("ilean", self.plan.compiled_path(module, "ilean"))?;
         let c = place("c", self.plan.code_path(module))?;
         let outputs = Outputs { parts, ilean, c };
-        let file = source.source.strip_prefix(&self.plan.package(module).folder).unwrap_or(&source.source);
-        let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, file)).collect();
+        let file = source
+            .source
+            .path
+            .strip_prefix(&self.plan.package(module).folder)
+            .unwrap_or(&source.source.path)
+            .to_path_buf();
+        let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, &file)).collect();
         let text = Record::to_json(&inputs, &outputs, &log).to_string();
         let unfinished = new.join("M.trace");
         at(std::fs::write(&unfinished, text), &unfinished)?;
@@ -817,6 +901,55 @@ impl Build<'_> {
         self.finish(module, inputs.interface(outputs.parts))?;
         self.say_progress();
         Ok(true)
+    }
+
+    /// Looks at all finished files of the project, whoever has built them.
+    fn look_for_axioms(&mut self) -> Result<(), String> {
+        let mut files = Vec::new();
+        let mut open = Vec::new();
+        for &module in &self.finished {
+            let record = self.plan.record(module, None, &self.cache);
+            let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
+            if self.findings.get(&record.outputs.parts).is_none() {
+                let paths = self.plan.locate(module, None, &record);
+                let paths = paths.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
+                open.push(record.outputs.parts.clone());
+                files.push(paths.into_iter().take(3).collect::<Vec<_>>());
+            }
+        }
+        if !open.is_empty() {
+            let settings = &self.request.settings;
+            let jobs = settings.jobs.count();
+            let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
+            self.set_environment(&mut command, jobs);
+            let mut worker = Worker::start(command)?;
+            let kind = Kind { is_module: true, options: "{}".into(), arguments: Vec::new() };
+            let setup = self.setup(&kind, None, json!({}));
+            worker.ask(&json!({"command": "load", "setup": setup, "isModule": true, "files": []}), LOAD_LIMIT)?;
+            for (open, files) in open.chunks(SAMPLE).zip(files.chunks(SAMPLE)) {
+                let answer = worker.ask(&request_for(files, jobs), LOAD_LIMIT)?;
+                let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
+                if found.len() != open.len() {
+                    return Err("the worker's answer about axioms is incomplete".into());
+                }
+                for (parts, found) in open.iter().zip(found) {
+                    self.findings.add(parts, found);
+                }
+            }
+            self.summary.processor_time += worker.stop().processor_time;
+            self.findings.write();
+        }
+        for module in self.finished.clone() {
+            let Some(record) = self.plan.record(module, None, &self.cache) else { continue };
+            let findings = self.findings.get(&record.outputs.parts).unwrap_or_default();
+            let reason = refusal(&findings, &self.request.settings.axioms);
+            let unnamed = || record.has_sorry.then(|| "`sorry` in a command without a name".to_string());
+            if let Some(reason) = reason.or_else(unnamed) {
+                let file = self.plan.modules[module].source.path.clone();
+                self.summary.unproved.push((file, reason));
+            }
+        }
+        Ok(())
     }
 
     /// Checks files with one `lean` process for each, as Lake does it.
@@ -835,7 +968,12 @@ impl Build<'_> {
             self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
             self.write_log(&json!({"step": "lean", "module": self.name(module), "ok": is_accepted}))?;
             let inputs = self.inputs(module)?;
-            self.take_files(module, inputs, is_accepted, messages)?;
+            let name = self.name(module).to_string();
+            let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);
+            let note = Note { inputs: inputs.hash, milliseconds, ..Note::default() };
+            if self.take_files(module, inputs, is_accepted, messages)? {
+                self.notes.insert(name, note);
+            }
         }
         Ok(())
     }
@@ -853,7 +991,7 @@ impl Build<'_> {
         let output_path = new.join("M.messages");
         let output = at(File::create(&output_path), &output_path)?;
         let mut command = self.request.settings.command(&self.plan.workspace.system_root.join("bin/lean"));
-        command.args(&kind.arguments).arg(&self.plan.modules[module].source);
+        command.args(&kind.arguments).arg(&self.plan.modules[module].source.path);
         for (flag, extension) in [("-o", "olean"), ("-i", "ilean"), ("-c", "c")] {
             command.arg(flag).arg(new.join(format!("M.{extension}")));
         }
@@ -875,9 +1013,12 @@ fn create_parent(path: &Path) -> Result<(), String> {
 
 /// Lake reads the hash of a file from here.
 fn write_hash(path: &Path, hash: u64) -> Result<(), String> {
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(".hash");
-    at(std::fs::write(&beside, format!("{hash:016x}")), Path::new(&beside))
+    let beside = hash_path(path);
+    at(std::fs::write(&beside, format!("{hash:016x}")), &beside)
+}
+
+fn are_current(files: &[(PathBuf, u64)]) -> bool {
+    files.iter().all(|(path, hash)| std::fs::read(path).is_ok_and(|bytes| string_hash(&bytes) == *hash))
 }
 
 /// A message as Lake keeps it.

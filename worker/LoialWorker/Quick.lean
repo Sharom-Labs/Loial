@@ -15,8 +15,8 @@ import all Lean.Util.CollectAxioms
 /-!
 # Checking a file while it is being edited
 
-Nothing is written for later use. The result is kept in memory in the form in which importers would see it, so that
-the files that depend on this one can be checked next.
+The result is written in the form in which importers see it, but not to the place where Lake wants it: proofs can have
+been reused. So the files that depend on this one can be checked next.
 -/
 
 namespace Loial
@@ -27,21 +27,37 @@ public structure QuickRequest where
   public file : String
   public text : String
   public package : Option PkgId
+  /-- The project's options for the file, and arguments such as `-Dname=value`. -/
+  public options : LeanOptions
+  public arguments : Array String
   /-- The modules of the project that the file sees, with where they come from. -/
   public sources : Array (String × ModuleSource)
   /-- The version that the project was built with. The answer says what is different from it. -/
   public compiled : Option ModuleSource
   /-- What `compiled` was made from, if known. Then its proofs can be reused. -/
   public compiledText : Option String
-  /-- Declarations of other files that say something else than when `compiled` was made. -/
+  /-- Declarations of other files that say something else than in their last build. -/
   public changed : Array String
   /-- Reuse nothing. -/
   public fresh : Bool
+  /-- Theorems whose earlier proofs don't fit anymore. -/
+  public distrusted : Array String
   /-- For each command. -/
   public limitMilliseconds : Nat
-  /-- Where to write what importers would see. The driver compares it with the compiled file, and removes it. -/
-  public interface : System.FilePath
+  /-- The key that the result gets, and where its `.olean` file is written. -/
+  public key : String
+  public olean : System.FilePath
   deriving FromJson
+
+/-- `-Dname=value`, as on Lean's command line. Options that libraries define are read again after the import. -/
+public def addOption (options : Options) (argument : String) : IO Options := do
+  let some setting := argument.dropPrefix? "-D" | throw <| IO.userError s!"unknown argument {argument}"
+  let name :: value := setting.copy.splitOn "=" | throw <| IO.userError s!"unknown argument {argument}"
+  let value := "=".intercalate value
+  let some declaration := (← getOptionDecls).find? name.toName
+    -- Lean does the same: `reparseOptions` checks these when their definitions are there.
+    | return options.set name.toName value
+  Language.Lean.setOption options declaration name.toName value
 
 /-- The driver can ask to stop a check while it runs. -/
 public initialize stopRequested : IO.Ref Bool ← IO.mkRef false
@@ -61,8 +77,18 @@ private def allCommands (first : Language.Lean.CommandParsedSnapshot) : Array US
     current := command.nextCmdSnap?.map (·.get)
   return addresses
 
+private structure Finished where
+  errors : Nat := 0
+  last : Language.Lean.CommandParsedSnapshot
+  withMessages : Array String := #[]
+  /-- Theorems whose proofs were taken from an earlier version, and those of them that have errors now. -/
+  untested : Array String := #[]
+  misfits : Array String := #[]
+  /-- Lines of commands without a name, such as examples, that rest on `sorry`. -/
+  unproved : Array Nat := #[]
+
 private inductive Outcome where
-  | finished (errors : Nat) (last : Language.Lean.CommandParsedSnapshot) (withMessages : Array String)
+  | finished (result : Finished)
   /-- Some commands have no result, so nothing can be said about the file. -/
   | stopped
 
@@ -82,10 +108,9 @@ Lean gives no message for a command that is stopped. So once a command has run o
 and its results aren't used.
 -/
 private def reportCommands (input : Parser.InputContext) (first : Language.Lean.CommandParsedSnapshot)
-    (old : Std.HashSet USize) (start limit : Nat) : IO Outcome := do
+    (old : Std.HashSet USize) (untested : Array String) (start limit : Nat) : IO Outcome := do
   let since (time : Nat) : IO Nat := return ((← IO.monoNanosNow) - time) / 1000000
-  let mut errors := 0
-  let mut withMessages := #[]
+  let mut result : Finished := { last := first }
   let mut command := first
   repeat
     let began ← IO.monoNanosNow
@@ -112,17 +137,23 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
       for message in snapshot.diagnostics.msgLog.unreported do
         if message.severity matches .error then
           commandErrors := commandErrors + 1
+        if name.isNone && message.data.hasTag (· == `hasSorry) then
+          result := { result with unproved := result.unproved.push line }
         messages := messages.push (json% {
           "severity": $(toJson message.severity),
           "line": $(message.pos.line),
           "column": $(message.pos.column),
           "text": $(← message.data.toString) })
-    errors := errors + commandErrors
+    result := { result with errors := result.errors + commandErrors }
     if !messages.isEmpty then
-      withMessages := withMessages ++ name.toArray
+      result := { result with withMessages := result.withMessages ++ name.toArray }
     let isOld := old.contains (unsafe ptrAddrUnsafe command.elabSnap.resultSnap.task)
     let reused ← reusedProofs.get
     let isReused := (nameOfDeclaration? command.stx).any fun declaration => reused.any (declaration[0].getId.isSuffixOf ·)
+    if isReused || isOld && name.any untested.contains then
+      result := { result with untested := result.untested ++ name.toArray }
+      if commandErrors > 0 then
+        result := { result with misfits := result.misfits ++ name.toArray }
     if name.isSome || !messages.isEmpty then
       send (json% {
         "event": "command",
@@ -132,7 +163,7 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
     | some next => command := next
     | none =>
       -- Every file has an end, unless Lean was stopped before it.
-      return if Parser.isTerminalCommand command.stx then .finished errors command withMessages else .stopped
+      return if Parser.isTerminalCommand command.stx then .finished { result with last := command } else .stopped
   return .stopped
 
 /-- What the compiled files of the checked version would contain. -/
@@ -144,56 +175,22 @@ private def moduleOf (env : Environment) : IO ReadModule := do
   let entries ← computeExtEntries env
   let part (level : OLeanLevel) : IO (ModuleData × CompactedRegion) :=
     return (← mkModuleData env level entries, region)
+  if !env.header.isModule then
+    return { parts := #[(← mkModuleData env, region)] }
   return {
     parts := #[← part .exported, ← part .server, ← part .private]
     irParts := #[(default, region), (mkIRData env, region)] }
 
-/--
-Declarations that importers see and that name one of `changed`, directly or through each other. Whoever uses them can
-unfold them and meet the changed one.
--/
-private def affectedBy (data : ModuleData) (changed : NameSet) : NameSet := Id.run do
-  let mut affected := changed
-  let mut size := 0
-  -- Declarations can come before those that they use.
-  while affected.size != size do
-    size := affected.size
-    for info in data.constants do
-      if !affected.contains info.name && info.getUsedConstantsAsSet.any (affected.contains ·) then
-        affected := affected.insert info.name
-  return affected
-
-/--
-The extensions of which importers see something else. Their entries can have any type, so this compares the bytes that
-Lean would write for them. `scratch` is a file name to write them to.
--/
-private unsafe def changedExtensions (scratch : System.FilePath) (now earlier : ModuleData) : IO (Array String) := do
-  let bytesOf (entries : Array EnvExtensionEntry) : IO ByteArray := do
-    -- Equal parts can be shared or not, depending on where they come from.
-    let entries := ShareCommon.shareCommon' entries
-    saveModuleData scratch `entries { (default : ModuleData) with entries := #[(`entries, entries)] }
-    IO.FS.readBinFile scratch
-  -- These describe declarations, and those are compared by themselves.
-  let isExtra (name : Name) := name == privateConstKindsExt.name || name == exportedAxiomsExt.name
-  let entriesOf (data : ModuleData) := data.entries.filter fun (name, entries) => !entries.isEmpty && !isExtra name
-  let old := entriesOf earlier
-  let new := entriesOf now
-  let mut changed := #[]
-  for (name, entries) in new do
-    let same ← match old.find? (·.1 == name) with
-      | none => pure false
-      | some (_, before) =>
-        if entries.size == before.size then
-          pure ((← bytesOf entries) == (← bytesOf before))
-        else pure false
-    unless same do
-      changed := changed.push name.toString
-  for (name, _) in old do
-    unless new.any (·.1 == name) do
-      changed := changed.push name.toString
-  if ← scratch.pathExists then
-    IO.FS.removeFile scratch
-  return changed
+/-- Writes the same files as `writeModule`, which would do the work of `moduleOf` again. -/
+private def ReadModule.write (module : ReadModule) (name : Name) (olean : System.FilePath) : IO Unit := do
+  if let #[(data, _)] := module.parts then
+    saveModuleData olean name data
+  else
+    let named (levels : Array System.FilePath) (parts : Array (ModuleData × CompactedRegion)) :=
+      levels.zip (parts.map (·.1))
+    saveModuleDataParts name <|
+      named (#[OLeanLevel.exported, .server, .private].map (·.adjustFileName olean)) module.parts
+    saveModuleDataParts (name ++ `ir) <| named (#["ir.sig", "ir"].map olean.withExtension) module.irParts
 
 private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option ModuleData) : Json := Id.run do
   let nowFacts := factsOf state.env now
@@ -201,14 +198,10 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
   let mut added := #[]
   let mut changed := #[]
   let mut axioms := #[]
-  let mut newAxioms := #[]
   for (name, print, used) in nowFacts.declarations.toArray.qsort (Name.lt ·.1 ·.1) do
     let additional := used.filter fun name => name ∉ [``propext, ``Classical.choice, ``Quot.sound]
-    let known := (oldFacts.declarations[name]?).elim #[] (·.2)
     if !additional.isEmpty then
       axioms := axioms.push (json% [ $(name.toString), $(additional.map toString) ])
-    if additional.any (!known.contains ·) then
-      newAxioms := newAxioms.push (json% [ $(name.toString), $((additional.filter (!known.contains ·)).map toString) ])
     match oldFacts.declarations[name]? with
     | none => added := added.push name.toString
     | some (oldPrint, _) => if oldPrint != print then changed := changed.push name.toString
@@ -216,7 +209,7 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
     if nowFacts.declarations.contains name then none else some name.toString
   return json% {
     "declarations": $(nowFacts.declarations.size), "added": $(added), "changed": $(changed), "removed": $(removed),
-    "axioms": $(axioms), "newAxioms": $(newAxioms) }
+    "axioms": $(axioms) }
 
 /-- Files kept open for the next edit. Each one holds the states of all of its commands. -/
 private def openFilesLimit : Nat := 4
@@ -236,10 +229,10 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     return (worker, json% { "ok": false, "problem": $("\n".intercalate texts) })
   worker.modules.setSources <| .ofList (request.sources.toList.map fun (name, source) => (name.toName, source))
   let imports := headerToImports header
-  if (HeaderSyntax.isModule header) != worker.settings.isModule then
-    let problem := "the file and the worker don't both use the module system"
-    return (worker, json% { "ok": false, "refused": $(problem) })
-  let made ← (makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
+  let options ← request.arguments.foldlM addOption worker.settings.options
+  let options := options.mergeBy (fun _ _ fromProject => fromProject) request.options.toOptions
+  let settings := { worker.settings with options, isModule := HeaderSyntax.isModule header }
+  let made ← (makeState settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
   let (state, report) ← match made with
     | .ok (.inr made) => pure made
     | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
@@ -248,78 +241,74 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let stateMilliseconds ← since start
   -- Results of the commands before the edit stay valid only if the file still sees exactly the same.
   let headerText := String.Pos.Raw.extract request.text 0 parserState.pos
-  let last := if request.fresh then none else worker.opened.find? fun file =>
-    file.name == name && file.header == headerText && file.keys == state.keys
+  let optionsText := toString options
+  let last := worker.opened.find? fun file =>
+    file.name == name && file.header == headerText && file.keys == state.keys && file.options == optionsText
+  let isUnchanged (path : System.FilePath) (content : UInt64) : IO Bool :=
+    return (← (hash <$> IO.FS.readBinFile path).toBaseIO).toOption == some content
+  let last ← match last with
+    | some file => do
+      let areUnchanged ← file.filesRead.allM fun (path, content) => isUnchanged path content
+      pure (if areUnchanged && !request.fresh then some file else none)
+    | none => pure none
+  -- After a misfit, all commands run again.
+  let continued := if request.distrusted.isEmpty then last else none
   let (startState, startParser) ← match last with
     | some file => pure (file.start, file.parserState)
     | none =>
-      let setup := { name, package? := request.package, isModule := worker.settings.isModule }
+      let setup := { name, package? := request.package, isModule := settings.isModule }
       let env ← state.startFile setup imports
       -- Lean then keeps the results of single commands, as it does for an editor.
-      let options := internal.cmdlineSnapshots.set worker.settings.options false
+      let options := internal.cmdlineSnapshots.set options false
       pure (Command.mkState env {} (← Language.Lean.reparseOptions options), parserState)
-  let compiledParts ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.map (·.1)
-  let compiled := compiledParts.bind (·.back?)
+  let compiled ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.back?.map (·.1)
+  let compiled := compiled.join
   let changed := request.changed.foldl (init := ({} : NameSet)) fun names name => names.insert name.toName
   let compiledProofs := do
     guard !request.fresh
     return Earlier.ofCompiled (← request.compiledText) (← compiled) changed
   let good := last.bind (·.goodProofs) <|> compiledProofs
   reusedProofs.set #[]
-  earlierVersions.set <| (last.map (·.proofs)).toArray ++ good.toArray
-  let commands ← Language.Lean.processCommands input startParser startState (last.map fun file =>
+  earlierVersions.set <| ((last.map (·.proofs)).toArray ++ good.toArray).map (·.without request.distrusted)
+  discard <| takeFilesRead name
+  let commands ← Language.Lean.processCommands input startParser startState (continued.map fun file =>
     (file.input, file.commands))
   let commands := commands.get
-  let old := last.elim {} fun file => Std.HashSet.ofArray (allCommands file.commands)
-  let outcome ← reportCommands input commands old start request.limitMilliseconds
-  let checkedMilliseconds ← since start
+  let old := continued.elim {} fun file => Std.HashSet.ofArray (allCommands file.commands)
+  let outcome ← reportCommands input commands old (continued.elim #[] (·.untested)) start request.limitMilliseconds
+  let filesRead := (continued.elim #[] (·.filesRead)) ++ (← takeFilesRead name)
   let result := json% {
     "leanVersion": $(Lean.versionString),
-    "reusedProofs": $((← reusedProofs.get).map toString),
-    "continued": $(last.isSome),
+    "continued": $(continued.isSome),
     "addedModules": $(report.addedModules),
     "extensionProblem": $(report.extensionProblem),
     "stateMilliseconds": $(stateMilliseconds),
-    "checkedMilliseconds": $(checkedMilliseconds)
+    "checkedMilliseconds": $(← since start),
+    "filesRead": $(filesReadToJson filesRead)
   }
-  let .finished errors final withMessages := outcome
+  let .finished finished := outcome
     -- The last finished check stays the one to continue from.
     | return (worker, result.mergeObj (json% { "ok": false, "stopped": true }))
-  let env := final.elabSnap.resultSnap.get.cmdState.env
+  let env := finished.last.elabSnap.resultSnap.get.cmdState.env
   let hadMessages := declRangeExt.getState (asyncMode := .sync) env |>.foldl (init := ({} : NameSet)) fun names name _ =>
-    if withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
+    if finished.withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
   let proofs := Earlier.ofEnvironment request.text env hadMessages
   let file : OpenFile := {
-    name, header := headerText, keys := state.keys, input, parserState := startParser, start := startState, commands
-    proofs, goodProofs := if errors == 0 then none else good }
+    name, header := headerText, options := optionsText, keys := state.keys, filesRead, untested := finished.untested
+    input, parserState := startParser, start := startState, commands, proofs
+    goodProofs := if finished.errors == 0 then none else good }
   let opened := (worker.opened.filter (·.name != name)).push file
   worker := { worker with opened := opened.extract (opened.size - openFilesLimit) }
-  let result := result.mergeObj (json% { "ok": $(errors == 0), "errors": $(errors) })
-  if errors != 0 then
+  let result := result.mergeObj (json% {
+    "ok": $(finished.errors == 0), "errors": $(finished.errors), "untested": $(finished.untested),
+    "misfits": $(finished.misfits), "unproved": $(finished.unproved) })
+  if finished.errors != 0 then
     return (worker, result)
   let module ← moduleOf env
-  let key := s!"made:{worker.made}"
-  worker.modules.add key module
-  worker := { worker with made := worker.made + 1 }
-  let #[(exported, _), _, (content, _)] := module.parts | throw <| IO.userError "the module has no parts"
-  saveModuleData request.interface name exported
-  let comparison := compareWith state content compiled
-  let isSame ← match request.compiled.bind (·.parts[0]?) with
-    | some path => pure ((← IO.FS.readBinFile path) == (← IO.FS.readBinFile request.interface))
-    | none => pure false
-  let extensions ← match compiledParts.bind (·[0]?) with
-    | some earlier =>
-      if isSame then pure #[]
-      else unsafe changedExtensions (request.interface.addExtension "part") exported earlier
-    | none => pure #[]
-  let own := ["changed", "removed"].flatMap fun field =>
-    (comparison.getObjValAs? (List String) field).toOption.getD []
-  let affected := affectedBy exported ((own.map (·.toName) ++ changed.toList).foldl (·.insert ·) {})
-  return (worker, result.mergeObj comparison |>.mergeObj (json% {
-    "key": $(key),
-    "sameInterface": $(isSame),
-    "extensions": $(extensions),
-    "affected": $(affected.toArray.map toString),
+  module.write name request.olean
+  worker.modules.add request.key module
+  let some (content, _) := module.parts.back? | throw <| IO.userError "the module has no parts"
+  return (worker, result.mergeObj (compareWith state content compiled) |>.mergeObj (json% {
     "totalMilliseconds": $(← since start) }))
 
 end Loial

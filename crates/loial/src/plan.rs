@@ -3,46 +3,29 @@
 //! A module is finished if Lake would say so: its record names a hash of the source, of what its imports show, of the
 //! options, and of the Lean version, and that hash is still the same. Times don't matter.
 
-use crate::header::{Header, parse_header};
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
-use crate::lake::source_hash;
 use crate::module_graph::relative_module_path;
-use crate::project::similar_names;
+use crate::project::{Cache, Source, similar_names};
 use crate::workspace::{Library, Package, Workspace};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct Module {
     pub name: String,
     /// The number of its library.
     pub library: usize,
-    pub source: PathBuf,
-    pub hash: u64,
-    pub bytes: u64,
-    pub header: Header,
+    pub source: Arc<Source>,
     /// For each import in the header, its number. Modules of Lean itself have none.
     pub imports: Vec<Option<usize>>,
 }
 
 /// Every module after those that it imports.
 pub struct Plan {
-    pub workspace: Workspace,
+    pub workspace: Arc<Workspace>,
     pub modules: Vec<Module>,
     numbers: HashMap<String, usize>,
-}
-
-struct Source {
-    hash: u64,
-    bytes: u64,
-    header: Header,
-}
-
-fn read_source(path: &Path) -> Result<Source, String> {
-    let text = std::fs::read_to_string(path).map_err(|problem| format!("{}: {problem}", path.display()))?;
-    let header = parse_header(&text).map_err(|problem| format!("{}: {problem}", path.display()))?;
-    Ok(Source { hash: source_hash(&text), bytes: text.len() as u64, header })
 }
 
 /// Applies `work` to all items on several threads, and returns the results in order.
@@ -70,13 +53,12 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(
 
 struct Found {
     library: usize,
-    path: PathBuf,
-    source: Source,
+    source: Arc<Source>,
 }
 
 impl Plan {
     /// Reads the targets and everything that they import.
-    pub fn read(workspace: Workspace, targets: &[String], threads: usize) -> Result<Plan, String> {
+    pub fn read(workspace: Arc<Workspace>, targets: &[String], cache: &Cache, threads: usize) -> Result<Plan, String> {
         let mut found: HashMap<String, Option<Found>> = HashMap::new();
         let mut open: Vec<(String, Option<String>)> = targets.iter().map(|target| (target.clone(), None)).collect();
         while !open.is_empty() {
@@ -92,8 +74,7 @@ impl Plan {
                     let hint = if similar.is_empty() { similar } else { format!("; similar: {similar}") };
                     return Err(format!("there is no file {} for {module}{by}{hint}", path.display()));
                 }
-                let source = read_source(&path)?;
-                Ok(Some(Found { library, path, source }))
+                Ok(Some(Found { library, source: cache.source(&path)? }))
             });
             let mut next = Vec::new();
             for ((module, importer), result) in open.into_iter().zip(read) {
@@ -118,12 +99,12 @@ impl Plan {
     }
 
     /// The modules of the project's own libraries. Imports from packages have no numbers.
-    pub fn read_own(workspace: &Workspace, threads: usize) -> Result<OwnImports, String> {
+    pub fn read_own(workspace: &Workspace, cache: &Cache, threads: usize) -> Result<OwnImports, String> {
         let modules = workspace.own_modules();
         let read = in_parallel(&modules, threads, |module| {
             let library = &workspace.libraries[workspace.library_of(module)?];
-            let source = read_source(&library.source.join(relative_module_path(module, "lean"))).ok()?;
-            Some(source.header.imports.into_iter().map(|import| import.module).collect::<Vec<_>>())
+            let source = cache.source(&library.source.join(relative_module_path(module, "lean"))).ok()?;
+            Some(source.header.imports.iter().map(|import| import.module.clone()).collect::<Vec<_>>())
         });
         // A file that can't be read is a problem only for those that need it.
         Ok(OwnImports(modules.into_iter().zip(read).filter_map(|(module, imports)| Some((module, imports?))).collect()))
@@ -144,11 +125,11 @@ impl Plan {
                     continue;
                 }
             }
-            if let Some(Some(Found { library, path, source })) = found.remove(&module) {
-                let Source { hash, bytes, header } = source;
-                let imports = header.imports.iter().map(|import| self.numbers.get(&import.module).copied()).collect();
+            if let Some(Some(Found { library, source })) = found.remove(&module) {
+                let imports =
+                    source.header.imports.iter().map(|import| self.numbers.get(&import.module).copied()).collect();
                 self.numbers.insert(module.clone(), self.modules.len());
-                self.modules.push(Module { name: module, library, source: path, hash, bytes, header, imports });
+                self.modules.push(Module { name: module, library, source, imports });
             }
             open.pop();
         }
@@ -167,8 +148,9 @@ impl Plan {
         &self.workspace.packages[self.library(module).package]
     }
 
+    /// Whether it belongs to the project or to a package in a folder of the user, and not to a downloaded one.
     pub fn is_own(&self, module: usize) -> bool {
-        self.library(module).package == 0
+        self.package(module).is_local
     }
 
     /// A path below the package's folder of compiled files.
@@ -183,27 +165,77 @@ impl Plan {
 
     /// `None` as long as an import isn't finished.
     pub fn inputs(&self, module: usize, interfaces: &[Option<Interface>]) -> Option<Inputs> {
-        let Module { name, source, hash, header, imports, .. } = &self.modules[module];
+        let Module { name, source, imports, .. } = &self.modules[module];
+        let header = &source.header;
         let mut seen = Vec::new();
         for (import, number) in header.imports.iter().zip(imports) {
             if let Some(number) = number {
                 seen.push((import, interfaces[*number].as_ref()?));
             }
         }
-        Some(Inputs::new(&self.workspace, self.library(module), name, (source, *hash), header, &seen))
+        Some(Inputs::new(&self.workspace, self.library(module), name, (&source.path, source.hash), header, &seen))
     }
 
-    pub fn record(&self, module: usize) -> Option<Record> {
-        Record::read(&self.compiled_path(module, "trace"))
+    /// The module and all modules of packages that it imports, directly or not.
+    pub fn closure(&self, module: usize) -> HashSet<usize> {
+        let mut seen = HashSet::from([module]);
+        let mut open = vec![module];
+        while let Some(module) = open.pop() {
+            open.extend(self.modules[module].imports.iter().flatten().filter(|import| seen.insert(**import)));
+        }
+        seen
+    }
+
+    /// `folder` is another folder with the same project, if its compiled files are wanted.
+    pub fn record(&self, module: usize, folder: Option<&Path>, cache: &Cache) -> Option<Arc<Record>> {
+        cache.record(&self.compiled_in(module, folder)?.join(relative_module_path(&self.modules[module].name, "trace")))
+    }
+
+    fn compiled_in(&self, module: usize, folder: Option<&Path>) -> Option<PathBuf> {
+        let own = &self.package(module).compiled;
+        folder
+            .map_or_else(|| Some(own.clone()), |folder| Some(folder.join(own.strip_prefix(&self.workspace.root).ok()?)))
     }
 
     /// The compiled files that a record names, for data and for running code. `None` if one is missing.
-    pub fn locate(&self, module: usize, record: &Record) -> Option<Vec<PathBuf>> {
-        let folder = &self.package(module).compiled;
+    pub fn locate(&self, module: usize, folder: Option<&Path>, record: &Record) -> Option<Vec<PathBuf>> {
+        let folder = self.compiled_in(module, folder)?;
         let name = &self.modules[module].name;
         let locate =
-            |(hash, extension): (&u64, &str)| locate(folder, &self.workspace.artifacts, name, extension, *hash);
+            |(hash, extension): (&u64, &str)| locate(&folder, &self.workspace.artifacts, name, extension, *hash);
         record.outputs.parts.iter().zip(PARTS).map(locate).collect()
+    }
+
+    /// Whether a compiled file says everything that its text says.
+    pub fn is_open(&self, module: usize) -> bool {
+        let options = &self.library(module).options;
+        !self.modules[module].source.hides_something && !options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
+    }
+
+    /// Why Loial can't check a module that Lake can build.
+    pub fn only_lake(&self, module: usize) -> Option<String> {
+        // Libraries of packages are linked only if they are precompiled.
+        let mut imported = self.closure(module).into_iter().map(|module| self.library(module));
+        if let Some(library) = imported.find(|library| library.is_precompiled) {
+            return Some(format!("{} is loaded as machine code", library.name));
+        }
+        let own = self.library(module);
+        if own.has_targets {
+            return Some(format!("{} needs targets that aren't Lean files", own.name));
+        }
+        (own.platform_independent == Some(false)).then(|| format!("{} depends on the platform", own.name))
+    }
+
+    /// What to say if the compiled file of a downloaded package isn't usable.
+    pub fn package_problem(&self, module: usize, problem: &str) -> String {
+        let package = &self.package(module).name;
+        let command = if self.workspace.packages.iter().any(|package| package.name == "mathlib") {
+            "`lake exe cache get`, and then `lake build` for packages that aren't in that cache".to_string()
+        } else {
+            format!("`lake build @{package}`")
+        };
+        let name = &self.modules[module].name;
+        format!("{name} from the package {package} {problem}. Get it with {command}.")
     }
 }
 

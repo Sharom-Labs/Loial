@@ -8,6 +8,16 @@ import Lean.Data.Json
 import Lean.ReservedNameAction
 import Lean.PrivateName
 import Lean.DeclarationRange
+import all Lean.ExtraModUses
+import all Lean.OriginalConstKind
+import all Lean.AuxRecursor
+import all Lean.Meta.Constructions.SparseCasesOn
+import all Lean.Compiler.LCNF.ElimDeadBranches
+import Lean.Linter.PersistentLintLog
+import Lean.DefEqAttrib
+import Lean.Compiler.InlineAttrs
+import Lean.Compiler.IR.CompilerM
+import Lean.Compiler.LCNF.Internalize
 import all Lean.DeclarationRange
 
 /-!
@@ -70,8 +80,22 @@ tactic asks for it, `foo.eq_def`. Their content counts where they are used.
 public structure Facts where
   /-- For each declaration, its fingerprint and the axioms that it rests on. -/
   public declarations : Std.HashMap Name (String × Array Name) := {}
+  /-- For each extension, how many entries the module has, for importers and for running code. -/
   public entries : Array (String × Nat) := #[]
-  public leftOut : Nat := 0
+  /-- Declarations that are only counted. -/
+  public leftOut : NameSet := {}
+
+/--
+A fingerprint of an extension's entries. They can have any type, so this looks at the bytes that Lean would write for
+them. `scratch` is a file name to write them to.
+-/
+public unsafe def fingerprintEntries (scratch : System.FilePath) (entries : Array EnvExtensionEntry) : IO UInt64 := do
+  -- Equal parts can be shared or not, depending on where they come from.
+  let entries := ShareCommon.shareCommon' entries
+  saveModuleData scratch `entries { (default : ModuleData) with entries := #[(`entries, entries)] }
+  let print := hash (← IO.FS.readBinFile scratch)
+  IO.FS.removeFile scratch
+  return print
 
 public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let env := env.setExporting false
@@ -82,13 +106,13 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let mut prints : State := {}
   let mut axioms : NameMap NameSet := {}
   let mut facts : Std.HashMap Name (String × Array Name) := {}
-  let mut leftOut := 0
+  let mut leftOut : NameSet := {}
   let hasPlace := data.entries.foldl (init := ({} : NameSet)) fun names (name, entries) =>
     if name != ``declRangeExt then names
     else (unsafe unsafeCast entries : Array (Name × DeclarationRanges)).foldl (init := names) (·.insert ·.1)
   for info in data.constants do
     if !hasPlace.contains info.name && (hasMadeUpName info.name || isReservedName env (privateToUserName info.name) || isReservedName env info.name) then
-      leftOut := leftOut + 1
+      leftOut := leftOut.insert info.name
       continue
     let (print, newPrints) := (fingerprintConstant info).run prints |>.run find
     prints := newPrints
@@ -99,15 +123,83 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
     if entries.isEmpty then none else some (name.toString, entries.size)
   return { declarations := facts, entries, leftOut }
 
+/--
+Axioms that a compiled file declares, and declarations that contain `sorry` themselves. Looking for the latter takes
+longer, so it is done only on request.
+-/
+public def axiomsOfFile (parts : Array System.FilePath) (findSorry : Bool) : IO Json := do
+  let some (data, _) := (← readModuleDataParts parts).back? | throw <| IO.userError "a module without files"
+  let mut found := #[]
+  for info in data.constants do
+    if info matches .axiomInfo _ then
+      found := found.push (json% [ $(info.name.toString), $(#[info.name.toString]) ])
+    else if findSorry && info.getUsedConstantsAsSet.contains ``sorryAx then
+      found := found.push (json% [ $(info.name.toString), ["sorryAx"] ])
+  return toJson found
+
+/--
+The declaration to which an entry of some extensions belongs. If a replayed proof doesn't ask for `foo.match_1`,
+there is no such declaration, and nothing about it here. An importer that asks for it makes it itself. Only entries for
+declarations that are left out are ignored.
+-/
+private unsafe def declarationOf (extension : Name) (entry : EnvExtensionEntry) : Name :=
+  if extension ∈ [``backwardDefeqAttr, ``Lean.sparseCasesOnExt] then
+    unsafeCast entry
+  else if extension ∈ [``Compiler.inlineAttrs, ``Compiler.LCNF.UnreachableBranches.functionSummariesExt,
+      `reducibilityCore, ``Lean.exportedAxiomsExt, ``Lean.privateConstKindsExt, ``Lean.Meta.sparseCasesOnInfoExt] then
+    (unsafeCast entry : Name × NonScalar).1
+  else if extension ∈ [``Compiler.LCNF.baseExt, ``Compiler.LCNF.monoExt] then
+    (unsafeCast entry : Compiler.LCNF.Decl .pure).name
+  else if extension == ``Compiler.LCNF.impureSigExt then
+    (unsafeCast entry : Compiler.LCNF.Signature .impure).name
+  else if extension == ``IR.declMapExt then
+    (unsafeCast entry : IR.Decl).name
+  else
+    .anonymous
+
+/-- The entries that count when two builds are compared, in an order that doesn't depend on threads. -/
+private def entriesThatCount (leftOut : NameSet) (extension : Name) (entries : Array EnvExtensionEntry) :
+    Array EnvExtensionEntry := Id.run do
+  -- Messages of linters. A replayed proof has none, and nothing but the display of messages reads them.
+  if extension == ``Linter.lintLogExt then return #[]
+  if extension == ``Lean.extraModUses then
+    -- A set, written down in the order in which threads were finished.
+    let uses : Array ExtraModUse := unsafe unsafeCast entries
+    let key (use : ExtraModUse) := s!"{use.module} {use.isExported} {use.isMeta}"
+    return unsafe unsafeCast (uses.qsort (key · < key ·))
+  return entries.filter fun entry => !isLeftOut (unsafe declarationOf extension entry)
+where
+  -- The compiler adds declarations such as `foo.match_1._redArg`.
+  isLeftOut : Name → Bool
+    | .anonymous => false
+    | name@(.str before _) | name@(.num before _) => leftOut.contains name || isLeftOut before
+
+/-- Numbers the local variables in compiled code from the start. The numbers that they have depend on other proofs. -/
+private def renumber (env : Environment) (entries : Array EnvExtensionEntry) : IO (Array EnvExtensionEntry) := do
+  let declarations : Array (Compiler.LCNF.Decl .pure) := unsafe unsafeCast entries
+  let renumbered := declarations.mapM fun declaration => Compiler.LCNF.normalizeFVarIds declaration
+  let (renumbered, _) ← renumbered.toIO { fileName := "", fileMap := default } { env }
+  return unsafe unsafeCast renumbered
+
 /-- The facts of a compiled file. -/
 public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json := do
-  let parts := #[olean, olean.addExtension "server", olean.addExtension "private"]
-  let read ← readModuleDataParts (← parts.filterM (·.pathExists))
+  -- Each part refers to things in those before it, so they have to be read together.
+  let readParts (parts : Array System.FilePath) := do readModuleDataParts (← parts.filterM (·.pathExists))
+  let read ← readParts #[olean, olean.addExtension "server", olean.addExtension "private"]
   let some (data, _) := read.back? | throw <| IO.userError s!"{olean} is empty"
   let facts := factsOf env data
+  let code := (← readParts #[olean.withExtension "ir.sig", olean.withExtension "ir"]).back?.elim #[] (·.1.entries)
+  let mut contents := []
+  for (name, entries, isCode) in data.entries.map (fun (name, entries) => (name, entries, false)) ++ code.map (fun (name, entries) => (name, entries, true)) do
+    let entries := entriesThatCount facts.leftOut name entries
+    let entries ← if name ∈ [``Compiler.LCNF.baseExt, ``Compiler.LCNF.monoExt] then renumber env entries else pure entries
+    let name := if isCode then name ++ `code else name
+    unless entries.isEmpty do
+      let print ← unsafe fingerprintEntries (olean.addExtension "entries") entries
+      contents := (name.toString, toJson (toString print)) :: contents
   let declarations := facts.declarations.toList.map fun (name, print, axioms) =>
     (name.toString, json% [ $(print), $(axioms.map toString) ])
   let entries := facts.entries.toList.map fun (name, count) => (name, toJson count)
-  return json% { "declarations": $(Json.mkObj declarations), "entries": $(Json.mkObj entries), "leftOut": $(facts.leftOut) }
+  return json% { "declarations": $(Json.mkObj declarations), "entries": $(Json.mkObj entries), "contents": $(Json.mkObj contents), "leftOut": $(facts.leftOut.size) }
 
 end Loial

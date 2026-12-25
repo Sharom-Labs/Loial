@@ -1,0 +1,8 @@
+{
+ "about": "auxiliary definitions in goals: match_1 with other content under the same name",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

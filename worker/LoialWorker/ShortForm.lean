@@ -156,7 +156,7 @@ private def microsecondsSince (start : Nat) : BaseIO Nat :=
 /-- Runs before the elaborators that a tactic has. -/
 private def runSearch : Tactic := fun stx => do
   let options ← getOptions
-  if options.getBool insideSearch || options.getBool insideBlock || !options.getBool insideTheorem || debug.skipKernelTC.get options
+  if options.getBool insideSearch || options.getBool insideBlock || !isInProof stx options || debug.skipKernelTC.get options
       || tactic.simp.trace.get options then
     throwUnsupportedSyntax
   let some current := (← sessions.get).find? (← getEnv).mainModule | throwUnsupportedSyntax

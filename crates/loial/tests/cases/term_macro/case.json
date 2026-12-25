@@ -1,0 +1,8 @@
+{
+ "about": "a notation inside a block changes",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

@@ -20,6 +20,7 @@ usage:
                                                they import. Lake accepts the result.
       --since COMMIT                           build the files that differ from a commit, and what they import
       --importers                              also build what imports the files
+      --fresh                                  replay no proofs, and build files again that have replayed ones
       --recordings proofs | searches           as for `experiment`
       --json                                   for programs
                                                Exit code: 0 finished, 1 rejected by Lean, 2 not checked
@@ -28,7 +29,7 @@ usage:
                                                last commit.
       --limit SECONDS                          for each command of a file (default 60)
       --fresh                                  reuse no proofs
-      --only                                   leave out the files that import the given ones
+      --importers                              also check the files that import the given ones and see a change
       --full                                   show long messages completely, and warnings
       --json                                   for programs
                                                Exit code: 0 checked, 1 rejected by Lean, 2 not checked
@@ -66,7 +67,7 @@ fn main() -> ExitCode {
 
 fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     let (mut files, mut since, mut importers, mut recordings) = (Vec::new(), None, false, None);
-    let mut json = false;
+    let (mut json, mut fresh) = (false, false);
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
         let mut value = || arguments.next().copied().ok_or_else(|| format!("{argument} needs a value"));
@@ -74,6 +75,7 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
             "--since" => since = Some(value()?.to_string()),
             "--recordings" => recordings = Some(value()?),
             "--importers" => importers = true,
+            "--fresh" => fresh = true,
             "--json" => json = true,
             _ if argument.starts_with('-') => return Err(format!("unknown option {argument}")),
             _ => files.push(PathBuf::from(argument)),
@@ -91,7 +93,7 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     };
     let settings = Settings::read(&root, jobs)?;
     let recordings = Recorded::choose(recordings)?;
-    let request = BuildRequest { root, targets, importers, recordings, settings };
+    let request = BuildRequest { root, targets, importers, recordings, fresh, settings };
     let summary = build(&request, &|line| eprintln!("loial: {line}"))?;
     let text = if json { summary_to_json(&summary) } else { summary_to_text(&summary, &here) };
     println!("{text}");
@@ -128,7 +130,7 @@ fn question(arguments: &[&str], jobs: Option<&str>) -> Result<Question, String> 
         files: Vec::new(),
         limit: Duration::from_secs(60),
         fresh: false,
-        dependents: true,
+        importers: false,
         jobs: jobs.map(String::from),
         style: Style::default(),
     };
@@ -136,7 +138,7 @@ fn question(arguments: &[&str], jobs: Option<&str>) -> Result<Question, String> 
     while let Some(&argument) = arguments.next() {
         match argument {
             "--fresh" => question.fresh = true,
-            "--only" => question.dependents = false,
+            "--importers" => question.importers = true,
             "--full" => question.style.full = true,
             "--json" => question.style.json = true,
             "--limit" => {

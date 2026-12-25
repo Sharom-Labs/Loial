@@ -1,0 +1,8 @@
+{
+ "about": ".foo and h.foo in a block; the lemma is gone or says something else",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

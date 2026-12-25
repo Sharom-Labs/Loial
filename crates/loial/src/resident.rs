@@ -67,7 +67,7 @@ pub struct Question {
     pub files: Vec<PathBuf>,
     pub limit: Duration,
     pub fresh: bool,
-    pub dependents: bool,
+    pub importers: bool,
     pub jobs: Option<String>,
     pub style: Style,
 }
@@ -102,7 +102,7 @@ fn ask(question: &Question) -> Result<Value, String> {
     let settings = Settings::read(&root, question.jobs.as_deref())?;
     let request = json!({
         "command": "check", "files": files, "limit": question.limit.as_millis() as u64, "fresh": question.fresh,
-        "dependents": question.dependents, "jobs": settings.jobs.count(), "started": started,
+        "importers": question.importers, "jobs": settings.jobs.count(), "started": started,
     });
     let place = Place::of(&root)?;
     talk(connect(&place, &root)?, &request)
@@ -341,7 +341,7 @@ fn check_for(shared: &Shared, request: &Value, connection: &mut Connection) -> R
         files: connection.files.clone(),
         limit: Duration::from_millis(number("limit")?),
         fresh: request["fresh"] == true,
-        dependents: request["dependents"] == true,
+        importers: request["importers"] == true,
         started: number("started")?,
         settings,
     };

@@ -1,0 +1,8 @@
+{
+ "about": "the same with simp [*] and a new simp lemma",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

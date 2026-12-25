@@ -65,8 +65,7 @@ fn hex(hash: u64) -> String {
 /// Everything that a module is made from, for Lake.
 pub struct Inputs {
     pub hash: u64,
-    /// The parts of the hash, as Lake writes them down.
-    pub parts: Value,
+    parts: [Tree; 9],
     imported: Imported,
 }
 
@@ -134,7 +133,12 @@ impl Inputs {
             Tree::Leaf((arguments, mix_all(library.arguments.iter().map(|argument| hash_of_text(argument))))),
         ];
         let hash = mix_all(tree.iter().map(Tree::hash));
-        Inputs { hash, parts: tree.iter().map(Tree::to_json).collect(), imported }
+        Inputs { hash, parts: tree, imported }
+    }
+
+    /// The parts of the hash, as Lake writes them down.
+    fn to_json(&self) -> Value {
+        self.parts.iter().map(Tree::to_json).collect()
     }
 
     /// What importers see after the module was made.
@@ -188,6 +192,8 @@ pub struct Record {
     /// `Inputs::hash` at that time.
     pub inputs: u64,
     pub outputs: Outputs,
+    /// Lean has warned that something isn't proved.
+    pub has_sorry: bool,
 }
 
 impl Record {
@@ -201,7 +207,9 @@ impl Record {
         }
         (parts.len() == 1 || parts.len() == PARTS.len()).then_some(())?;
         let outputs = Outputs { parts, ilean: hash(&outputs["i"])?, c: hash(&outputs["c"])? };
-        Some(Record { inputs: hash(&record["depHash"])?, outputs })
+        let mut messages = record["log"].as_array().into_iter().flatten().filter_map(|entry| entry["message"].as_str());
+        let has_sorry = messages.any(|message| message.contains("declaration uses `"));
+        Some(Record { inputs: hash(&record["depHash"])?, outputs, has_sorry })
     }
 
     /// The record in Lake's format. `log` has what Lake shows when it meets the module again.
@@ -222,7 +230,7 @@ impl Record {
         json!({
             "schemaVersion": "2025-09-10",
             "depHash": hex(inputs.hash),
-            "inputs": inputs.parts,
+            "inputs": inputs.to_json(),
             "outputs": described,
             "log": log,
             "synthetic": false,
@@ -230,10 +238,19 @@ impl Record {
     }
 }
 
+/// Lake keeps the hash of a file beside it.
+pub fn hash_path(path: &Path) -> PathBuf {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".hash");
+    beside.into()
+}
+
 /// Where the compiled file with a hash is: in the package's folder, or in Lake's cache.
 pub fn locate(folder: &Path, artifacts: &Path, module: &str, extension: &str, hash: u64) -> Option<PathBuf> {
     let local = folder.join(relative_module_path(module, extension));
-    if local.is_file() {
+    // Where Lake has written down the hash of the file itself, it has to be this one.
+    let is_this = || std::fs::read_to_string(hash_path(&local)).map_or(true, |text| text.trim() == hex(hash));
+    if local.is_file() && is_this() {
         return Some(local);
     }
     let cached = artifacts.join(format!("{}.{extension}", hex(hash)));

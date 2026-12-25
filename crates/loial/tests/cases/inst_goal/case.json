@@ -1,0 +1,8 @@
+{
+ "about": "same looking goal, other instance; local notation; section variables",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

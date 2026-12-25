@@ -22,17 +22,9 @@ private structure LoadRequest where
   files : Array (Array Import)
   /-- Whether finished proofs are recorded, and not only what searches found. -/
   recordsProofs? : Option Bool
+  /-- For modules of packages, a hash of everything that each was made from. -/
+  origins? : Option (Array (String × String))
   deriving FromJson
-
-/-- `-Dname=value`, as on Lean's command line. Options that libraries define are read again after the import. -/
-private def addOption (options : Options) (argument : String) : IO Options := do
-  let some setting := argument.dropPrefix? "-D" | throw <| IO.userError s!"unknown argument {argument}"
-  let name :: value := setting.copy.splitOn "=" | throw <| IO.userError s!"unknown argument {argument}"
-  let value := "=".intercalate value
-  let some declaration := (← getOptionDecls).find? name.toName
-    -- Lean does the same: `reparseOptions` checks these when their definitions are there.
-    | return options.set name.toName value
-  Language.Lean.setOption options declaration name.toName value
 
 private def load (options : Options) (request : LoadRequest) : IO (Worker × Json) := do
   let setup := request.setup
@@ -44,6 +36,7 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
   recordsProofs.set (request.recordsProofs?.getD true)
+  modules.addOrigins (request.origins?.getD #[])
   return ({ settings, modules, shared := #[] }, json% {
     "leanVersion": $(Lean.versionString), "processes": $(← shareOut settings modules request.files) })
 
@@ -60,6 +53,11 @@ private def facts (worker : Worker) (request : Json) : IO (Worker × Json) := do
   let .inr (state, _) ← makeState worker.settings worker.modules worker.shared imports
     | throw <| IO.userError "these imports need a new process"
   return (worker, json% { "facts": $(← oleans.mapM (factsOfFile state.env)) })
+
+/-- Looks for axioms and `sorry` in compiled files. -/
+private def axioms (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  let files ← IO.ofExcept (request.getObjValAs? (Array (Array System.FilePath × Bool)) "files")
+  return (worker, json% { "axioms": $(← files.mapM fun (parts, findSorry) => axiomsOfFile parts findSorry) })
 
 private def withId (id : Json) (value : Json) : Json :=
   value.mergeObj (json% { "id": $(id) })
@@ -108,6 +106,7 @@ private partial def serve (options : Options) (worker : Task (Except IO.Error (O
       -- It mostly waits for its commands, so it has a thread of its own.
       run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
     | "prepare", some worker => run .max do prepare worker request
+    | "axioms", some worker => run .max do axioms worker request
     | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
     | command, _ => run .max (throw <| IO.userError s!"can't do '{command}' now")
   serve options next

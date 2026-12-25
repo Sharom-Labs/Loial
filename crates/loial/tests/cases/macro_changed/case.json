@@ -1,0 +1,8 @@
+{
+ "about": "a tactic macro in the file changes; the block text does not",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

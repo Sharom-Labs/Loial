@@ -1,0 +1,8 @@
+{
+ "about": "a replayed block in a theorem statement decides which variables are included",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

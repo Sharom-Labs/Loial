@@ -107,11 +107,11 @@ fn compare(folder: &Path, reference: &Run, run: &Run) -> Result<(String, bool), 
         };
         let difference = compare_facts(&left, &right);
         declarations += difference.declarations;
-        is_same &= difference.changed.is_empty();
+        is_same &= difference.changed.is_empty() && difference.entries.is_empty();
         for (sum, count) in left_out.iter_mut().zip(difference.left_out) {
             *sum += count;
         }
-        for (what, names) in [("declarations", &difference.changed), ("numbers of entries", &difference.entries)] {
+        for (what, names) in [("declarations", &difference.changed), ("extensions", &difference.entries)] {
             if !names.is_empty() {
                 lines.push_str(&format!("- {module}: {} different {what}: {}\n", names.len(), names.join(", ")));
             }

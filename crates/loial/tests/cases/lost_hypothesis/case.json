@@ -1,0 +1,8 @@
+{
+ "about": "attribute [-simp] is added: in Lean, t needs h now, so `use` is wrong. In Loial, t keeps its old statement",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}
