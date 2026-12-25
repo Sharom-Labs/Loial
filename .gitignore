@@ -1,3 +1,4 @@
 /target
 .lake/
 .loial/
+__pycache__/

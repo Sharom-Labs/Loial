@@ -155,6 +155,13 @@ class Project:
         for path in self.files(source):
             path.rename(target / path.name.removeprefix(stem))
 
+    def remove(self):
+        """Deletes what was built since `save`."""
+        for source in self.sources:
+            if (self.saved / source).is_dir():
+                for path in self.files(source):
+                    path.unlink()
+
     def put_back(self):
         for folder in [folder for folder in self.saved.rglob("*.lean") if folder.is_dir()]:
             source = str(folder.relative_to(self.saved))

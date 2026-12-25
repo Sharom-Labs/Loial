@@ -496,6 +496,11 @@ What the limit doesn't cover exactly:
 
 Every build prints the average number of cores that it has used.
 
+**Comparing with Lake.** Lake has no option for the number of cores. `LEAN_NUM_THREADS` sets the size of the pool in Lake and
+in each `lean`. With 1 or 2, two `lean` processes ran at once, and used up to 4.7 cores together over 5 seconds. So a
+comparison can't hold Lake to N cores, and has to give those that it really used. `scripts/measure_builds.py` does, for the
+commands that people run.
+
 ### Measured on a whole library
 
 Our library has 3,618 files on top of Mathlib. Each line is one run with four files at a time, on a laptop with other work,
