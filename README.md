@@ -36,17 +36,27 @@ cargo install --locked --git https://github.com/Sharom-Labs/Loial --rev COMMIT l
 The worker has to be compiled with the project's version of Lean. Loial does that by itself the first time that a project
 needs it, and keeps the result in `~/.cache/loial` for all projects and working copies. For now, that is Lean 4.36.0 only.
 
-For a `justfile`:
+Lines for a `justfile`. Each version gets a folder of its own below `~/.cache/loial`, so working copies with different
+versions don't disturb each other, and a repeated setup does nothing:
 
 ```just
+export PATH := env_var('HOME') + "/.elan/bin:" + env_var('HOME') + "/.cargo/bin:" + env_var('PATH')
 loial_rev := "COMMIT"
+loial_dir := env_var_or_default('XDG_CACHE_HOME', env_var('HOME') + "/.cache") + "/loial/" + loial_rev
+loial := loial_dir + "/bin/loial"
 
+# Install Loial if this version isn't there yet.
 setup-loial:
-    @command -v cargo >/dev/null || { echo "Loial needs Rust: https://rustup.rs"; exit 2; }
-    cargo install --locked --git https://github.com/Sharom-Labs/Loial --rev {{loial_rev}} loial
+    @[ -x "{{loial}}" ] || command -v cargo >/dev/null || { echo "Loial needs Rust: https://rustup.rs" >&2; exit 2; }
+    @[ -x "{{loial}}" ] || cargo install --quiet --locked --git https://github.com/Sharom-Labs/Loial --rev {{loial_rev}} --root "{{loial_dir}}" loial || exit 2
 
-build *FILES:
-    loial build {{FILES}}
+# Build everything, or only these files and what they import.
+build *FILES: setup-loial
+    "{{loial}}" build {{FILES}}
+
+# Build what differs from a commit.
+build-since REF: setup-loial
+    "{{loial}}" build --since {{REF}}
 ```
 
 ## Building

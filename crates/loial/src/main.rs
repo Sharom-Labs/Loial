@@ -50,6 +50,10 @@ options:
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| ["-h", "--help"].contains(&argument.as_str())) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let result = take_argument(&mut arguments).and_then(|jobs| {
         let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         run(&arguments, jobs.as_deref())
