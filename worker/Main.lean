@@ -3,6 +3,7 @@ module
 public import Lean.Elab.Frontend
 import LoialWorker.Check
 import LoialWorker.Facts
+import LoialWorker.Quick
 
 /-!
 # The worker: requests on standard input, answers on standard output
@@ -13,9 +14,10 @@ One JSON object per line. An answer starts with a mark; any other line is a mess
 open Lean Loial
 
 private structure LoadRequest where
-  setup : System.FilePath
+  setup : ModuleSetup
   isModule : Bool
-  imports : Array Import
+  /-- The imports of the files that will be checked, or of some of them. -/
+  files : Array (Array Import)
   deriving FromJson
 
 /-- `-Dname=value`, as on Lean's command line. Options that libraries define are read again after the import. -/
@@ -29,7 +31,7 @@ private def addOption (options : Options) (argument : String) : IO Options := do
   Language.Lean.setOption options declaration name.toName value
 
 private def load (options : Options) (request : LoadRequest) : IO (Worker × Json) := do
-  let setup ← ModuleSetup.load request.setup
+  let setup := request.setup
   setup.dynlibs.forM Lean.loadDynlib
   setup.plugins.forM fun plugin => Lean.loadPlugin plugin.path plugin.initFn?
   let options := internal.cmdlineSnapshots.setIfNotSet options true
@@ -37,45 +39,68 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let options := options.mergeBy (fun _ _ fromSetup => fromSetup) setup.options.toOptions
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
-  let (loaded, report) ← exactState settings modules #[] request.imports
-  return ({ settings, modules, loaded }, json% {
-    "addedModules": $(report.addedModules),
-    "resolveMilliseconds": $(report.resolveMilliseconds),
-    "buildMilliseconds": $(report.buildMilliseconds)
-  })
+  let shared ← sharedStates settings modules request.files
+  return ({ settings, modules, shared }, json% {
+    "leanVersion": $(Lean.versionString), "sharedStates": $(shared.map (·.keys.size)) })
 
 /-- Reads compiled files of one module, as different builds have written them. -/
 private def facts (worker : Worker) (request : Json) : IO (Worker × Json) := do
   let imports ← IO.ofExcept (request.getObjValAs? (Array Import) "imports")
   let oleans ← IO.ofExcept (request.getObjValAs? (Array System.FilePath) "oleans")
-  let (state, _) ← exactState worker.settings worker.modules #[] imports
-  return (worker, json% { "facts": $(← oleans.mapM (factsOf state.env)) })
+  let (state, _) ← makeState worker.settings worker.modules worker.shared imports
+  return (worker, json% { "facts": $(← oleans.mapM (factsOfFile state.env)) })
 
-private def answer (value : Json) : IO Unit := do
-  let output ← IO.getStdout
-  output.putStrLn s!"\x1eloial {value.compress}"
-  output.flush
+private def withId (id : Json) (value : Json) : Json :=
+  value.mergeObj (json% { "id": $(id) })
 
-private partial def serve (options : Options) (worker? : Option Worker) : IO Unit := do
+/--
+Reads requests until the input ends. Files of a build are checked side by side: each check is a task in Lean's pool of
+threads, in which their proofs also run, so the size of the pool limits everything together. This thread isn't in the
+pool, so it leaves the work to it.
+
+A quick check can be stopped while it runs, so it goes on beside this thread, and only the next request waits for it.
+-/
+private partial def serve (options : Options) (worker : Task (Except IO.Error (Option Worker))) : IO Unit := do
   let line ← (← IO.getStdin).getLine
   if line.isEmpty then
     return
-  let result ← EIO.toIO' do
-    let request ← IO.ofExcept (Json.parse line)
-    match ← IO.ofExcept (request.getObjValAs? String "command"), worker? with
-    | "load", _ => load options (← IO.ofExcept (fromJson? request))
-    | "check", some worker => checkFile worker (← IO.ofExcept (fromJson? request))
-    | "facts", some worker => facts worker request
-    | command, _ => throw <| IO.userError s!"can't do '{command}' now"
-  match result with
-  | .ok (worker, value) =>
-    answer value
-    serve options (some worker)
-  | .error problem =>
-    -- The state can be broken now. The driver starts a new worker.
-    answer (json% { "error": $(toString problem) })
+  let request ← IO.ofExcept (Json.parse line)
+  let id := request.getObjValD "id"
+  let command ← IO.ofExcept (request.getObjValAs? String "command")
+  if command == "stop" then
+    stopRequested.set true
+    return ← serve options worker
+  let worker? ← IO.ofExcept (← IO.wait worker)
+  let run (prio : Task.Priority) (act : IO (Worker × Json)) : IO (Task (Except IO.Error (Option Worker))) :=
+    IO.asTask (prio := prio) do
+      try
+        let (worker, value) ← act
+        answer (withId id value)
+        return some worker
+      catch problem =>
+        -- The state can be broken now. The driver starts a new worker.
+        answer (withId id (json% { "error": $(toString problem) }))
+        throw problem
+  let next ← match command, worker? with
+    | "load", _ => run .max do load options (← IO.ofExcept (fromJson? request))
+    | "check", some worker =>
+      let preparation ← IO.asTask (prio := .max) do prepareCheck worker (← IO.ofExcept (fromJson? request))
+      match ← IO.wait preparation with
+      | .error problem => run .max (throw problem)
+      | .ok (worker, rest) =>
+        discard <| IO.asTask do
+          let value ← try rest catch problem => pure (json% { "error": $(toString problem) })
+          answer (withId id value)
+        pure (.pure (.ok (some worker)))
+    | "quick", some worker =>
+      stopRequested.set false
+      -- It mostly waits for its commands, so it has a thread of its own.
+      run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
+    | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
+    | command, _ => run .max (throw <| IO.userError s!"can't do '{command}' now")
+  serve options next
 
 public def main (arguments : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  serve (← arguments.foldlM addOption {}) none
+  serve (← arguments.foldlM addOption {}) (.pure (.ok none))
   return 0

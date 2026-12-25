@@ -4,10 +4,8 @@ public import Lean.Elab.Frontend
 import all Lean.Elab.Frontend
 public import LoialWorker.Imports
 public import LoialWorker.Recording
+public import LoialWorker.Replay
 import Lean.Compiler.LCNF.EmitC
-import Lean.ExtraModUses
-import all Lean.ExtraModUses
-import Lean.Util.FoldConsts
 
 /-!
 # Checking one file
@@ -21,29 +19,41 @@ open Lean Elab
 
 public structure CheckRequest where
   public source : System.FilePath
-  public setup : System.FilePath
+  public setup : ModuleSetup
   public olean : System.FilePath
   public ilean : System.FilePath
   public c : System.FilePath
-  /-- Make a state with exactly the file's imports, instead of using the loaded one as it is. -/
-  public exactImports : Bool
-  /-- Keep that state, and start later files from it. -/
-  public keepState : Bool
-  /-- List the modules that the file used. -/
-  public reportUses : Bool
-  public record : Bool
   public recordings : Array Recording
   deriving FromJson
+
+/-- The last finished check of a file that is being edited. It may have had errors. -/
+public structure OpenFile where
+  public name : Name
+  /-- What the file saw: its header, and the keys of all modules. -/
+  public header : String
+  public keys : Array String
+  public input : Parser.InputContext
+  public parserState : Parser.ModuleParserState
+  public start : Command.State
+  public commands : Language.Lean.CommandParsedSnapshot
+  public proofs : Earlier
+  /-- The last version without errors, if that isn't this one. -/
+  public goodProofs : Option Earlier
 
 public structure Worker where
   public settings : ImportSettings
   public modules : ReadModules
-  public loaded : KeptState
+  /-- States with what many files need. -/
+  public shared : Array KeptState
   /-- States of earlier files, from the oldest to the one used last. -/
   public kept : Array KeptState := #[]
+  /-- Files that were checked while someone edits them, from the oldest to the one used last. -/
+  public opened : Array OpenFile := #[]
+  /-- Numbers the modules that the worker makes itself. -/
+  public made : Nat := 0
 
 /-- Each kept state has tables of its own, so there must be a limit. -/
-private def keptStatesLimit : Nat := 64
+public def keptStatesLimit : Nat := 64
 
 /-- The snapshot that Lean would have after the header, with the commands running. -/
 private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSyntax)
@@ -68,34 +78,11 @@ private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSynta
         metaSnap := .finished header { diagnostics, infoTree? := some tree }
         result? := some { cmdState := state, firstCmdSnap := { stx? := none, cancelTk? := none, task := commands } } } } }
 
-/--
-The modules that a file used, in the way in which `lake shake` finds them: those of all constants in its declarations,
-and those that Lean has recorded for `simp` lemmas, notation, attributes, and the like. In addition, the modules of all
-options that it sets.
--/
-private def usedModules (env : Environment) (trees : Array InfoTree) : Array Json := Id.run do
-  let mut uses : Std.HashSet ExtraModUse := {}
-  for use in extraModUses.getEntries (asyncMode := .sync) env do
-    uses := uses.insert use
-  let moduleOf (name : Name) := env.getModuleIdxFor? name |>.bind (env.header.moduleNames[·]?)
-  let exported := env.setExporting true
-  let constants := env.checked.get.constants.foldStage2 (fun names name _ => names.push name) #[]
-  for name in constants do
-    for (view, isExported) in [(exported, true), (env.setExporting false, false)] do
-      let some info := view.find? name | continue
-      for used in info.getUsedConstantsAsSet do
-        if let some module := moduleOf used then
-          uses := uses.insert { module, isExported, isMeta := false }
-  for tree in trees do
-    uses := tree.foldInfo (init := uses) fun _ info uses =>
-      match info with
-      | .ofOptionInfo info =>
-        match moduleOf info.declName with
-        | some module => uses.insert { module, isExported := false, isMeta := true }
-        | none => uses
-      | _ => uses
-  return uses.toArray.map fun use =>
-    json% { "module": $(use.module), "exported": $(use.isExported), "meta": $(use.isMeta) }
+/-- One line for the driver, in a single step. Any other line is output of the files that are being checked. -/
+public def send (mark : String) (value : Json) : IO Unit := do
+  let output ← IO.getStdout
+  output.putStr s!"\x1e{mark} {value.compress}\n"
+  output.flush
 
 /-- The recordings of the file in the order of their blocks: a number for a replayed one, or a new one. -/
 private def recordingsOf (session : Session) : Array Json :=
@@ -107,50 +94,76 @@ private def recordingsOf (session : Session) : Array Json :=
       -- A finished proof leaves nothing to prove.
       (toJson recording).mergeObj (json% { "kind": "proof", "remaining": $("".pushn '0' 32) })
 
-public def checkFile (worker : Worker) (request : CheckRequest) : IO (Worker × Json) := do
+/-- Keeps a new state for later files. -/
+public def Worker.keep (worker : Worker) (state : KeptState) (report : StateReport) : Worker :=
+  if report.addedModules + report.widenedModules == 0 then
+    worker
+  else
+    let kept := worker.kept.push state
+    { worker with kept := kept.extract (kept.size - keptStatesLimit) }
+
+/-- Waits for all commands. Returns their messages as `lean --json` prints them, and whether one is an error. -/
+private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Json × Bool) := do
+  IO.wait (← snapshots.waitAll)
+  let mut texts := #[]
+  let mut hasErrors := false
+  for snapshot in snapshots.getAll do
+    for message in snapshot.diagnostics.msgLog.unreported do
+      hasErrors := hasErrors || message.severity matches .error
+      texts := texts.push (← message.toJson)
+  return (texts, hasErrors)
+
+/--
+Prepares the check of a file, and returns the rest as an action that can run beside others. States are made here, one
+after the other, because imports can run initializers.
+-/
+public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker × IO Json) := do
   let source ← IO.FS.readFile request.source
-  let setup ← ModuleSetup.load request.setup
+  let setup := request.setup
   let inputCtx := Parser.mkInputContext source request.source.toString
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
   if messages.hasErrors then
-    return (worker, json% { "ok": false })
+    let texts ← messages.toList.mapM (·.toJson)
+    return (worker, return json% { "ok": false, "messages": $(texts) })
   let imports := setup.imports?.getD (headerToImports header)
-  let mut worker := worker
-  let mut state := worker.loaded
-  let mut report : StateReport :=
-    { addedModules := 0, hasLeanOrder := true, resolveMilliseconds := 0, buildMilliseconds := 0 }
-  if request.exactImports then
-    let kept := if request.keepState then worker.kept.push worker.loaded else #[]
-    (state, report) ← exactState worker.settings worker.modules kept imports
-    if request.keepState then
-      let kept := worker.kept.push state
-      worker := { worker with kept := kept.extract (kept.size - keptStatesLimit) }
+  let (state, report) ← makeState worker.settings worker.modules (worker.shared ++ worker.kept) imports
+  let worker := worker.keep state report
   let env ← state.startFile setup imports
   let options ← Language.Lean.reparseOptions worker.settings.options
   let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
     (headerStx? := header)
-  session.set (if request.record then some (Session.new request.recordings) else none)
+  return (worker, finish request inputCtx header parserState messages env options report)
+where
+  finish (request : CheckRequest) (inputCtx : Parser.InputContext) (header : HeaderSyntax)
+    (parserState : Parser.ModuleParserState) (messages : MessageLog) (env : Environment) (options : Options)
+    (report : StateReport) : IO Json := do
+  let setup := request.setup
+  startSession setup.name request.recordings
   let snapshot ← startCommands inputCtx header parserState messages env options
   let snapshots := Language.toSnapshotTree snapshot
-  let hasErrors ← snapshots.runAndReport options (json := true)
+  let (messages, hasErrors) ← collectMessages snapshots
+  let recorded ← endSession setup.name
   let some final := Language.Lean.waitForFinalCmdState? snapshot
-    | return (worker, json% { "ok": false })
-  let recorded := (← session.swap none).getD (Session.new #[])
-  let mut answer := json% {
+    | return json% { "ok": false, "messages": $(messages) }
+  let trees := snapshots.getAll.filterMap (·.infoTree?)
+  let answer := json% {
     "ok": $(!hasErrors),
     "leanVersion": $(Lean.versionString),
     "addedModules": $(report.addedModules),
-    "hasLeanOrder": $(report.hasLeanOrder),
+    "widenedModules": $(report.widenedModules),
+    "messages": $(messages),
     "resolveMilliseconds": $(report.resolveMilliseconds),
     "buildMilliseconds": $(report.buildMilliseconds),
     "extensionProblem": $(report.extensionProblem),
     "replayed": $((recorded.blocks.filter (·.content matches .inl _)).size),
     "searched": $((recorded.blocks.filter (·.content matches .inr _)).size),
-    "failedReplays": $(recorded.failedReplays),
+    "replayMilliseconds": $(recorded.replayMicroseconds / 1000),
+    "searchMilliseconds": $(recorded.blocks.foldl (fun sum block => sum + block.content.elim (fun _ => 0) (·.microseconds)) 0 / 1000),
+    "reasons": $(Json.mkObj (recorded.reasons.toList.map fun (reason, count) => (reason, toJson count))),
     "recordings": $(recordingsOf recorded)
   }
   if hasErrors then
-    return (worker, answer)
+    return answer
   let mut env := final.env
   let logTasks := Language.Lean.foldCmdSnaps? snapshot #[]
     (· ++ ·.elabSnap.resultSnap.get.codeQualityEntryTasks) |>.getD #[]
@@ -159,15 +172,12 @@ public def checkFile (worker : Worker) (request : CheckRequest) : IO (Worker × 
   let finalOptions := final.scopes[0]!.opts
   let lintedEnv ← Linter.recordLints inputCtx.fileMap env (collectCommandLints snapshots none #[])
   writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOptions) lintedEnv request.olean
-  let trees := snapshots.getAll.filterMap (·.infoTree?)
   let (references, decls) ← (Server.findModuleRefs inputCtx.fileMap trees (localVars := false)).toLspModuleRefs
   let ilean : Server.Ilean :=
     { module := setup.name, directImports := Server.collectImports header, references, decls }
   IO.FS.writeFile request.ilean (toJson ilean).compress
   let c ← Compiler.LCNF.emitC setup.name |>.toIO' { fileName := request.source.toString, fileMap := default } { env }
   IO.FS.writeFile request.c c
-  if request.reportUses then
-    answer := answer.mergeObj (json% { "uses": $(usedModules env trees) })
-  return (worker, answer)
+  return answer
 
 end Loial

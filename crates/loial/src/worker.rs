@@ -1,7 +1,7 @@
 //! Talking to a resident Lean worker.
 //!
-//! The protocol has one JSON object per line in each direction. A worker marks its answers with `ANSWER_MARK`; any
-//! other line that it prints is a message about the file that it is checking, as `lean --json` prints them.
+//! The protocol has one JSON object per line in each direction. Answers come in any order, so each has the `id` of its
+//! request. A worker marks them with `ANSWER_MARK`; any other line was printed by code that a file runs.
 
 use crate::usage::{Usage, usage_of, wait_with_usage};
 use serde_json::Value;
@@ -12,20 +12,38 @@ use std::time::{Duration, Instant};
 
 const ANSWER_MARK: &str = "\u{1e}loial ";
 
+/// Marks what a quick check says about one command, before its answer.
+const COMMAND_MARK: &str = "\u{1e}loial-command ";
+
+pub enum Event {
+    Answer(Value),
+    Command(Value),
+    /// Printed by code that a file runs.
+    Printed(String),
+}
+
 pub struct Answer {
     pub value: Value,
-    pub messages: Vec<String>,
-    pub elapsed: Duration,
-    /// Everything since the answer before, or since the start of the process.
-    pub processor_time: Duration,
+    /// Lines that were printed since the answer before, by any of the files.
+    pub printed: Vec<String>,
+}
+
+impl Answer {
+    pub fn id(&self) -> Option<u64> {
+        self.value["id"].as_u64()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.value["error"].as_str()
+    }
 }
 
 pub struct Worker {
     process: Child,
     input: ChildStdin,
     lines: Receiver<String>,
-    /// The part of its processor time that is in earlier answers.
-    reported: Duration,
+    /// Came in the same line as something else.
+    next: Option<Event>,
     is_collected: bool,
 }
 
@@ -47,45 +65,83 @@ impl Worker {
                 }
             }
         });
-        Ok(Worker { process, input, lines, reported: Duration::ZERO, is_collected: false })
+        Ok(Worker { process, input, lines, next: None, is_collected: false })
     }
 
-    /// Sends a request and waits for its answer. After an error, the worker can't be used anymore.
-    pub fn ask(&mut self, request: &Value, time_limit: Duration) -> Result<Answer, String> {
+    /// Sends a request, and doesn't wait. After an error here or in `receive`, the worker can't be used anymore.
+    pub fn send(&mut self, request: &Value) -> Result<(), String> {
+        writeln!(self.input, "{request}").and_then(|()| self.input.flush()).map_err(|_| "the worker has ended".into())
+    }
+
+    /// Waits for whatever comes next. `None` if nothing came in time.
+    pub fn next_event(&mut self, time_limit: Duration) -> Result<Option<Event>, String> {
+        if let Some(event) = self.next.take() {
+            return Ok(Some(event));
+        }
+        let line = match self.lines.recv_timeout(time_limit) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err("the worker ended without an answer".into()),
+        };
+        // Code that a file runs can print without a line end, so a mark needn't start the line.
+        let (before, event) = if let Some((before, value)) = line.split_once(ANSWER_MARK) {
+            (before, Event::Answer(read_value(value)?))
+        } else if let Some((before, value)) = line.split_once(COMMAND_MARK) {
+            (before, Event::Command(read_value(value)?))
+        } else {
+            return Ok(Some(Event::Printed(line)));
+        };
+        if before.is_empty() {
+            return Ok(Some(event));
+        }
+        self.next = Some(event);
+        Ok(Some(Event::Printed(before.into())))
+    }
+
+    /// Waits for the next answer.
+    pub fn receive(&mut self, time_limit: Duration) -> Result<Answer, String> {
         let start = Instant::now();
-        writeln!(self.input, "{request}").and_then(|()| self.input.flush()).map_err(|_| "the worker has ended")?;
-        let mut messages = Vec::new();
+        let mut printed = Vec::new();
         loop {
-            let line = match self.lines.recv_timeout(time_limit.saturating_sub(start.elapsed())) {
-                Ok(line) => line,
-                Err(RecvTimeoutError::Timeout) => return Err(format!("no answer within {time_limit:?}")),
-                Err(RecvTimeoutError::Disconnected) => return Err("the worker ended without an answer".into()),
-            };
-            // Code that a file runs can print without a line end, so the mark needn't start the line.
-            let Some((before, answer)) = line.split_once(ANSWER_MARK) else {
-                messages.push(line);
-                continue;
-            };
-            if !before.is_empty() {
-                messages.push(before.to_string());
+            match self.next_event(time_limit.saturating_sub(start.elapsed()))? {
+                Some(Event::Answer(value)) => return Ok(Answer { value, printed }),
+                Some(Event::Printed(line)) => printed.push(line),
+                Some(Event::Command(_)) => {}
+                None => return Err("the worker didn't answer in time".into()),
             }
-            let elapsed = start.elapsed();
-            let total = usage_of(self.process.id()).unwrap_or_default().processor_time;
-            let processor_time = total.saturating_sub(std::mem::replace(&mut self.reported, total));
-            let value = serde_json::from_str(answer).map_err(|problem| format!("unreadable answer: {problem}"))?;
-            return Ok(Answer { value, messages, elapsed, processor_time });
         }
     }
 
-    /// Ends the worker. Returns its memory, and the processor time since the last answer. A worker keeps nothing that
-    /// is worth saving, so it needn't end by itself.
+    /// Sends a request and waits for its answer, when nothing else is running.
+    pub fn ask(&mut self, request: &Value, time_limit: Duration) -> Result<Answer, String> {
+        self.send(request)?;
+        let answer = self.receive(time_limit)?;
+        match answer.error() {
+            Some(problem) => Err(problem.into()),
+            None => Ok(answer),
+        }
+    }
+
+    pub fn process_id(&self) -> u32 {
+        self.process.id()
+    }
+
+    /// What the process has used so far.
+    pub fn usage(&self) -> Usage {
+        usage_of(self.process.id()).unwrap_or_default()
+    }
+
+    /// Ends the worker and returns what it used. It keeps nothing that is worth saving, so it needn't end by itself.
     pub fn stop(mut self) -> Usage {
         let _ = self.process.kill();
         let usage = wait_with_usage(&mut self.process);
         self.is_collected = usage.is_ok();
-        let usage = usage.map(|(_, usage)| usage).unwrap_or_default();
-        Usage { processor_time: usage.processor_time.saturating_sub(self.reported), ..usage }
+        usage.map(|(_, usage)| usage).unwrap_or_default()
     }
+}
+
+fn read_value(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|problem| format!("unreadable answer: {problem}"))
 }
 
 impl Drop for Worker {
@@ -112,15 +168,17 @@ mod tests {
 
     #[test]
     fn answers_are_separated_from_messages() {
-        let answer = ask_shell(r#"echo '{"severity":"warning"}'; printf 'printed\036loial {"ok":true}\n'"#).unwrap();
+        let reaction = r#"echo '{"severity":"warning"}'; printf 'printed\036loial {"ok":true}\n'"#;
+        let answer = ask_shell(reaction).unwrap();
         assert_eq!(answer.value, json!({"ok": true}));
-        assert_eq!(answer.messages, [r#"{"severity":"warning"}"#, "printed"]);
+        assert_eq!(answer.printed, [r#"{"severity":"warning"}"#, "printed"]);
     }
 
     #[test]
     fn silent_and_broken_workers_are_errors() {
-        assert!(ask_shell("exec sleep 5").err().unwrap().contains("no answer"));
+        assert!(ask_shell("exec sleep 5").err().unwrap().contains("in time"));
         assert!(ask_shell("exit 1").err().unwrap().contains("ended"));
+        assert!(ask_shell(r#"printf '\036loial {"error":"broken"}\n'"#).err().unwrap().contains("broken"));
         assert!(ask_shell(r"printf '\036loial nonsense\n'").err().unwrap().contains("unreadable"));
     }
 }

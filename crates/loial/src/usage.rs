@@ -13,6 +13,8 @@ pub struct Usage {
     pub peak_resident_bytes: u64,
     /// The largest amount of memory that belongs to this process alone. Zero where the system doesn't say.
     pub peak_private_bytes: u64,
+    /// As it is now, while the process runs.
+    pub private_bytes: u64,
 }
 
 /// Waits for a process and returns what it used, without the processes that it started itself and didn't wait for.
@@ -49,6 +51,7 @@ pub fn wait_with_usage(child: &mut Child) -> io::Result<(ExitStatus, Usage)> {
         processor_time: time_value(resources.ru_utime) + time_value(resources.ru_stime),
         peak_resident_bytes: resources.ru_maxrss as u64 * resident_unit,
         peak_private_bytes: before_collection.peak_private_bytes,
+        private_bytes: 0,
     };
     Ok((ExitStatus::from_raw(status), usage))
 }
@@ -73,6 +76,7 @@ pub fn usage_of(process: u32) -> io::Result<Usage> {
         processor_time: duration_of_ticks(information.ri_user_time + information.ri_system_time),
         peak_resident_bytes: information.ri_resident_size,
         peak_private_bytes: information.ri_lifetime_max_phys_footprint,
+        private_bytes: information.ri_phys_footprint,
     })
 }
 
@@ -97,12 +101,43 @@ pub fn usage_of(process: u32) -> io::Result<Usage> {
     // SAFETY: this only reads a constant of the system.
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     let status = std::fs::read_to_string(format!("/proc/{process}/status"))?;
-    let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse().ok());
+    let status_field = |name: &str| {
+        let kilobytes = |line: &str| line.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok();
+        status.lines().find_map(kilobytes).unwrap_or(0) * 1024
+    };
     Ok(Usage {
         processor_time: Duration::from_secs_f64(ticks as f64 / ticks_per_second),
-        peak_resident_bytes: peak.unwrap_or(0) * 1024,
+        peak_resident_bytes: status_field("VmHWM:"),
         peak_private_bytes: 0,
+        private_bytes: status_field("RssAnon:"),
     })
+}
+
+/// How many threads of a running process are busy: running, or ready to run and waiting for a core.
+#[cfg(target_os = "macos")]
+pub fn busy_threads(process: u32) -> io::Result<usize> {
+    let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: a zeroed `proc_taskinfo` is valid, and the call writes at most `size` bytes to it.
+    unsafe {
+        let mut information: libc::proc_taskinfo = std::mem::zeroed();
+        let buffer = (&raw mut information).cast::<libc::c_void>();
+        if libc::proc_pidinfo(process as libc::c_int, libc::PROC_PIDTASKINFO, 0, buffer, size) != size {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(information.pti_numrunning as usize)
+    }
+}
+
+/// How many threads of a running process are busy: running, or ready to run and waiting for a core.
+#[cfg(target_os = "linux")]
+pub fn busy_threads(process: u32) -> io::Result<usize> {
+    let mut count = 0;
+    for thread in std::fs::read_dir(format!("/proc/{process}/task"))? {
+        // A thread can end in the meantime.
+        let statistics = std::fs::read_to_string(thread?.path().join("stat")).unwrap_or_default();
+        count += usize::from(statistics.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('R')));
+    }
+    Ok(count)
 }
 
 #[cfg(test)]

@@ -59,7 +59,8 @@ pub fn report(folder: &Path, reference: &str, others: &[String]) -> Result<Strin
             run.count("fallback"),
             seconds(None, "processor_ms"),
             seconds(Some("load"), "processor_ms"),
-            seconds(None, "elapsed_ms"),
+            // Files that run side by side have more time together than the run.
+            if run.count("run") > 0 { seconds(Some("run"), "elapsed_ms") } else { seconds(None, "elapsed_ms") },
             run.largest_gigabytes("resident_bytes"),
             run.largest_gigabytes("private_bytes"),
         )

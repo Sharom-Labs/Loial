@@ -1,12 +1,28 @@
 # Design
 
-This is a plan, not a description of finished software. What exists, with tests, is the Rust side of the experiment
-below: the commands `plan`, `limits`, `experiment`, `report`, and `show`, the format of the recordings, and the crate
-`loial-decide`. The Lean worker in `worker/` is written but **has never been compiled or run**.
+Loial is a command line tool, made for AI agents first. It doesn't support editors or language servers; Lake does.
+
+What exists: checking a list of files with one resident worker (`loial experiment`), recorded proofs, and a comparison
+with Lean's standard build. `loial check`, for one file while it is being edited, is written but not finished.
+Everything else here is a plan.
 
 Statements about Lean and Lake come from the sources of v4.36.0; paths are relative to `src/lean` of the toolchain,
 with Lake below `lake/`. Numbers about "our library" are from a library of about 3,600 files that builds on Mathlib
 and uses the module system.
+
+## What has to be the same
+
+The question is "Did we prove what we wanted to prove?" So a result counts as equal to one of Lean's standard build if
+
+- every declaration has the same statement, and every definition the same value, after elaboration,
+- every declaration rests on the same axioms, and
+- the kernel accepts it.
+
+Steps of a proof search, the finished proofs, the order of modules, and the bytes of compiled files may differ.
+
+**Loial never calls something checked that Lean would reject.** There is one exception, and Loial says when it applies:
+a proof that is reused or replayed is checked by the kernel, but whether its search would still succeed today isn't
+tested. `--fresh` and every release run without that.
 
 ## Parts
 
@@ -61,23 +77,35 @@ from one that has imported A:
 
 The view would be wider than after an import, so B could pass by accident. That is ruled out, also for quick checks.
 
-**But a state can be extended by a compiled file.** After A is checked and written, the worker reads A's compiled file
-and adds it to a kept state, exactly as an import would: its public constants go into the first stage under a new
-module number, and its entries into `importedEntries`. An extension's state has to be computed again only if A has
-entries for it, and scoped extensions (`simp` lemmas, instances, notation) can continue from where they were
-(`ScopedEnvExtension.lean`, `addImportedFn`). Modules with initializers take the usual way. Nothing of A is visible that
-an import wouldn't show, and files are written as always.
+**But a state can be extended by a compiled file.** The worker reads A's compiled file and adds it to a kept state, as an
+import would: its public constants go into the first stage under a new module number, and its entries into
+`importedEntries`. An extension's state is computed again only if A has entries for it, and scoped extensions (`simp`
+lemmas, instances, notation) continue from where they were (`ScopedEnvExtension.lean`, `addImportedFn`). Nothing of A is
+visible that an import wouldn't show. The exported data of a file that was just checked can be used in the same way
+from memory, so checked files can pile up without showing what they hide.
 
-So the worker keeps a tree of states: base imports; base and A; base, A, and B. After an edit of A it goes on from the
-state before A. A file that needs results of two workers isn't a special case: the results are files, and any worker
-can add them.
+**Modules that are already there can become more visible.** Files see the same module differently: publicly or not, with
+its data or only its code, while elaborating or only at run time. A state can gain visibility in place. It can't lose
+any, so a file starts only from a state that shows at most what it imports.
+
+**Initializers** run once per module and process (`runInitAttrForMod` in `Compiler/InitAttr.lean`). If the first file sees
+a module only for run time, Lean skips some of them but marks the module as done, and a later file would miss them. The
+worker keeps its own list, and runs the skipped ones when they are needed.
+
+**A state never shows more than the file imports.** We tried states that show a little more, with a check afterward of
+what the file had used. For two of 23 files, a search found something in a module that the file doesn't import. Its
+result would have been a right proof, but not one that Lean finds with these imports, and the file had to be checked
+twice. Exact states cost about 0.1 s at the median, and rule this out.
+
+**Where to start.** For many files, the worker first looks at what all of them import, and at what at least half of them
+import, and builds these two states. For one file that is being edited, its own state is enough.
 
 ### Module order
 
 Lean numbers modules in the order in which it first meets them, and extensions process entries in that order. For
 `simp` lemmas and instances of equal priority, the order can decide which one is tried first. A state that was
-extended has the added modules last. If that isn't their place in Lean's order, the result can differ from a standard
-build, although every proof is right. The worker reports for each file whether the order is Lean's.
+extended has the added modules last. So a search can take another way than in a standard build. By the criterion above,
+that is no error: the statements are compared, and the kernel checks the proof.
 
 For our 3,617 files, with modules added to the best state that has nothing the file doesn't import:
 
@@ -85,66 +113,38 @@ For our 3,617 files, with modules added to the best state that has nothing the f
 |---|--:|--:|
 | from nothing | 4,959 | |
 | all states kept | 4 | 22 |
-| the last 256 states kept | 5 | 55 |
 | the last 64 states kept | 7 | 76 |
 | the last 16 states kept | 34 | 834 |
-| all states kept, and Lean's order | 601 | 902 |
-
-Lean's order costs so much because import lines are sorted by name, which often puts a project's own modules before
-the library's. Loial will manage import lines, and can write the shared base first. That would bring the two rows
-closer together. How close hasn't been counted.
-
-Each extended state copies three hash tables, because they aren't persistent (`Environment.lean:243`), and one array
-per extension. This, and the memory of 64 states, is what the experiment has to measure. If it is too much, building
-the tables from modules that are already in memory (`exact-imports` below) still saves the reading.
 
 ### Other ways
 
-- **Same import lines only.** Always exact, but of 3,617 files 2,471 share their import lines with no other file in
-  the same round.
-- **Shared superset.** Load what many files need. With at most 50 additional modules per file, 314 loads are enough
-  for our library instead of 2,613; with 200, 106. But the result can't be shown to equal a standard one (see "What a
-  file used"). It remains for quick feedback, if extending states turns out to be slow.
-- **Lean's saved states** (`--incr-header-save`, `--incr-load`). Lean writes the state after the imports to a file and
-  maps it, with all compiled imports, in later processes (`IncrSnapshot` in `Lean/Elab/Frontend.lean`). It is used only
-  if the header is identical, with positions and spaces (`Language/Lean.lean`, `parseHeader`); otherwise Lean silently
-  imports as usual. It still needs a process per file, maps every module, and runs all initializers again. Options and
-  libraries of the new file are ignored in favor of the saved ones.
+- **A shared superset** of what many files need is ruled out, see above.
+- **Lean's saved states** (`--incr-header-save`, `--incr-load`) still need a process per file, map every module, and run
+  all initializers again. They are used only if the header is identical (`Language/Lean.lean`, `parseHeader`).
 
 ### What stays behind in a process
 
 - Initializers run once per module and process (`Compiler/InitAttr.lean:48`). What they register (extensions,
-  attributes, options, linters, parser aliases) stays registered. A process that has loaded more modules writes
-  extensions in another order (`computeExtEntries`, `Environment.lean:2180`), so compiled files can differ in bytes
-  with equal content.
+  attributes, options, linters, parser aliases) stays registered.
 - Facts that Lean derives on demand, such as `foo.eq_1`, are kept in a reference inside the environment
   (`realizeMapRef`, `Environment.lean:542`) that all files from one state would share. The worker gives every file a
   new one.
 - Caches for `exact?`, `rw?`, and similar searches in Lean and Mathlib depend on the first environment that filled
   them. Files that use these need a fresh process. They don't belong into a finished library anyway.
-- Modules that were read can't be unloaded. After recompiling A many times, a worker has to be replaced.
+- Kept states are marked as permanent (`Runtime.markPersistent`), as Lean does it after an import. Without that, all
+  threads count references to the large tables with atomic operations, and work in such a state was clearly slower. But
+  permanent means that their memory is never freed. So a worker is replaced when it has too much memory.
 
 ## What a file used
 
-Lean already computes this for `lake shake`: the constants in finished declarations, and the modules that elaboration
-has recorded in addition (`Lean/ExtraModUses.lean`), such as those of `simp` lemmas, `simprocs`, notation, macros,
-coercions, and attributes. The worker adds options, which Lean doesn't record, from the info trees.
+Lean computes this for `lake shake`: the constants in finished declarations, and the modules that elaboration has
+recorded in addition (`Lean/ExtraModUses.lean`), such as those of `simp` lemmas, `simprocs`, notation, macros,
+coercions, and attributes. Options are missing there, but they are in the info trees. What can't be seen at all: lemmas
+and instances that were tried without success, names that were not there, and what a discarded branch of `first` or
+`try` used.
 
-| | Visible afterward | Needs tracking | Can't be seen |
-|---|---|---|---|
-| Constants, instances in terms | in the terms | | |
-| `simp` lemmas, `simprocs` | in the terms, or recorded by Lean | | tried without success |
-| Notation, macros, tactics, attributes | recorded by Lean | | |
-| Options | in the info tree | | |
-| Definitions unfolded on the way | | counted by Lean with `diagnostics` (`Meta/Basic.lean:896`) | |
-| Instances tried | | successful ones counted (`Meta/Basic.lean:917`) | failed searches |
-| Unification hints | | not recorded | |
-| Name lookup | the name that was found | | names that were not there |
-| Branches of `first` and `try` | | | recorded uses are undone with the branch |
-
-"The file refers only to what it imports" can therefore be decided. "A standard build would give the same" can't. An
-additional lemma that ends up in the proof is found. One that made `simp` fail, so that `first` took its other branch,
-is not. This is the reason for states with exact imports.
+This is good enough to propose imports, and to decide what has to be rechecked after a change. It isn't a proof that a
+standard build would give the same.
 
 ## Rechecking only what uses a change
 
@@ -211,9 +211,8 @@ finished proofs (next section). The file is checked from the kept state again; s
 elaborated; each proof whose goal and text are unchanged is replayed. This needs no rules about `open`, `variable`,
 `notation`, or options: if one of them changes the meaning of a statement, the goal's fingerprint changes, and the
 search runs again. If the statement of a used declaration has changed, the replayed proof doesn't pass the kernel, and
-the search has to run again. In its first version, the worker learns this only at the end, and the whole file is
-checked again without recordings. Checking each replayed proof by itself would avoid that, but costs a second check by
-the kernel. The experiment has to show whether it is worth it.
+the search has to run again. The worker learns this only at the end, and the whole file is checked again without
+recordings. In the experiment below, that never happened.
 
 Keeping the results themselves would save the statements, too. `replayConsts` (`Environment.lean:2907`) can add
 finished constants to another environment. It would be allowed for a declaration only if
@@ -246,12 +245,14 @@ kind.
 
 The worker takes the place of Lean's elaborator for tactic blocks (an additional built-in entry for `tacticSeq`, which
 Lean asks first and which isn't written to compiled files). For the outermost block of a proof, it computes the
-fingerprints, replays a matching recording, or lets Lean run the block and records the result. It doesn't record goals
-with metavariables or `let` variables, goals that aren't propositions, and blocks that add definitions.
+fingerprints, replays a matching recording, or lets Lean run the block and records the result. Theorems and definitions
+that the block has added on the way, such as `match_1`, become part of the recorded proof. It doesn't record goals with
+metavariables or `let` variables, or goals that aren't propositions.
 
-Lean has parts of this. `bv_decide` can keep a certificate in a file (`Elab/Tactic/BVDecide.lean`), and Mathlib's `says`
-writes a replacement into the source. A theorem's finished proof is also in the previous `.olean.private`, but only as
-a whole, and only for that Lean version.
+**The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
+proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
+same, and if everything that the proof names still says the same. This needs no files of its own, and works for the
+first check.
 
 A replayed block has no info trees and gives no warnings from inside, so `.ilean` data and linter messages are
 incomplete. Builds that need them, such as releases, run without replay.
@@ -314,14 +315,15 @@ On the graph of our library, with one core per file, costs from profiles, and 1,
 for 8 cores takes 6,779 s and the lower limit is 6,751 s. The longest chain has 1,253 s, so with 8 cores the amount of
 work is the limit, not the order. These are calculated times, not measured ones.
 
-For a clean build, a worker simply goes on along the order and adds each result to its state. The kept states are for
-edits.
+**One limit for everything.** `-j N` is the number of cores for all that a command does: files side by side, and proofs
+within a file. One worker checks up to N files at once. Each check is a task in Lean's pool of N threads, in which the
+proofs run, too, so files and proofs share the threads without a plan for each file. The driver waits meanwhile.
 
 ## Trust
 
 - The kernel checks every proof, also with recordings.
 - A standard build must accept the project. A comparison mode builds it both ways and reports every difference.
-- When Loial isn't sure, it falls back to the standard way for that file.
+- If a worker fails, `lean` checks the files that it had.
 
 Two sentences about `loial-decide` are meant to be proved later, by translating the crate to Lean (with Aeneas, for
 example):
@@ -337,57 +339,101 @@ been tried.
 names gaps in it. It also assumes that the driver reports changes correctly and does what the crate decides. No proof
 about the crate replaces the comparison with a clean build.
 
-## Compiled files
+## Checking while editing
 
-The worker writes a file with Lean's own `writeModule`, from a state that names the file's own imports. With exact
-imports in Lean's order, equal content is expected. Equal bytes are not certain: extensions are written in the order in
-which the process has registered them, and Lean avoids names that exist already when it makes up new ones. A file from
-a shared superset has a further problem: facts such as `foo.eq_1` may exist in a module that the file doesn't import,
-and then aren't made again. The experiment compares bytes first, and looks for the cause of every difference.
+An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.
+
+- **One resident process per project folder**, started by the first request. It ends after ten idle minutes.
+- **The edited declaration comes first.** Commands before the edit are kept with their results, as in an editor. Its
+  answer comes as soon as it has one, with the time that it took itself and the time that Loial added.
+- **The rest of the file** is elaborated again, with the proofs of unchanged theorems from the last version.
+- **Then the files that import it**, if they name something that says something else now. The others are counted as open.
+- **Imports without a compiled file** for their source are checked first, and stay in memory.
+- **Never an old answer.** Sources are compared by content at the start and at the end. Compiled files count if Lake's
+  trace says that they were made from this source and these imports.
+- **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
+  checked". Lean gives no message for a command that is stopped, so nothing of a stopped check is used.
+- `sorry`, and axioms that weren't there before, are never passed.
+
+Still to come, for agents:
+
+- One command does everything. It starts or finds the process, and notices what has changed. Without a file name, it
+  checks what differs from the last commit, and what depends on it.
+- The output is short, and its form doesn't change. Success is one line with the number of declarations, the proofs that
+  were replayed and searched, and the time. A failure has the place, the declaration, Lean's message, and the
+  remaining goals. Long ones are cut, with a note on how to see all. `--json` is for programs.
+- The exit code is 0 for "checked", 1 for "rejected by Lean", and 2 for "not checked", and the output of the last one
+  begins with these words.
+- A message says what to do next: similar names for an unknown one, the missing import, the declaration with `sorry`.
+
+Leaf edits in our library, with a new line at the start of one proof, ten times for each place. The worker had four
+threads, on a busy machine, and was asked directly, without the `loial` command. Median and worst in seconds:
+
+| File | Edited theorem | Answer for it | The proof itself | Everything else | Whole file |
+|---|---|--:|--:|--:|--:|
+| 159 lines | first | 1.50 / 1.96 | 1.45 / 1.92 | 0.05 / 0.06 | 1.68 / 2.11 |
+| | last | 1.88 / 2.57 | 1.82 / 2.48 | 0.06 / 0.09 | 1.95 / 2.65 |
+| 1,518 lines | first | 1.16 / 2.29 | 1.10 / 2.24 | 0.05 / 0.06 | 6.70 / 9.58 |
+| | middle | 2.18 / 3.71 | 1.92 / 3.55 | 0.12 / 1.96 | 6.64 / 8.83 |
+| | last | 0.66 / 3.36 | 0.49 / 0.56 | 0.15 / 3.26 | 0.94 / 3.66 |
+
+The first request after the start took 4.7 s and 10.6 s. One run of Lean over the whole file took 3.6 s and 17.1 s.
 
 ## The experiment
 
 54 files of our library, chosen by a fixed rule: in each chapter, files at even steps of the sorted costs, two files of
-statements and three to five of proofs; four shared files; and two of the most expensive below 90 s. Their profiles add
-up to 475 s.
+statements and three to five of proofs; four shared files; and two of the most expensive below 90 s.
+`loial experiment CONFIGURATION RUN standard` checks them with one `lean` process per file, and `... loial` with one
+worker. The first run with Loial records, and the next one replays. `loial facts` and `loial report` compare all
+declarations.
 
-`loial experiment CONFIGURATION RUN METHOD [record | replay]` checks them in one way, one after the other:
+Four cores, one run each, on a machine with other builds, so the times are provisional:
 
-| Method | What it shows |
-|---|---|
-| `standard` | one `lean` process per file, as Lake starts it |
-| `saved-header` | Lean's saved states |
-| `worker-per-file` | what the worker itself costs, and what recordings save without sharing |
-| `same-imports` | a worker for files with the same import lines |
-| `shared-superset` | one state for many files, with a check of what each file used |
-| `exact-imports` | a new state for each file, from modules in memory |
-| `kept-states` | kept states that are extended |
+| | Processor time | Elapsed |
+|---|--:|--:|
+| `lean`, four files at once | 362 s | 97 s |
+| Loial, recording | 275 s | 106 s |
+| Loial, replaying | 66 s | 32 s |
 
-The last four also run with `record` and `replay`. The standard way runs twice, to see how much results differ by
-themselves, and once more with Mathlib's tactics compiled.
-
-Processor time counts first, because elapsed time depends on what else the machine does. Then come elapsed time and
-the largest memory. Everything counts: starting a worker, loading, failed checks, and the standard check after them.
-`loial report` compares all compiled files, the `.ilean` data, the C code, and the messages byte by byte with the
-standard run.
-
-What decides:
-
-- `kept-states` against `exact-imports`: if extending a state isn't clearly cheaper, it isn't worth its code.
-- Files with Lean's module order against files with another one: do results differ in practice?
-- Replay against search per file, and the size of recordings.
+- All 783 declarations have the same statements, values, and axioms as with `lean`, both times.
+- All 321 recorded blocks were replayed. Another 22 can't be recorded, because their goals contain `let` variables.
+- Every file but the first ones extended a kept state. That took 0.08 s at the median, and 0.57 s at most. Loading
+  took about 4 s more, once.
+- A first run isn't faster by the clock. It has to find the proofs, and that is most of the time.
+- The worker had 3.8 GB of private memory in the end, against up to 0.8 GB for one `lean` process. What holds it isn't
+  known yet. That has to be solved before a run over thousands of files.
+- The recordings are large: 46.6 MB for 0.79 MB of source, 11.3 MB with zstd, and 10.9 MB in a Git pack. Without the 180
+  searches below 100 ms they lose 4% of their size, and without those below 1 s 40%, but then 22% of the search time
+  comes back. So leaving out cheap proofs isn't enough.
 
 ## Next steps
 
-1. Compile the worker, run the experiment, and choose.
-2. Quick checks while editing, with kept states and recordings.
-3. Rechecks by declaration.
-4. Full builds with the planned order, and the comparison mode.
-5. Imports, found and written automatically.
+1. `loial check`, finished, with tests for everything that could make it say "passed" wrongly.
+2. Full builds: compiled files that Lake accepts, going on after an interruption, the planned order, remembered costs.
+3. Rechecks by declaration in full builds, and a mode that compares with a clean build.
+4. Shared compiled files (below).
+5. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.
+6. Imports, found and written automatically.
+
+## Later ideas
+
+**Shared compiled files.** Several working copies of a project differ in a few files, but each has its own compiled
+files. For our library, one build folder has 16.6 GB: 8.7 GB for Lake's `setup.json` files (about 1.9 MB per module, the
+full list of what it sees), 5.6 GB for `.olean.private`, 1.1 GB for `.olean`, 0.6 GB of C code, and 0.5 GB of the rest.
+
+- A base has the compiled files of one commit. It is read only, and is replaced, never edited. Files are named by a key
+  from the source, the keys of the imports, the options, and the Lean version.
+- A working copy keeps only modules with another key, and finds everything else in the base.
+- Loial doesn't write setup lists to disk, and C code only where something is compiled to machine code.
+- One command removes what no working copy and no base refers to.
+- Open: how Lake and editors find these files. Lake has an artifact cache (`LAKE_ARTIFACT_CACHE`) that may do much of
+  this already, so it comes first.
+- Open: whether `.olean.private` can be left out. Checking proofs again, `import all`, and `#print axioms` need it.
+
+**One process for several working copies** would load Mathlib only once. But a mistake in telling their versions apart
+would give wrong answers, and one endless proof could hold up everyone. Finished files can be shared without that.
 
 ## Open questions
 
-- What do a kept state and its extension cost in time and memory?
-- How large are finished proofs as text, and how long does reading them take?
-- How often does a module order other than Lean's change a result?
+- How large are recordings as Git stores them, and do they belong into version control?
 - Do all of Mathlib's extensions compute the same state when they are extended?

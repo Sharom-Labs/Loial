@@ -50,9 +50,13 @@ public abbrev FindConstant := Name → Option ConstantInfo
 
 public abbrev FingerprintM := StateT State (ReaderT FindConstant Id)
 
-/-- Whether Lean has made the name up. The mark of private names doesn't count. -/
+/-- Whether Lean has made up a part of the name. The mark of private names doesn't count. -/
 public def hasMadeUpName (name : Name) : Bool :=
-  (privateToUserName name).isInternalDetail
+  isMadeUp (privateToUserName name)
+where
+  isMadeUp : Name → Bool
+    | .anonymous => false
+    | name@(.str parent _) | name@(.num parent _) => name.isInternalDetail || isMadeUp parent
 
 private partial def ofLevel : Level → Fingerprint
   | .zero => seeded 10

@@ -14,8 +14,7 @@ pub fn write_facts(configuration: &Configuration, runs: &[String]) -> Result<(),
     let graph = ModuleGraph::read(&configuration.source_roots, &configuration.modules)?;
     let setup_path = |module: &str| configuration.setup_root.join(relative_module_path(module, "setup.json"));
     let setups = configuration.modules.iter().map(|m| read_setup(&setup_path(m))).collect::<Result<Vec<_>, _>>()?;
-    let merged = configuration.output.join("facts.setup.json");
-    std::fs::write(&merged, merge_setups(&setups)?.to_string()).map_err(|e| format!("{}: {e}", merged.display()))?;
+    let merged = merge_setups(&setups)?;
     let mut worker = Worker::start(configuration.command(&configuration.worker))?;
     let mut is_loaded = false;
     for module in &configuration.modules {
@@ -23,8 +22,8 @@ pub fn write_facts(configuration: &Configuration, runs: &[String]) -> Result<(),
         let header = &graph.modules[index].header;
         let imports: Vec<Value> = header.imports.iter().map(import_to_json).collect();
         if !is_loaded {
-            let request = json!({"command": "load", "setup": merged, "isModule": header.is_module, "imports": imports});
-            ask(&mut worker, &request, configuration)?;
+            let request = json!({"command": "load", "setup": merged, "isModule": header.is_module, "files": [imports]});
+            worker.ask(&request, configuration.time_limit)?;
             is_loaded = true;
         }
         let path =
@@ -32,22 +31,14 @@ pub fn write_facts(configuration: &Configuration, runs: &[String]) -> Result<(),
         let present: Vec<&String> = runs.iter().filter(|run| path(run, "olean").exists()).collect();
         let oleans: Vec<_> = present.iter().map(|run| path(run, "olean")).collect();
         let answer =
-            ask(&mut worker, &json!({"command": "facts", "imports": imports, "oleans": oleans}), configuration)?;
+            worker.ask(&json!({"command": "facts", "imports": imports, "oleans": oleans}), configuration.time_limit)?;
         for (number, run) in present.iter().enumerate() {
             let target = path(run, "facts");
-            std::fs::write(&target, answer["facts"][number].to_string())
+            std::fs::write(&target, answer.value["facts"][number].to_string())
                 .map_err(|e| format!("{}: {e}", target.display()))?;
         }
     }
     Ok(())
-}
-
-fn ask(worker: &mut Worker, request: &Value, configuration: &Configuration) -> Result<Value, String> {
-    let answer = worker.ask(request, configuration.time_limit)?;
-    match answer.value["error"].as_str() {
-        Some(problem) => Err(problem.into()),
-        None => Ok(answer.value),
-    }
 }
 
 /// What differs between two builds of a module.

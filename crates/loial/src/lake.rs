@@ -1,0 +1,135 @@
+//! What Lake wrote down about a compiled module, and whether the module still belongs to its source.
+
+use crate::module_graph::relative_module_path;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+const FACTOR: u64 = 0xc6a4_a793_5bd1_e995;
+
+/// Lean's hash of a string (MurmurHash64A).
+fn string_hash(text: &[u8]) -> u64 {
+    let mut hash = 11 ^ (text.len() as u64).wrapping_mul(FACTOR);
+    let (blocks, rest) = text.as_chunks::<8>();
+    for block in blocks {
+        let mut part = u64::from_le_bytes(*block).wrapping_mul(FACTOR);
+        part ^= part >> 47;
+        hash = (hash ^ part.wrapping_mul(FACTOR)).wrapping_mul(FACTOR);
+    }
+    if !rest.is_empty() {
+        let last = rest.iter().rev().fold(0, |last, byte| last << 8 | u64::from(*byte));
+        hash = (hash ^ last).wrapping_mul(FACTOR);
+    }
+    hash = (hash ^ (hash >> 47)).wrapping_mul(FACTOR);
+    hash ^ (hash >> 47)
+}
+
+/// `mixHash` (`lean_uint64_mix_hash` in `lean.h`).
+fn mix(hash: u64, other: u64) -> u64 {
+    let mut other = other.wrapping_mul(FACTOR);
+    other ^= other >> 47;
+    other ^= FACTOR;
+    (hash ^ other).wrapping_mul(FACTOR)
+}
+
+/// Lake starts every combined hash with this number (`Hash.nil`).
+const START: u64 = 1723;
+
+/// Lake's hash of a source file (`Hash.ofText`).
+pub fn source_hash(text: &str) -> u64 {
+    mix(START, string_hash(text.replace("\r\n", "\n").as_bytes()))
+}
+
+/// The record that Lake keeps beside a compiled module.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    pub source: u64,
+    /// The hashes of `.olean`, `.olean.server`, `.olean.private`, `.ir.sig`, and `.ir`.
+    pub parts: Vec<u64>,
+    /// For each import, which of its parts were visible, and their combined hash.
+    imports: Vec<(String, &'static [usize], u64)>,
+}
+
+/// The names that Lake gives to the combined hashes of an import, and the parts that are in them.
+const IMPORT_KINDS: [(&str, &[usize]); 3] =
+    [(":importArts", &[0]), (":importArts (meta)", &[0, 3, 4]), (":importAllArts", &[0, 1, 2, 3, 4])];
+
+impl Trace {
+    pub fn read(path: &Path, module: &str) -> Option<Trace> {
+        Trace::parse(&std::fs::read_to_string(path).ok()?, module)
+    }
+
+    fn parse(text: &str, module: &str) -> Option<Trace> {
+        let trace: Value = serde_json::from_str(text).ok()?;
+        let hash = |value: &Value| u64::from_str_radix(value.as_str()?.split('.').next()?, 16).ok();
+        let outputs = &trace["outputs"];
+        let mut parts = outputs["o"].as_array()?.iter().map(hash).collect::<Option<Vec<_>>>()?;
+        for part in ["rs", "r"] {
+            parts.extend(hash(&outputs[part]));
+        }
+        let source_name = format!("/{}", relative_module_path(module, "lean").display());
+        let mut source = None;
+        let mut imports = Vec::new();
+        let mut open: Vec<&Value> = trace["inputs"].as_array()?.iter().collect();
+        while let Some(input) = open.pop() {
+            let (Some(name), value) = (input[0].as_str(), &input[1]) else { continue };
+            if let Some(inner) = value.as_array() {
+                open.extend(inner);
+            } else if name.ends_with(&source_name) {
+                source = hash(value);
+            } else if let Some((import, parts)) = split_import(name) {
+                imports.push((import.to_string(), parts, hash(value)?));
+            }
+        }
+        Some(Trace { source: source?, parts, imports })
+    }
+
+    /// Whether this module was compiled against exactly this version of an import.
+    pub fn saw(&self, import: &str, compiled: &Trace) -> bool {
+        self.imports.iter().filter(|(name, ..)| name == import).all(|(_, parts, hash)| {
+            // A module of the old system has only the first part.
+            let present = parts.iter().filter_map(|part| compiled.parts.get(*part));
+            present.fold(START, |all, part| mix(all, *part)) == *hash
+        })
+    }
+}
+
+fn split_import(name: &str) -> Option<(&str, &'static [usize])> {
+    IMPORT_KINDS.iter().find_map(|(kind, parts)| Some((name.strip_suffix(kind)?, *parts)))
+}
+
+/// The compiled files of a module below a folder such as `.lake/build/lib/lean`: for data, and for running code.
+pub fn compiled_parts(folder: &Path, module: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let present = |extensions: &[&str]| {
+        let paths = extensions.iter().map(|extension| folder.join(relative_module_path(module, extension)));
+        paths.filter(|path| path.is_file()).collect()
+    };
+    (present(&["olean", "olean.server", "olean.private"]), present(&["ir.sig", "ir"]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_are_those_of_lean() {
+        // From `#eval (hash "", hash "a", hash "abcdefgh", hash "abcdefghi", mixHash 1 2)`.
+        assert_eq!(string_hash(b""), 9877294847684254529);
+        assert_eq!(string_hash(b"a"), 15917291556903334389);
+        assert_eq!(string_hash(b"abcdefgh"), 4343876127666658534);
+        assert_eq!(string_hash(b"abcdefghi"), 4853633868021991863);
+        assert_eq!(mix(1, 2), 16582581243253999004);
+        assert_eq!(source_hash("a\r\nb"), source_hash("a\nb"));
+    }
+
+    #[test]
+    fn an_import_that_was_compiled_again_is_noticed() {
+        let import = Trace { source: 1, parts: vec![0xf690_0f5f_09ea_b7d2, 2, 3, 4, 5], imports: Vec::new() };
+        let text = r#"{"outputs": {"o": ["0a.olean"], "rs": "0b.ir.sig", "r": "0c.ir"}, "inputs": [
+            ["deps", [["imports", [["A.B:importArts", "f14829b49aeae2fb"], ["A.B transitive imports (public)", "01"]]]]],
+            ["/project/A/C.lean", "0d"], ["isModule: true", "0e"]]}"#;
+        let trace = Trace::parse(text, "A.C").unwrap();
+        assert_eq!((trace.source, &trace.parts[..]), (13, &[10, 11, 12][..]));
+        assert!(trace.saw("A.B", &import));
+        assert!(!trace.saw("A.B", &Trace { parts: vec![7], ..import }));
+    }
+}

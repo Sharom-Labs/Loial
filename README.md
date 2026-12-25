@@ -2,7 +2,10 @@
 
 A build tool for large Lean 4 projects.
 
-**Status: design and first experiments. There is nothing to install yet.**
+**Loial is a command line tool, made for AI agents first.** It doesn't support editors or language servers. If you want
+that, use Lake, which works on the same project.
+
+**Status: first experiments. There is nothing to install yet.**
 
 Lean's standard build starts a new process for every file, and each process loads the file's imports again. In a
 project with thousands of files, that adds up to hours of processor time. Proof searches such as `simp` are also
@@ -20,6 +23,16 @@ Loial's goals:
 
 Lean's kernel checks every proof, as in a standard build. Loial decides what is checked, when, and where, but never
 whether a proof is right.
+
+## Number of cores
+
+`-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within
+a file share N threads. Without it, `LOIAL_JOBS` counts, then `"jobs"` in the configuration, and otherwise all cores
+are used. Anything but a number from 1 up is an error.
+
+A test counts the threads of a worker that are running, many times during a run, and compares them with N
+(`crates/loial/tests/busy_threads.rs`). A few samples are above N: if a proof waits for another one, Lean starts a further
+thread, and both can run for a moment.
 
 The design, with its open questions, is in [docs/design.md](docs/design.md).
 

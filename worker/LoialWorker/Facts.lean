@@ -5,6 +5,8 @@ public import LoialWorker.Imports
 import all Lean.Environment
 import all Lean.Util.CollectAxioms
 import Lean.Data.Json
+import Lean.ReservedNameAction
+import Lean.PrivateName
 
 /-!
 # What a compiled file says
@@ -43,13 +45,15 @@ where
 
 /--
 The declarations of a compiled file with their fingerprints and axioms, and how many entries each extension has.
-Declarations whose names Lean has made up aren't listed: they count by their content where they are used.
+Declarations that Lean has added aren't listed, such as `foo.match_1` or, once a tactic asks for it, `foo.eq_def`. They
+count by their content where they are used.
 -/
-public def factsOf (env : Environment) (olean : System.FilePath) : IO Json := do
-  let parts := #[olean, olean.addExtension "server", olean.addExtension "private"]
-  let parts ← parts.filterM (·.pathExists)
-  let read ← readModuleDataParts parts
-  let some (data, _) := read.back? | throw <| IO.userError s!"{olean} is empty"
+public structure Facts where
+  /-- For each declaration, its fingerprint and the axioms that it rests on. -/
+  public declarations : Std.HashMap Name (String × Array Name) := {}
+  public entries : Array (String × Nat) := #[]
+
+public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let env := env.setExporting false
   let locals := data.constants.foldl (init := ({} : NameMap ConstantInfo)) fun map info => map.insert info.name info
   let find (name : Name) := (locals.find? name).or (env.find? name)
@@ -57,17 +61,28 @@ public def factsOf (env : Environment) (olean : System.FilePath) : IO Json := do
     { local? := locals, env, known := exportedAxiomsExt.getState (asyncMode := .mainOnly) env }
   let mut prints : State := {}
   let mut axioms : NameMap NameSet := {}
-  let mut facts : Array (String × Json) := #[]
+  let mut facts : Std.HashMap Name (String × Array Name) := {}
   for info in data.constants do
-    if hasMadeUpName info.name then
+    if hasMadeUpName info.name || isReservedName env (privateToUserName info.name) || isReservedName env info.name then
       continue
     let (print, newPrints) := (fingerprintConstant info).run prints |>.run find
     prints := newPrints
     let (used, newAxioms) := (search.find info.name).run axioms
     axioms := newAxioms
-    facts := facts.push (info.name.toString, json% [ $(toString print), $(used.toArray.map toString |>.qsort (· < ·)) ])
+    facts := facts.insert info.name (toString print, used.toArray.qsort Name.lt)
   let entries := data.entries.filterMap fun (name, entries) =>
-    if entries.isEmpty then none else some (name.toString, toJson entries.size)
-  return json% { "declarations": $(Json.mkObj facts.toList), "entries": $(Json.mkObj entries.toList) }
+    if entries.isEmpty then none else some (name.toString, entries.size)
+  return { declarations := facts, entries }
+
+/-- The facts of a compiled file. -/
+public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json := do
+  let parts := #[olean, olean.addExtension "server", olean.addExtension "private"]
+  let read ← readModuleDataParts (← parts.filterM (·.pathExists))
+  let some (data, _) := read.back? | throw <| IO.userError s!"{olean} is empty"
+  let facts := factsOf env data
+  let declarations := facts.declarations.toList.map fun (name, print, axioms) =>
+    (name.toString, json% [ $(print), $(axioms.map toString) ])
+  let entries := facts.entries.toList.map fun (name, count) => (name, toJson count)
+  return json% { "declarations": $(Json.mkObj declarations), "entries": $(Json.mkObj entries) }
 
 end Loial
