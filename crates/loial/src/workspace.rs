@@ -16,6 +16,53 @@ const DESCRIBE: &str = include_str!("../lake/describe.lean");
 /// Files in a package's folder that decide what Lake says about it.
 const CONFIGURATION_FILES: [&str; 4] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"];
 
+/// The variable in which a program that is made with Lean finds the size of its threads' stacks. It means the same as
+/// Lean's option `--tstack`, which wins if both are there.
+const STACK_VARIABLE: &str = "LEAN_STACK_SIZE_KB";
+
+/// What a worker can do of the arguments that Lake gives to Lean.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeanArguments {
+    /// All as `-Dname=value`.
+    pub options: Vec<String>,
+    /// `--tstack`. It decides which proofs are too deep, and it can be less than what Lean takes by itself.
+    pub stack_kilobytes: Option<u64>,
+}
+
+impl LeanArguments {
+    /// For a program that is about to start.
+    pub fn set_stack(&self, command: &mut Command) {
+        if let Some(size) = self.stack_kilobytes {
+            command.env(STACK_VARIABLE, size.to_string());
+        }
+    }
+
+    /// The error is the first argument that only Lean understands.
+    pub fn parse(arguments: &[String]) -> Result<LeanArguments, String> {
+        let mut parsed = LeanArguments::default();
+        let mut rest = arguments.iter();
+        while let Some(argument) = rest.next() {
+            let (value, is_option) = if let Some(value) = argument.strip_prefix("-D") {
+                (value, true)
+            } else if argument == "--tstack" {
+                ("", false)
+            } else if let Some(value) = argument.strip_prefix("--tstack=").or_else(|| argument.strip_prefix("-s")) {
+                (value, false)
+            } else {
+                return Err(argument.clone());
+            };
+            // The value can also be the next argument.
+            let value = if value.is_empty() { rest.next().ok_or(argument)? } else { value };
+            if is_option {
+                parsed.options.push(format!("-D{value}"));
+            } else {
+                parsed.stack_kilobytes = Some(value.parse().map_err(|_| argument.clone())?);
+            }
+        }
+        Ok(parsed)
+    }
+}
+
 /// Which modules belong to a library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glob {
@@ -69,6 +116,16 @@ pub struct Library {
 }
 
 impl Library {
+    /// In the order in which Lake gives them to Lean, where the last one counts.
+    pub fn all_arguments(&self) -> Vec<String> {
+        [&self.weak_arguments[..], &self.arguments[..]].concat()
+    }
+
+    /// The error says which argument only Lean understands.
+    pub fn lean_arguments(&self) -> Result<LeanArguments, String> {
+        LeanArguments::parse(&self.all_arguments())
+    }
+
     fn has(&self, module: &str) -> bool {
         let is_chosen = |module: &str| self.globs.iter().any(|glob| glob.matches(module));
         is_chosen(module) || self.roots.iter().any(|root| (root == module || is_below(root, module)) && is_chosen(root))
@@ -307,7 +364,13 @@ fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
             libraries.push(Library {
                 name: text(&library["name"])?,
                 package: number,
-                source: path(&library["source"])?,
+                source: if number == 0 {
+                    // It can be `src/..`, and then no file would seem to be below it.
+                    let source = path(&library["source"])?;
+                    source.canonicalize().unwrap_or(source)
+                } else {
+                    path(&library["source"])?
+                },
                 roots: texts(&library["roots"])?,
                 globs: texts(&library["globs"])?.iter().map(|glob| Glob::parse(glob)).collect(),
                 options: library["options"].as_array()?.iter().map(option).collect::<Option<_>>()?,
@@ -334,7 +397,7 @@ fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
 
 #[cfg(test)]
 mod tests {
-    use super::Glob;
+    use super::{Glob, LeanArguments};
 
     #[test]
     fn globs_are_those_of_lake() {
@@ -342,5 +405,19 @@ mod tests {
         assert_eq!(matches("A"), [true, false, false, false]);
         assert_eq!(matches("A.+"), [false, true, true, false]);
         assert_eq!(matches("A.*"), [true, true, true, false]);
+    }
+
+    #[test]
+    fn arguments_are_read_as_lean_does() {
+        let parse = |text: &str| {
+            let words: Vec<String> = text.split_whitespace().map(String::from).collect();
+            LeanArguments::parse(&words).map(|parsed| (parsed.options.join(" "), parsed.stack_kilobytes))
+        };
+        assert_eq!(parse(""), Ok((String::new(), None)));
+        assert_eq!(parse("-Da=1 --tstack=400 -D b=2"), Ok(("-Da=1 -Db=2".into(), Some(400))));
+        assert_eq!(parse("-s400 --tstack 500 -s 600"), Ok((String::new(), Some(600))));
+        for (text, reason) in [("-Da=1 -M100", "-M100"), ("--tstack=much", "--tstack=much"), ("-s", "-s"), ("x", "x")] {
+            assert_eq!(parse(text), Err(reason.into()));
+        }
     }
 }

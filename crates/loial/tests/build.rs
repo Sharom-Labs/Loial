@@ -865,3 +865,55 @@ fn a_worker_that_stands_still_is_replaced() {
     assert_eq!(answer["checkedByLeanBecause"]["the worker has done nothing for 4 s"], 1, "{text}");
     assert!(project.lake_agrees());
 }
+
+/// A command that needs a stack of about 0.8 kB for each step.
+fn deep(steps: u64) -> String {
+    format!(
+        "module\n\nmeta import Lean.Elab.Command\n\nmeta def steps : Nat → Nat\n  | 0 => 0\n  \
+        | n + 1 => (steps n * 2 + n) % 1000003\n\nrun_cmd if steps {steps} = 1 then throwError \"unexpected\"\n\n\
+        public theorem two : 1 + 1 = 2 := by decide\n"
+    )
+}
+
+/// By default, Lean's threads have a stack of about 1 GB, so `--tstack=400000` forbids something.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn folders_heartbeats_and_the_stack_are_those_of_the_project() {
+    let project = Project::new("arguments");
+    project.write(
+        "lakefile.toml",
+        "name = \"small\"\nsrcDir = \"src\"\ndefaultTargets = [\"Small\", \"Above\"]\n\
+        moreLeanArgs = [\"--tstack=400000\"]\n[leanOptions]\nmaxHeartbeats = 4000000\n\
+        [[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n\
+        [[lean_lib]]\nname = \"Above\"\nsrcDir = \"..\"\n",
+    );
+    std::fs::create_dir_all(project.folder.join("src")).unwrap();
+    std::fs::rename(project.folder.join("Small"), project.folder.join("src/Small")).unwrap();
+    project.write("src/Small/Deep.lean", &deep(400_000));
+    // More than 200,000 heartbeats, which is Lean's limit if nobody says anything.
+    let long = "module\n\nmeta import Lean\n\ntheorem long : 1 + 1 = 2 := by\n  run_tac do\n    \
+        IO.addHeartbeats 300000000\n    Lean.Core.checkMaxHeartbeats \"test\"\n  rfl\n";
+    project.write("src/Small/Long.lean", long);
+    project.write("Above.lean", "module\n\nimport Small.Deep\n\ntheorem above : 1 + 1 = 2 := two\n");
+    // Nothing here is left to `lean`.
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"]), (0, &7.into()), "{answer}");
+    assert!(project.lake_agrees());
+    for file in ["src/Small/Deep.lean", "src/Small/Long.lean", "Above.lean"] {
+        let output = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "--fresh", file]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{file}: {text}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(text.starts_with(&format!("checked {file}")), "{text}");
+    }
+    // This works with the usual stack, but not with that of the project.
+    project.write("src/Small/Deep.lean", &deep(900_000));
+    let output = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "src/Small/Deep.lean"]);
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "Small.Deep"]);
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(!project.run("lake", &["build", "Small.Deep"]).status.success());
+    let text = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &text.replace("moreLeanArgs = [\"--tstack=400000\"]\n", ""));
+    let output = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "src/Small/Deep.lean"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}

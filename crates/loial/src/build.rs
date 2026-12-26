@@ -18,7 +18,7 @@ use crate::recordings::{Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Event, Worker};
-use crate::workspace::Workspace;
+use crate::workspace::{LeanArguments, Workspace};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -488,11 +488,9 @@ impl Build<'_> {
             self.fail(module, Some(reason), Vec::new());
             return;
         }
-        let arguments = &self.kind(module).arguments;
-        if arguments.iter().all(|argument| argument.starts_with("-D")) {
-            self.ready.push(module);
-        } else {
-            self.for_lean.push(module);
+        match self.plan.library(module).lean_arguments() {
+            Ok(_) => self.ready.push(module),
+            Err(argument) => self.leave_to_lean(module, &format!("Lake calls Lean with {argument}")),
         }
     }
 
@@ -534,7 +532,7 @@ impl Build<'_> {
         Kind {
             is_module: self.plan.modules[module].source.header.is_module,
             options: Value::from(options).to_string(),
-            arguments: [&library.weak_arguments[..], &library.arguments[..]].concat(),
+            arguments: library.all_arguments(),
         }
     }
 
@@ -680,7 +678,9 @@ impl Build<'_> {
         let start = Instant::now();
         let program = settings.worker(&self.request.root, &|line| (self.say)(line))?;
         let mut command = settings.command(&program);
-        command.args(&settings.arguments).args(&kind.arguments);
+        let arguments = LeanArguments::parse(&kind.arguments)?;
+        command.args(&settings.arguments).args(&arguments.options);
+        arguments.set_stack(&mut command);
         self.set_environment(&mut command, jobs);
         // With some options, Lean prints there what each file took.
         let printed_path = self.folder.join("worker.log");

@@ -237,6 +237,12 @@ What this rests on, and what we do about it:
   that Lake keeps beside a file, not the bytes each time, so a file that was changed by hand isn't noticed.
 - *A worker has loaded what the key says.* A state that a worker keeps is used again only for the same files, by their hashes.
   A changed downloaded package, option of the worker, or version of Lean starts a new worker.
+- *A worker has the limits that Lean would have.* Lake can call Lean with `--tstack`, the size of each thread's stack. That is
+  not only a way to allow more: Lean 4.36 takes about 1 GB by itself, so `--tstack=400000` allows less, and a worker that
+  ignored it could accept what Lean rejects. The size is fixed when a process starts, so such files get a worker of their
+  own, with the same size in `LEAN_STACK_SIZE_KB`. In a test with a deep recursion, both failed at the same depth for each
+  size. Besides `-D` and `--tstack`, no argument is known to the worker. `loial check` refuses files with others, and
+  `loial build` leaves them to `lean`.
 - *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
   result, and are read again. Files that other elaborators open are invisible to both.
 - *Something may be hidden by the text itself.* If a text has `include_str`, or could have switched off the warning for

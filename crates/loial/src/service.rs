@@ -623,10 +623,9 @@ impl Service {
         let library = plan.library(module);
         let options: Map<String, Value> =
             library.options.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect();
-        let arguments = [&library.weak_arguments[..], &library.arguments[..]].concat();
-        if let Some(other) = arguments.iter().find(|argument| !argument.starts_with("-D")) {
-            return Err(Problem::Stopped(format!("Lake calls Lean with {other} for it, which Loial can't do")));
-        }
+        let arguments = library
+            .lean_arguments()
+            .map_err(|other| Problem::Stopped(format!("Lake calls Lean with {other} for it, which Loial can't do")))?;
         let mut sources = Vec::new();
         let mut changed = BTreeSet::new();
         for import in check.seen.local_imports(module) {
@@ -647,7 +646,7 @@ impl Service {
             "text": text,
             "package": plan.package(module).id,
             "options": options,
-            "arguments": arguments,
+            "arguments": arguments.options,
             "sources": sources,
             "compiled": compiled.as_ref().map(Version::to_json),
             "compiledText": earlier_text,
@@ -824,7 +823,9 @@ impl Service {
             workspace.packages.iter().filter(|package| !package.is_local).map(|package| &package.compiled).collect();
         let arguments = &settings.arguments;
         let lean = (&workspace.lean_text, &workspace.system_root);
-        let key = json!([lean, packages, format!("{:?}", stamp(&worker)), jobs, arguments]).to_string();
+        let of_lake = plan.library(module).lean_arguments().unwrap_or_default();
+        let stack = of_lake.stack_kilobytes;
+        let key = json!([lean, packages, format!("{:?}", stamp(&worker)), jobs, arguments, stack]).to_string();
         let mut seen = Vec::new();
         for number in plan.closure(module) {
             if !check.seen.plan.is_own(number)
@@ -848,6 +849,7 @@ impl Service {
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);
         command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());
+        of_lake.set_stack(&mut command);
         let mut worker = Worker::start(command)?;
         worker.limit_threads(jobs);
         let closure: Vec<usize> = plan.closure(module).into_iter().filter(|&number| !plan.is_own(number)).collect();
