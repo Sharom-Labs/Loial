@@ -326,12 +326,20 @@ fn names_that_a_replayed_block_takes_stay_taken() {
     assert_eq!(answer["built"], 1, "{answer}");
     let answer = expect("Leaf", "def uses := @nested._simp_1_1", 0);
     assert_eq!(answer["built"], 2, "{answer}");
-    // Now `Middle` has its helpers, and this is quick.
-    for helper in ["nested._simp_1_1", "pieces._proof_1_1", "pieces.match_1_2"] {
-        let answer = expect("Leaf", &format!("theorem {helper} : True := trivial"), 1);
-        assert_eq!(answer["built"], 0, "{answer}");
+    // Now `Middle` has its helpers, and nothing is built again.
+    let clash = |helper: &str| format!("theorem {helper} : True := trivial");
+    let answer = expect("Leaf", &clash("nested._simp_1_1"), 1);
+    assert_eq!(answer["built"], 0, "{answer}");
+    for (number, helper) in ["nested._simp_1_1", "pieces._proof_1_1", "pieces.match_1_2"].iter().enumerate() {
+        project.write_module("Base", &format!("{base}\ndef six : Nat := {number}\n"));
+        let (code, answer) = project.loial(&["Small/Middle.lean"]);
+        assert_eq!(code, 0, "{answer}");
+        assert!(answer["replayed"].as_u64() > Some(1), "{answer}");
+        let answer = expect("Leaf", &clash(helper), 1);
+        assert_eq!(answer["built"], 1, "{helper} {answer}");
+        assert!(answer.to_string().contains("has already been declared"), "{helper} {answer}");
+        assert!(!project.run("lake", &["build", "Small.Leaf"]).status.success(), "{helper}");
     }
-    assert!(!project.run("lake", &["build", "Small.Leaf"]).status.success());
 }
 
 /// The same for files that `lean` checks because linters of Mathlib and `warningAsError` decide about them. A module with the
