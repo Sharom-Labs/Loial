@@ -103,7 +103,9 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
       let endTurns ← match request.threads? with
         | some threads => beginTurns request.setup.name threads
         | none => pure (pure ())
-      let (worker, rest) ← prepareCheck worker request
+      let (worker, rest) ← try prepareCheck worker request catch problem =>
+        endTurns
+        throw problem
       discard <| IO.asTask do
         let value ← try rest catch problem => pure (json% { "error": $(toString problem) })
         endTurns
