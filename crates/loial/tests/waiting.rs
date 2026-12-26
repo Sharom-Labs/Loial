@@ -137,7 +137,8 @@ fn a_stop_counts_for_the_requests_before_it() {
         json!({
             "command": "quick", "id": id, "name": "A", "file": path, "text": text, "package": null, "options": {},
             "arguments": ["-DmaxHeartbeats=0"], "sources": [], "compiled": null, "compiledText": null, "changed": [],
-            "fresh": false, "distrusted": [], "limitMilliseconds": 60000, "key": format!("made:{id}"),
+            "fresh": false, "distrusted": [], "recordings": [], "origins": [], "packageOrigins": [],
+            "limitMilliseconds": 60000, "key": format!("made:{id}"),
             "olean": fixture.root.join(format!("M{id}.olean")),
         })
     };
