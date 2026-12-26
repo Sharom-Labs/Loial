@@ -14,7 +14,7 @@ use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::places::Processes;
 use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
-use crate::recordings::{Recording, RecordingFile};
+use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Event, Worker};
@@ -83,6 +83,8 @@ pub struct Summary {
     pub unfinished: Vec<Unfinished>,
     /// Proofs that were replayed instead of searched.
     pub replayed: u64,
+    /// Why recordings of another checkout were of no use.
+    pub recordings_problem: Option<String>,
     /// Finished files that rest on `sorry` or additional axioms.
     pub unproved: Vec<(PathBuf, String)>,
     /// Files that import something unfinished.
@@ -181,6 +183,8 @@ struct Running {
     module: usize,
     inputs: Inputs,
     known: Vec<Recording>,
+    /// The way in which another checkout has computed the fingerprints of its recordings, if it has any for the file.
+    other_fingerprints: Option<u64>,
     sent: Instant,
 }
 
@@ -224,6 +228,8 @@ struct Build<'request> {
     /// Some modules run code when they are imported, and that can't be undone in a process. So each file has a place: the
     /// process that can check it, and its turn there. Later turns have imported more.
     turns: HashMap<usize, (usize, usize)>,
+    /// Built files for which another checkout has recordings, by the way in which it has computed fingerprints.
+    others: BTreeMap<u64, usize>,
     for_lean: Vec<usize>,
     /// For everything that Loial writes for itself.
     folder: PathBuf,
@@ -253,6 +259,8 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         summary.processor_time += last.processor_time;
         summary.peak_private_bytes = summary.peak_private_bytes.max(last.peak_private_bytes);
         summary.workers += last.workers;
+        // Files that were built again have nothing replayed.
+        summary.recordings_problem = last.recordings_problem;
     }
     Ok(summary)
 }
@@ -315,6 +323,7 @@ fn build_with(
         refused: HashSet::new(),
         unknown_state: Vec::new(),
         turns: HashMap::new(),
+        others: BTreeMap::new(),
         for_lean: Vec::new(),
         folder,
         log,
@@ -344,6 +353,7 @@ fn build_with(
         build.summary.peak_private_bytes = build.summary.peak_private_bytes.max(usage.peak_private_bytes);
     }
     build.summary.elapsed = start.elapsed();
+    build.summary.recordings_problem = build.recordings_problem();
     let named: HashSet<&String> = build.summary.unfinished.iter().map(|file| &file.module).collect();
     let is_waiting =
         |&module: &usize| build.interfaces[module].is_none() && !named.contains(&build.plan.modules[module].name);
@@ -1110,15 +1120,40 @@ impl Build<'_> {
     }
 
     /// The recordings of a file, and what another checkout has besides. A file that can't be read has none.
-    fn read_recordings(&self, module: usize) -> Vec<Recording> {
-        let read = |path: &Path| RecordingFile::read(path).map(|file| file.recordings).unwrap_or_default();
-        let mut known = read(&self.recording_path(module));
-        if let Some(folder) = &self.request.recordings_from {
+    fn read_recordings(&self, module: usize) -> (Vec<Recording>, Option<u64>) {
+        let mut known = RecordingFile::read(&self.recording_path(module)).map_or(Vec::new(), |file| file.recordings);
+        let from = self.request.recordings_from.as_ref();
+        let path = from.map(|folder| folder.join(relative_module_path(self.name(module), "cbor")));
+        let Some(other) = path.and_then(|path| RecordingFile::read(&path).ok()) else { return (known, None) };
+        if other.fingerprints == FINGERPRINTS {
             let own: HashSet<_> = known.iter().map(|recording| (recording.goal, recording.tactic)).collect();
-            let others = read(&folder.join(relative_module_path(self.name(module), "cbor")));
-            known.extend(others.into_iter().filter(|other| !own.contains(&(other.goal, other.tactic))));
+            known.extend(other.recordings.into_iter().filter(|other| !own.contains(&(other.goal, other.tactic))));
         }
-        known
+        (known, Some(other.fingerprints))
+    }
+
+    fn recordings_problem(&self) -> Option<String> {
+        let folder = self.request.recordings_from.as_ref()?.display();
+        let old: usize = self.others.iter().filter(|(kind, _)| **kind != FINGERPRINTS).map(|(_, count)| count).sum();
+        let kinds: Vec<String> = self.others.keys().filter(|kind| **kind != FINGERPRINTS).map(u64::to_string).collect();
+        if old > 0 {
+            return Some(format!(
+                "{old} files have recordings of another version of Loial in {folder}, which can't be replayed \
+                 (fingerprints {}, and this version has {FINGERPRINTS}). `loial build --fresh` in that project replaces them",
+                kinds.join(", ")
+            ));
+        }
+        if self.summary.built == 0 || self.summary.replayed > 0 {
+            return None;
+        }
+        Some(match self.others.get(&FINGERPRINTS) {
+            None => format!("{folder} has no recordings of the files that were built"),
+            Some(count) => {
+                format!(
+                    "nothing was replayed: {folder} has recordings of {count} built files, but for other goals or texts"
+                )
+            }
+        })
     }
 
     fn inputs(&self, module: usize) -> Result<Inputs, String> {
@@ -1134,8 +1169,11 @@ impl Build<'_> {
     ) -> Result<(Running, Value), String> {
         // Without recordings, all proofs are to be searched.
         let continues = self.keeps && known.is_none() && !self.is_fresh(module);
-        let known =
-            known.unwrap_or_else(|| if self.is_fresh(module) { Vec::new() } else { self.read_recordings(module) });
+        let (known, other_fingerprints) = match known {
+            Some(known) => (known, None),
+            None if self.is_fresh(module) => (Vec::new(), None),
+            None => self.read_recordings(module),
+        };
         let new = self.new_folder(module)?;
         let request = json!({
             "command": "check",
@@ -1149,11 +1187,15 @@ impl Build<'_> {
             "keeps": self.keeps,
             "continues": continues,
         });
-        Ok((Running { module, inputs: self.inputs(module)?, known, sent: Instant::now() }, request))
+        let inputs = self.inputs(module)?;
+        Ok((Running { module, inputs, known, other_fingerprints, sent: Instant::now() }, request))
     }
 
     fn take_answer(&mut self, check: Running, details: &Value) -> Result<(), String> {
-        let Running { module, inputs, known, sent } = check;
+        let Running { module, inputs, known, other_fingerprints, sent } = check;
+        if let Some(kind) = other_fingerprints {
+            *self.others.entry(kind).or_default() += 1;
+        }
         let mut entry = details.clone();
         for field in ["messages", "recordings", "axioms"] {
             entry.as_object_mut().map(|entry| entry.remove(field));
@@ -1188,7 +1230,7 @@ impl Build<'_> {
             return Ok(());
         }
         let lean_version = self.plan.workspace.lean_version.clone();
-        at(RecordingFile { lean_version, recordings }.write(&path), &path)
+        at(RecordingFile::new(lean_version, recordings).write(&path), &path)
     }
 
     /// Puts the new files of a module where Lake wants them. Returns whether the module is finished.

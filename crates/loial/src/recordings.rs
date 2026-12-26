@@ -10,6 +10,10 @@ use std::path::Path;
 /// Changes when the meaning or the layout of the entries changes.
 const FORMAT_VERSION: u64 = 1;
 
+/// Changes when the worker computes fingerprints in another way, so that earlier recordings fit no goal anymore. 1: without
+/// what `h.foo` stands for, among other things.
+pub const FINGERPRINTS: u64 = 2;
+
 /// Two hashes with different seeds, as the worker computes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fingerprint(pub u128);
@@ -68,14 +72,21 @@ pub struct Recording {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingFile {
     pub lean_version: String,
+    /// `FINGERPRINTS` of the Loial that has written the file.
+    pub fingerprints: u64,
     pub recordings: Vec<Recording>,
 }
 
 impl RecordingFile {
+    pub fn new(lean_version: String, recordings: Vec<Recording>) -> RecordingFile {
+        RecordingFile { lean_version, fingerprints: FINGERPRINTS, recordings }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let head = Value::Map(vec![
             ("format".into(), Value::Unsigned(FORMAT_VERSION)),
             ("lean".into(), Value::Text(self.lean_version.clone())),
+            ("fingerprints".into(), Value::Unsigned(self.fingerprints)),
             ("compression".into(), Value::Text("none".into())),
         ]);
         let mut output = Vec::new();
@@ -98,8 +109,11 @@ impl RecordingFile {
         let Value::Array(entries) = Value::decode(&mut input)? else {
             return Err("the list of recordings is missing".into());
         };
-        let recordings = entries.iter().map(decode_recording).collect::<Option<_>>().ok_or("a recording is broken")?;
-        Ok(RecordingFile { lean_version, recordings })
+        let recordings: Vec<Recording> =
+            entries.iter().map(decode_recording).collect::<Option<_>>().ok_or("a recording is broken")?;
+        let fingerprints = head.get("fingerprints").and_then(Value::as_unsigned);
+        let fingerprints = fingerprints.unwrap_or(if recordings.iter().any(is_of_first_kind) { 1 } else { 2 });
+        Ok(RecordingFile { lean_version, fingerprints, recordings })
     }
 
     pub fn read(path: &Path) -> Result<RecordingFile, String> {
@@ -120,7 +134,8 @@ impl RecordingFile {
 
 impl fmt::Display for RecordingFile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "Lean {}, {} recordings", self.lean_version, self.recordings.len())?;
+        let RecordingFile { lean_version, fingerprints, recordings } = self;
+        writeln!(formatter, "Lean {lean_version}, fingerprints {fingerprints}, {} recordings", recordings.len())?;
         for recording in &self.recordings {
             let milliseconds = recording.search_microseconds as f64 / 1000.0;
             let kind = recording.kind.name();
@@ -132,6 +147,11 @@ impl fmt::Display for RecordingFile {
         }
         Ok(())
     }
+}
+
+/// The first files didn't say how their fingerprints were computed. The first line of a proof shows it.
+fn is_of_first_kind(recording: &Recording) -> bool {
+    recording.kind == Kind::Proof && !recording.text.lines().next().is_some_and(|line| line.contains("\"named\":"))
 }
 
 /// Entries are arrays, because field names in every entry would take about as much room as a short recording.
@@ -183,13 +203,28 @@ mod tests {
             search_microseconds: 12_345,
         };
         let proof = Recording { kind: Kind::Proof, text: "line\nline".into(), ..recording.clone() };
-        RecordingFile { lean_version: "4.36.0".into(), recordings: vec![recording, proof] }
+        RecordingFile::new("4.36.0".into(), vec![recording, proof])
     }
 
     #[test]
     fn reads_what_it_wrote() {
         let file = example();
         assert_eq!(RecordingFile::decode(&file.encode()).unwrap(), file);
+    }
+
+    #[test]
+    fn knows_the_first_fingerprints() {
+        let encode = |text: &str| {
+            let mut file = example();
+            file.recordings[1].text = text.into();
+            let mut bytes = Vec::new();
+            let head = [("format", Value::Unsigned(FORMAT_VERSION)), ("lean", Value::Text("4.36.0".into()))];
+            Value::Map(head.map(|(name, value)| (name.into(), value)).into()).encode(&mut bytes);
+            Value::Array(file.recordings.iter().map(encode_recording).collect()).encode(&mut bytes);
+            RecordingFile::decode(&bytes).unwrap().fingerprints
+        };
+        assert_eq!(encode("{\"uses\":[]}\n\"named\":"), 1);
+        assert_eq!(encode("{\"named\":[],\"uses\":[]}\nproof"), 2);
     }
 
     #[test]

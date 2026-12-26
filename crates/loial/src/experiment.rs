@@ -569,7 +569,7 @@ impl Experiment<'_> {
             let path = self.recording_path(check.file);
             let recordings = recordings_from_answer(&details["recordings"], check.known)?;
             let lean_version = details["leanVersion"].as_str().unwrap_or("unknown").to_string();
-            create(RecordingFile { lean_version, recordings }.write(&path), &path)?;
+            create(RecordingFile::new(lean_version, recordings).write(&path), &path)?;
         }
         Ok(None)
     }

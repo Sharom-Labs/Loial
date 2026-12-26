@@ -25,6 +25,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "finishedBefore": summary.finished_before,
         "built": summary.built,
         "replayed": summary.replayed,
+        "recordingsProblem": summary.recordings_problem,
         "unfinished": unfinished.collect::<Vec<_>>(),
         "unproved": summary.unproved,
         "waiting": summary.waiting,
@@ -61,6 +62,7 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     for (reason, count) in &summary.lean_reasons {
         lines.push(format!("slow: {count} files were checked by lean, with a process for each: {reason}"));
     }
+    lines.extend(summary.recordings_problem.clone());
     let failed = summary.unfinished.len();
     let state = match (failed, summary.unproved.len()) {
         (0, 0) => "finished".to_string(),
@@ -68,8 +70,12 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
         _ => format!("{failed} failed"),
     };
     let warnings = if summary.warnings == 0 { String::new() } else { format!(", {} warnings", summary.warnings) };
+    let replayed = match summary.replayed {
+        0 => String::new(),
+        count => format!("; {count} proofs replayed, checked by the kernel (--fresh runs their texts)"),
+    };
     lines.push(format!(
-        "{state}: {} files, {} built, {} up to date{warnings}; {:.1} s, {:.1} s of processor time ({:.1} cores), {:.1} GB",
+        "{state}: {} files, {} built, {} up to date{warnings}{replayed}; {:.1} s, {:.1} s of processor time ({:.1} cores), {:.1} GB",
         summary.files,
         summary.built,
         summary.finished_before,

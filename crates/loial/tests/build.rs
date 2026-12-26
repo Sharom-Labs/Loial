@@ -5,6 +5,7 @@
 mod common;
 
 use common::{worker_folder, worker_path};
+use loial::recordings::RecordingFile;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -434,7 +435,7 @@ fn recordings_of_another_checkout_are_replayed() {
     let from = first.folder.join("Small");
     let options = ["--recordings-from", from.to_str().unwrap(), "Small/Middle.lean"];
     let (code, answer) = second.loial(&options);
-    assert_eq!((code, &answer["replayed"]), (0, &2.into()), "{answer}");
+    assert_eq!((code, &answer["replayed"], &answer["recordingsProblem"]), (0, &2.into(), &Value::Null), "{answer}");
     let log = std::fs::read_to_string(second.folder.join(".lake/build/loial/log.jsonl")).unwrap();
     let mut checks = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
     let check = checks.find(|entry| entry["step"] == "check" && entry["module"] == "Small.Middle").unwrap();
@@ -449,6 +450,26 @@ fn recordings_of_another_checkout_are_replayed() {
     assert!(code == 0 && answer["replayed"].as_u64() >= Some(3), "{answer}");
     assert!(second.lake_agrees());
     assert_eq!(recording(), before);
+    // Why the recordings are of no use is said.
+    let build_after = |edit: &dyn Fn(&mut RecordingFile)| {
+        let path = first.folder.join(".lake/build/loial/recordings/Small/Middle.cbor");
+        let mut file = RecordingFile::read(&path).unwrap();
+        edit(&mut file);
+        file.write(&path).unwrap();
+        std::fs::remove_dir_all(second.folder.join(".lake/build/loial/recordings")).unwrap();
+        let changed =
+            std::fs::read_to_string(second.folder.join("Small/Base.lean")).unwrap() + "\ndef more : Nat := 1\n";
+        second.write_module("Base", &changed.replace("def more", &format!("def more{}", changed.len())));
+        let output = second.run(env!("CARGO_BIN_EXE_loial"), &[&["build"], &options[..]].concat());
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = build_after(&|file| file.fingerprints = 1);
+    assert!(text.contains("another version of Loial") && !text.contains("replayed, checked"), "{text}");
+    let text = build_after(&|file| file.fingerprints = 2);
+    assert!(text.contains("3 proofs replayed") && !text.contains("version of Loial"), "{text}");
+    let text = build_after(&|file| file.recordings.iter_mut().for_each(|recording| recording.goal.0 += 1));
+    assert!(text.contains("nothing was replayed"), "{text}");
     // Nothing to replay from, and nothing to replay.
     let folder = second.folder.to_str().unwrap();
     std::fs::remove_dir_all(second.folder.join(".lake/build/loial/recordings")).unwrap();
