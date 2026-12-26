@@ -4,6 +4,9 @@
 //!
 //! This needs a built worker, and `lean` on the path: `cargo test --test against_lean -- --ignored`.
 
+mod common;
+
+use common::{worker_folder, worker_path};
 use loial::experiment::{Configuration, Experiment, Method};
 use loial::facts::{compare, read_facts, write_facts};
 use loial::header::parse_header;
@@ -121,7 +124,7 @@ impl Case {
         let modules = self.list("check");
         let settings = json!({
             "directory": self.folder, "lean": self.lean,
-            "worker": worker_folder().join(".lake/build/bin/loial-worker"),
+            "worker": worker_path(),
             "source_roots": [".", library], "setup_root": ".", "lean_path": self.folder.join("build"),
             "arguments": [], "libraries": [], "jobs": self.about["jobs"], "time_limit_seconds": 120,
             "modules": modules, "output": "output",
@@ -168,10 +171,6 @@ impl Drop for Case {
             let _ = std::fs::remove_dir_all(&self.folder);
         }
     }
-}
-
-fn worker_folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap()
 }
 
 fn read_results(path: &Path) -> Results {

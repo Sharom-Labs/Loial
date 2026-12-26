@@ -4,9 +4,12 @@
 //! `cargo test --test check -- --ignored`.
 
 mod changes;
+#[path = "../common/mod.rs"]
+mod common;
 
+use common::{worker_folder, worker_path};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -80,7 +83,7 @@ impl Project {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("Small")).unwrap();
         let project = Project { folder: folder.canonicalize().unwrap() };
-        let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+        let worker_folder = worker_folder();
         let toolchain = std::fs::read_to_string(worker_folder.join("lean-toolchain")).unwrap();
         project.write("lean-toolchain", &toolchain);
         project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
@@ -178,10 +181,6 @@ fn wait(mut child: Child) -> (i32, String) {
         std::thread::sleep(Duration::from_millis(20));
     }
     read(child.wait_with_output().unwrap())
-}
-
-fn worker_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/.lake/build/bin/loial-worker").canonicalize().unwrap()
 }
 
 const LEAF_FILE: &str = "Small/Leaf.lean";

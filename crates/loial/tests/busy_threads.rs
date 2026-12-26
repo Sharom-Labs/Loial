@@ -2,12 +2,15 @@
 //!
 //! The worker has to be built first: `lake build` in `worker`. Then: `cargo test --release -- --ignored`.
 
+mod common;
+
+use common::{worker_folder, worker_path};
 use loial::experiment::{Configuration, Experiment, Method};
 use loial::usage::usage_of;
 use loial::worker::Worker;
 use serde_json::json;
-use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,9 @@ fn slow_file() -> String {
     }
     text
 }
+
+/// The tests measure all processes that this one has started, so only one of them runs at a time.
+static ALONE: Mutex<()> = Mutex::new(());
 
 /// The processor time of all processes that this test has started, again and again until `done`.
 fn sample(done: &AtomicBool) -> Vec<(f64, f64)> {
@@ -64,7 +70,9 @@ fn assert_near(jobs: usize, samples: &[(f64, f64)]) {
 #[test]
 #[ignore = "needs the built worker"]
 fn a_worker_keeps_to_the_number_of_jobs() {
-    let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+    // If the other test has failed, this one can run nevertheless.
+    let _alone = ALONE.lock().unwrap_or_else(|failed| failed.into_inner());
+    let worker_folder = worker_folder();
     let prefix = Command::new("lean").arg("--print-prefix").current_dir(&worker_folder).output().unwrap();
     let prefix = String::from_utf8(prefix.stdout).unwrap().trim().to_string();
     let root = std::env::temp_dir().join(format!("loial-busy-{}", std::process::id()));
@@ -79,7 +87,7 @@ fn a_worker_keeps_to_the_number_of_jobs() {
     for jobs in [2, 4] {
         let settings = json!({
             "directory": root, "lean": format!("{prefix}/bin/lean"),
-            "worker": worker_folder.join(".lake/build/bin/loial-worker"),
+            "worker": worker_path(),
             "source_roots": [".", format!("{prefix}/src/lean")], "setup_root": ".", "lean_path": "", "arguments": [],
             "libraries": [], "jobs": jobs, "time_limit_seconds": 300, "modules": modules,
             "output": format!("output{jobs}"),
@@ -106,10 +114,12 @@ fn a_worker_keeps_to_the_number_of_jobs() {
 #[test]
 #[ignore = "needs the built worker"]
 fn a_worker_keeps_below_the_size_of_its_pool() {
-    let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+    // If the other test has failed, this one can run nevertheless.
+    let _alone = ALONE.lock().unwrap_or_else(|failed| failed.into_inner());
+    let worker_folder = worker_folder();
     let root = std::env::temp_dir().join(format!("loial-pool-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let mut command = Command::new(worker_folder.join(".lake/build/bin/loial-worker"));
+    let mut command = Command::new(worker_path());
     let prefix = Command::new("lean").arg("--print-prefix").current_dir(&worker_folder).output().unwrap();
     command.env("LEAN_NUM_THREADS", "4").env("LEAN_SYSROOT", String::from_utf8(prefix.stdout).unwrap().trim());
     let mut worker = Worker::start(command).unwrap();

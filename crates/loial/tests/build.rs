@@ -2,8 +2,11 @@
 //!
 //! This needs a built worker, and `lean` and `lake` on the path: `cargo test --test build -- --ignored`.
 
+mod common;
+
+use common::{worker_folder, worker_path};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const BASE: &str = "module
@@ -109,7 +112,7 @@ impl Project {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(folder.join("Small")).unwrap();
         let project = Project { folder: folder.canonicalize().unwrap() };
-        let worker_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker").canonicalize().unwrap();
+        let worker_folder = worker_folder();
         let toolchain = std::fs::read_to_string(worker_folder.join("lean-toolchain")).unwrap();
         project.write("lean-toolchain", &toolchain);
         let library =
@@ -118,7 +121,7 @@ impl Project {
         let head = "name = \"small\"\nversion = \"0.2.0\"\ndefaultTargets = [\"Small\"]\n";
         project.write("lakefile.toml", &format!("{head}{options}{library}"));
         project.write(".gitignore", ".lake\n");
-        let settings = format!("{{\"worker\": {:?}}}", worker_folder.join(".lake/build/bin/loial-worker"));
+        let settings = format!("{{\"worker\": {:?}}}", worker_path());
         std::fs::write(project.settings(), settings).unwrap();
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Old", OLD)] {
             project.write_module(file, text);
