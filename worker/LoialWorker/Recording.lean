@@ -446,10 +446,10 @@ private def fingerprintContent (name : Name) (info : AsyncConstantInfo) : Tactic
   if let some known := (← sessions.get).find? env.mainModule >>= (·.contents.find? name) then
     return known
   let print := match info.toConstantInfo with
-    | .defnInfo { value, .. } => fingerprintExpr env value
+    | .defnInfo { value, .. } => fingerprintExpr env value env.mainModule
     | .inductInfo { ctors, .. } => ctors.foldl (init := fingerprintText "constructors") fun print constructor =>
-      let print := print.mix (fingerprintText constructor.toString)
-      (env.findAsync? constructor).elim print fun info => print.mix (fingerprintExpr env info.sig.get.type)
+      let print := print.mix (fingerprintText (nameWithoutFile env.mainModule constructor).toString)
+      (env.findAsync? constructor).elim print fun info => print.mix (fingerprintExpr env info.sig.get.type env.mainModule)
     | _ => fingerprintText "nothing"
   changeSession fun session => { session with contents := session.contents.insert name print }
   return print
@@ -527,8 +527,34 @@ public def fingerprintKnownGoal (statement : Expr) (names : Array String) : Tact
   for name in statement.getUsedConstants do
     if let some info := env.findAsync? name then
       if let some shape ← fingerprintShape? name info then
-        print := print.mix (fingerprintText name.toString) |>.mix shape
+        print := print.mix (fingerprintText (nameWithoutFile env.mainModule name).toString) |>.mix shape
   return print
+
+/-- Stands for the current file in the private names of a recording, since the proof can move to another one. -/
+private def thisFile : Name := `loial.thisFile
+
+private def privateTo (module name : Name) : Bool :=
+  isPrivateName name && mkPrivateNameCore module (privateToUserName name) == name
+
+/-- Changes the names of constants, and those of structures in projections. -/
+private partial def renameConstants (rename : Name → Name) (e : Expr) : Expr :=
+  e.replace fun
+    | .const name levels => some (.const (rename name) levels)
+    | .proj type index value =>
+      if rename type == type then none else some (.proj (rename type) index (renameConstants rename value))
+    | _ => none
+
+private def toRecordedName (env : Environment) (name : Name) : Name :=
+  if privateTo env.mainModule name then mkPrivateNameCore thisFile (privateToUserName name) else name
+
+/-- What was private in the file of the recording can have become public when it moved. -/
+private def ofRecordedName (env : Environment) (name : Name) : Name :=
+  if !privateTo thisFile name then
+    name
+  else
+    let known := privateToUserName name
+    let here := mkPrivateNameCore env.mainModule known
+    if !env.contains here && env.contains known then known else here
 
 /-- A closed proof for these variables. A value of `let` in it is that of the variable, since the statements are the same. -/
 private def applyClosed? (proof : Expr) (locals : Array Expr) : Option Expr := do
@@ -546,16 +572,18 @@ private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recordi
     | return .error "not replayed: recorded by an earlier version"
   let .ok derived := derived.mapM nameOfJson | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
+  let derived := derived.map (ofRecordedName (← getEnv))
+  let proof := renameConstants (ofRecordedName (← getEnv)) proof
   for (name, print) in named do
     let .ok name := nameOfJson name | return .error "not replayed: the recording is broken"
-    if (← fingerprintUseOf? name true).map toString != some print then
+    if (← fingerprintUseOf? (ofRecordedName (← getEnv) name) true).map toString != some print then
       return .error "not replayed: something that the text names is used in another way now"
   for name in derived ++ proof.getUsedConstants do
     if !(← getEnv).contains name && isReservedName (← getEnv) name then
       try executeReservedNameAction name catch _ => pure ()
   let env ← getEnv
-  if !(derived ++ proof.getUsedConstants).all (env.contains ·) then
-    return .error "not replayed: something that the proof uses is gone"
+  if let some name := (derived ++ proof.getUsedConstants).find? (!env.contains ·) then
+    return .error s!"not replayed: the proof uses {name}, which is gone"
   if hasAdditionalAxiom env proof then
     return .error "not replayed: the proof uses an additional axiom"
   if uses.any (env.getModuleIdx? ·.module |>.isNone) then
@@ -580,7 +608,7 @@ private partial def headsIn (assignment : PersistentHashMap MVarId InfoTree) (fo
     trees.foldlM (headsIn assignment) found
 
 /-- What short names in the text stand for. `first` is the number of notes that Lean had made before. -/
-private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (Array (Json × String))) := do
+private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (Array (Name × String))) := do
   if !(← hasShortNames stx) then
     return .ok #[]
   let { enabled, trees, assignment, .. } ← getInfoState
@@ -597,7 +625,7 @@ private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (
   for name in heads do
     if isNamed name then
       if let some print ← fingerprintUseOf? name true then
-        named := named.push (nameToJson name, toString print)
+        named := named.push (name, toString print)
   return .ok named
 
 /-- The text of a recording, or why there is none. -/
@@ -626,8 +654,10 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   let named ← match ← shortNamesOf stx firstNote with
     | .ok named => pure named
     | .error reason => return .error reason
-  let effects : Effects := { uses, messages, derived := derived.map nameToJson, named }
-  return (← proofToText proof |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
+  let effects : Effects := {
+    uses, messages, derived := derived.map (nameToJson <| toRecordedName before ·)
+    named := named.map fun (name, print) => (nameToJson (toRecordedName before name), print) }
+  return (← proofToText (renameConstants (toRecordedName before) proof) |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
 
 /--
 The fingerprint of a block: its text, what gives it its meaning, what the names in it stand for, and the options. If the text would mean something
@@ -641,7 +671,7 @@ private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
     if levels.contains name then
       print := print.mix (fingerprintText s!"universe {name}")
     for (constant, fields) in ← resolveGlobalName name do
-      print := print.mix (fingerprintText s!"{constant} {fields}")
+      print := print.mix (fingerprintText s!"{nameWithoutFile (← getEnv).mainModule constant} {fields}")
       if let some use ← fingerprintUseOf? constant namesUniverses then
         print := print.mix use
   let mut options := #[]

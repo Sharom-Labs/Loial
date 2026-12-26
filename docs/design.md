@@ -467,6 +467,12 @@ order in the file.
   That is a question of speed and of honest reporting, not of correctness. The statement is always elaborated anew, and
   the kernel checks the recorded proof against exactly this goal in the current environment. Only then does it count. So
   what the fingerprint misses can only leave a text that no longer proves its theorem by itself, and `--fresh` finds that.
+- The names of private declarations contain the file, also those that Lean makes there for itself, such as equation theorems
+  of functions from other files. In one file with 32 blocks, 20 used such a theorem. So a recording says "this file" instead,
+  and a replay puts in the current one, or the public declaration of that name if there is no private one. The
+  fingerprints of recordings leave the current file out as well. Private names of other files count in full, and so do all
+  names where Loial decides what to build again: there, no kernel looks at the result, and two files can have different
+  private definitions of one name.
 - Recordings of another checkout can be used, too (`--recordings-from`), because nothing in them or in the fingerprints depends
   on the folder. They are only read, and what fits is written to the project's own recordings. Its own ones come first.
 - A file that was never built and has no recordings gets those of theorems with the same last part of their names, from all

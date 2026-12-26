@@ -1305,6 +1305,69 @@ fn proofs_are_replayed_in_other_surroundings() {
     assert!(project.lake_agrees());
 }
 
+/// Two files can have private definitions of the same name, and macros can bring both into a third one.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn private_definitions_of_other_files_are_told_apart() {
+    let project = Project::new("private-apart");
+    let hidden = |word: &str, value: u8| {
+        format!("private def hidden : Nat := {value}\n\nmacro \"{word}\" : term => `(hidden)\n")
+    };
+    project.write_module("Left", &hidden("leftValue", 1));
+    project.write_module("Right", &hidden("rightValue", 2));
+    let middle = |word: &str| format!("import Small.Left\nimport Small.Right\n\ndef chosen : Nat := {word}\n");
+    project.write_module("Chosen", &middle("leftValue"));
+    project.write_module("Uses", "import Small.Chosen\n\ntheorem chosen_is_one : chosen = 1 := by\n  decide\n");
+    let (code, _) = project.loial(&[]);
+    assert_eq!(code, 0);
+    project.write_module("Chosen", &middle("rightValue"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, names(&answer["unfinished"])), (1, vec!["Small.Uses"]));
+}
+
+/// Private names contain the name of the file, and so do those of theorems that Lean makes there for itself.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_with_private_names_move_to_other_files() {
+    let project = Project::new("private-names");
+    project.write_module(
+        "Defined",
+        "module\n\n@[expose] public section\n\ndef half : Nat → Nat\n  | 0 => 0\n  | 1 => 0\n  | n + 2 => half n + 1\n\n\
+         def kind (n : Nat) : Nat := match n with\n  | 0 => 5\n  | _ + 1 => 6\n",
+    );
+    let head = "module\n\npublic import Small.Defined\n";
+    let helpers = |bound: &str| {
+        format!(
+            "structure Pair where\n  first : Nat\n  second : first = 2\n\n\
+             theorem helper (n : Nat) (h : n = {bound}) : half (n + 2) = 2 := by\n  subst h\n  simp [half]\n\n"
+        )
+    };
+    let hide = |text: &str| text.replace("structure", "private structure").replace("theorem", "private theorem");
+    let users = "public theorem uses : half 4 = 2 := by\n  exact helper 2 rfl\n\n\
+                 public theorem simplifies (n : Nat) : half (n + 4) = half n + 2 ∧ kind 0 = 5 := by\n  simp [half, kind]\n\n\
+                 private theorem projects (p : Pair) : p.first < 3 := by\n  have := p.2\n  omega\n";
+    let build = |module: &str, text: &str| {
+        project.write_module(module, &format!("{head}{text}"));
+        let (code, _) = project.loial(&[]);
+        (code, counts(&project, module))
+    };
+    assert_eq!(build("Whole", &format!("{}{users}", hide(&helpers("2")))), (0, (0, 4)));
+    std::fs::remove_file(project.folder.join("Small/Whole.lean")).unwrap();
+    assert_eq!(build("Renamed", &format!("{}{users}", hide(&helpers("2")))), (0, (4, 0)));
+    std::fs::remove_file(project.folder.join("Small/Renamed.lean")).unwrap();
+    // The helpers go to a file of their own and become public.
+    assert_eq!(build("Helpers", &format!("\npublic section\n\n{}", helpers("2"))), (0, (1, 0)));
+    assert_eq!(build("Users", &format!("import Small.Helpers\n\n{users}")), (0, (3, 0)));
+    assert!(project.lake_agrees());
+    // The same names, but another statement.
+    project.write_module(
+        "Helpers",
+        &format!("{head}\npublic section\n\n{}", helpers("3").replace("= 2 := by", "= 2 ∨ True := by")),
+    );
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, names(&answer["unfinished"])), (1, vec!["Small.Users"]));
+}
+
 /// A process that stays doesn't run the commands above a change again. What they are still counts for the blocks below.
 #[test]
 #[ignore = "needs Lean and a built worker"]
@@ -1614,6 +1677,20 @@ fn proofs_in_a_goal_count_by_their_statements() {
         (
             "Instance",
             "theorem t : True :=\n  let i : Inhabited Nat := ⟨3⟩\n  have h : i.default = 3 := by rfl\n  trivial\n",
+            "⟨3⟩",
+            "⟨4⟩",
+        ),
+        (
+            "LocalSimp",
+            "class Size (α : Type) where\n  size : Nat\n\ntheorem t : True :=\n  let i : Size Nat := ⟨3⟩\n  \
+             have h : i.size = 3 := by simp [Size.size, i]\n  trivial\n",
+            "⟨3⟩",
+            "⟨4⟩",
+        ),
+        (
+            "GlobalSimp",
+            "class Size (α : Type) where\n  size : Nat\n\ninstance sizeOfNat : Size Nat := ⟨3⟩\n\n\
+             theorem t : Size.size Nat = 3 := by simp [Size.size]\n",
             "⟨3⟩",
             "⟨4⟩",
         ),

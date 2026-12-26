@@ -68,6 +68,16 @@ public structure State where
   constants : NameMap Fingerprint := {}
   /-- For code that only runs. `have` and notes in terms make no difference to it, but a tactic can see them. -/
   isCode : Bool := false
+  /--
+  Names that are private to this file count without the file, for recordings, whose proofs the kernel checks again.
+  Everything else has to tell private constants of different files apart.
+  -/
+  movable : Option Name := none
+
+/-- A name without the file, if it is private to this one. -/
+public def nameWithoutFile (file name : Name) : Name :=
+  let known := privateToUserName name
+  if isPrivateName name && mkPrivateNameCore file known == name then known else name
 
 /-- How a constant is found. -/
 public abbrev FindConstant := Name → Option ConstantInfo
@@ -126,6 +136,8 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
   modify fun s => { s with seen := s.seen.insert address result }
   return result
 where
+  shown (name : Name) : FingerprintM Name :=
+    return (← get).movable.elim name (nameWithoutFile · name)
   /-- Names of arguments count, because `f (x := 1)` uses them. -/
   binder (tag : UInt64) (name : Name) (type body : Expr) : FingerprintM Fingerprint :=
     return (seeded tag).mix (fingerprintText name.eraseMacroScopes.toString) |>.mix (← ofExprUnsafe type)
@@ -133,10 +145,10 @@ where
   /-- Names that Lean has made up, such as `match_1`, can change when something is added before them. -/
   ofConstant (name : Name) : FingerprintM Fingerprint := do
     if !hasMadeUpName name then
-      return fingerprintText name.toString
+      return fingerprintText (← shown name).toString
     if let some known := (← get).constants.find? name then
       return known
-    let some info := (← read) name | return fingerprintText name.toString
+    let some info := (← read) name | return fingerprintText (← shown name).toString
     -- For constants that contain themselves.
     modify fun s => { s with constants := s.constants.insert name (seeded 29) }
     let mut result ← ofExprUnsafe info.type
@@ -154,12 +166,12 @@ public def fingerprintExprM (e : Expr) : FingerprintM Fingerprint :=
   unsafe ofExprUnsafe e
 
 /-- The fingerprint of a closed expression without metavariables. -/
-public def fingerprintExpr (env : Environment) (e : Expr) : Fingerprint :=
-  (fingerprintExprM e).run' {} |>.run env.find?
+public def fingerprintExpr (env : Environment) (e : Expr) (movable : Option Name := none) : Fingerprint :=
+  (fingerprintExprM e).run' { movable } |>.run env.find?
 
 /-- How a constant can be used: its type, and the order of its universe parameters, as in `f.{0, 1}`. -/
 public def fingerprintUse (env : Environment) (levels : List Name) (type : Expr) : Fingerprint :=
-  levels.foldl (·.mix <| fingerprintText ·.toString) (fingerprintExpr env type)
+  levels.foldl (·.mix <| fingerprintText ·.toString) (fingerprintExpr env type env.mainModule)
 
 /--
 Whether two terms from versions of a file are the same for a tactic. `==` ignores names and kinds of variables. `equal`
@@ -170,7 +182,7 @@ public def isSameTerm (env : Environment) (left right : Expr) : Bool :=
 
 /-- The fingerprint of a goal, closed over its variables, whose names a tactic can use. -/
 public def fingerprintGoal (env : Environment) (statement : Expr) (names : Array String) : Fingerprint :=
-  names.foldl (fun print name => print.mix (fingerprintText name)) (fingerprintExpr env statement)
+  names.foldl (fun print name => print.mix (fingerprintText name)) (fingerprintExpr env statement env.mainModule)
 
 /--
 What a declaration says: its statement, and for a definition also its value. A theorem's proof isn't part of it.
