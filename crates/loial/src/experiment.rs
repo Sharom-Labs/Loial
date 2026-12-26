@@ -689,6 +689,7 @@ while read -r request; do
   case $request in
     *'"command":"load"'*) answer '{"processes":[[[0,1],[2,3]]]}'; continue ;;
     *'"command":"prepare"'*) answer '{}'; continue ;;
+    *'"command":"busy"'*) continue ;;
     *Broken.lean*) exit 1 ;;
   esac
   id=$(printf '%s' "$request" | sed 's/.*"id":\([0-9]*\).*/\1/')

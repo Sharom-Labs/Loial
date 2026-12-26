@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
 /// How often a build looks whether it is still wanted. A file has no time limit: Lean limits its proofs by `maxHeartbeats`.
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
+/// A worker that has used no more than this in a hundred seconds stands still. Threads that wait use a little.
+const STILL: Duration = Duration::from_secs(1);
 /// How many files the worker looks at to find out what most of them import.
 const SAMPLE: usize = 60;
 /// Without any known costs: milliseconds for each kilobyte of source.
@@ -953,6 +955,8 @@ impl Build<'_> {
 
     /// Waits for the next answer, or until the build is to stop. Then `stopped` has the reason.
     fn receive(&mut self, worker: &mut Worker) -> Result<Answer, String> {
+        let limit = Duration::from_secs(self.request.settings.still_seconds);
+        let (mut last_work, mut used) = (Instant::now(), worker.usage().processor_time);
         loop {
             match worker.next_event(LOOK_INTERVAL)? {
                 Some(Event::Answer(value)) => return Ok(Answer { value, printed: Vec::new() }),
@@ -961,6 +965,12 @@ impl Build<'_> {
                     if let Some(reason) = (self.stop_reason)() {
                         self.stopped = Some(reason.clone());
                         return Err(reason);
+                    }
+                    let now = worker.usage().processor_time;
+                    if now > used + STILL.mul_f64(limit.as_secs_f64() / 100.0) {
+                        (last_work, used) = (Instant::now(), now);
+                    } else if last_work.elapsed() > limit {
+                        return Err(format!("the worker has done nothing for {} s", limit.as_secs()));
                     }
                 }
             }

@@ -11,19 +11,24 @@ use std::time::{Duration, Instant};
 const INTERVAL: Duration = Duration::from_millis(10);
 /// For a worker with nothing to do.
 const IDLE_INTERVAL: Duration = Duration::from_millis(100);
+/// After this time, a worker is told that it has places even if none of its threads should be waiting.
+const REMINDER: Duration = Duration::from_millis(200);
 
 /// Tells a worker how many of its threads are busy, whenever some have to wait or may go on. Ends with the worker.
 pub fn keep_to_limit(process: u32, limit: usize, input: Arc<Mutex<ChildStdin>>, has_ended: Arc<AtomicBool>) {
     let mut earlier = 0;
-    // At most as many as were told to wait.
+    // At most as many as were told to wait. The worker can have more that wait: if one is slow to go on, the same place is
+    // seen, and counted here, twice. So nothing may depend on this number except how soon the worker hears of a place.
     let mut waiting = 0;
+    let mut last_line = Instant::now();
     while !has_ended.load(Ordering::Acquire) {
         let Ok(busy) = busy_threads(process) else { return };
         // When one thread wakes another and then waits itself, both count for a moment.
         let surplus = busy.min(earlier).saturating_sub(limit);
         let places = limit.saturating_sub(busy);
         earlier = busy;
-        if surplus > 0 || (waiting > 0 && places > 0) {
+        if surplus > 0 || (places > 0 && (waiting > 0 || last_line.elapsed() >= REMINDER)) {
+            last_line = Instant::now();
             waiting = if surplus > 0 { waiting + surplus } else { waiting.saturating_sub(places) };
             let line =
                 json!({"command": "busy", "busy": if surplus > 0 { limit + surplus } else { busy }, "limit": limit});

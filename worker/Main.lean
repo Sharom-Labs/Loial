@@ -87,64 +87,71 @@ private def more (worker : Worker) (request : MoreRequest) : IO (Worker × Json)
 private def withId (id : Json) (value : Json) : Json :=
   value.mergeObj (json% { "id": $(id) })
 
+/-- Does what a request asks for, and returns the worker for the next one. -/
+private def handle (options : Options) (number : Nat) (request : Json) (command : String) :
+    Option Worker → IO (Option Worker) := fun worker? => do
+  let id := request.getObjValD "id"
+  let run (act : IO (Worker × Json)) : IO (Option Worker) := do
+    let (worker, value) ← act
+    answer (withId id value)
+    return some worker
+  try
+    match command, worker? with
+    | "load", _ => run do load options (← IO.ofExcept (fromJson? request))
+    | "check", some worker =>
+      let (worker, rest) ← prepareCheck worker (← IO.ofExcept (fromJson? request))
+      discard <| IO.asTask do
+        let value ← try rest catch problem => pure (json% { "error": $(toString problem) })
+        answer (withId id value)
+      return some worker
+    | "quick", some worker =>
+      runningRequest.set number
+      run do quickCheck worker (← IO.ofExcept (fromJson? request))
+    | "prepare", some worker => run do prepare worker request
+    | "more", some worker => run do more worker (← IO.ofExcept (fromJson? request))
+    | "axioms", some worker => run do axioms worker request
+    | "state", some worker => run do listState worker request
+    | "facts", some worker => run do facts worker (← IO.ofExcept (fromJson? request))
+    | command, _ => throw <| IO.userError s!"can't do '{command}' now"
+  catch problem =>
+    -- The state can be broken now. The driver starts a new worker.
+    answer (withId id (json% { "error": $(toString problem) }))
+    throw problem
+
 /--
 Reads requests until the input ends. Files of a build are checked side by side: each check is a task in Lean's pool of
 threads, in which their proofs also run, so the size of the pool limits everything together. This thread isn't in the
 pool, so it leaves the work to it.
 
-A quick check can be stopped while it runs, so it goes on beside this thread, and only the next request waits for it.
+This thread must never wait for a task. All threads of the pool can be waiting for a place, and then only the next "busy"
+line, which is read here, lets them go on. So each request is a task that begins when the one before it has ended.
+`number` counts the requests.
 -/
-private partial def serve (options : Options) (worker : Task (Except IO.Error (Option Worker))) : IO Unit := do
+private partial def serve (options : Options) (number : Nat) (worker : Task (Except IO.Error (Option Worker))) :
+    IO Unit := do
   let line ← (← IO.getStdin).getLine
   if line.isEmpty then
     endWaiting
     return
   let request ← IO.ofExcept (Json.parse line)
-  let id := request.getObjValD "id"
-  let command ← IO.ofExcept (request.getObjValAs? String "command")
-  if command == "stop" then
-    stopRequested.set true
-    return ← serve options worker
-  if command == "busy" then
+  match ← IO.ofExcept (request.getObjValAs? String "command") with
+  | "stop" =>
+    lastStoppedRequest.set number
+    serve options number worker
+  | "busy" =>
     setBusy (← IO.ofExcept (request.getObjValAs? Nat "busy")) (← IO.ofExcept (request.getObjValAs? Nat "limit"))
-    return ← serve options worker
-  let worker? ← IO.ofExcept (← IO.wait worker)
-  let run (prio : Task.Priority) (act : IO (Worker × Json)) : IO (Task (Except IO.Error (Option Worker))) :=
-    IO.asTask (prio := prio) do
-      try
-        let (worker, value) ← act
-        answer (withId id value)
-        return some worker
-      catch problem =>
-        -- The state can be broken now. The driver starts a new worker.
-        answer (withId id (json% { "error": $(toString problem) }))
-        throw problem
-  let next ← match command, worker? with
-    | "load", _ => run .max do load options (← IO.ofExcept (fromJson? request))
-    | "check", some worker =>
-      let preparation ← IO.asTask (prio := .max) do prepareCheck worker (← IO.ofExcept (fromJson? request))
-      match ← IO.wait preparation with
-      | .error problem => run .max (throw problem)
-      | .ok (worker, rest) =>
-        discard <| IO.asTask do
-          let value ← try rest catch problem => pure (json% { "error": $(toString problem) })
-          answer (withId id value)
-        pure (.pure (.ok (some worker)))
-    | "quick", some worker =>
-      stopRequested.set false
-      -- It mostly waits for its commands, so it has a thread of its own.
-      run .dedicated do quickCheck worker (← IO.ofExcept (fromJson? request))
-    | "prepare", some worker => run .max do prepare worker request
-    | "more", some worker => run .max do more worker (← IO.ofExcept (fromJson? request))
-    | "axioms", some worker => run .max do axioms worker request
-    | "state", some worker => run .max do listState worker request
-    | "facts", some worker => run .max do facts worker (← IO.ofExcept (fromJson? request))
-    | command, _ => run .max (throw <| IO.userError s!"can't do '{command}' now")
-  serve options next
+    serve options number worker
+  | command =>
+    -- A quick check mostly waits for its commands, so it has a thread of its own.
+    let prio := if command == "quick" then .dedicated else .max
+    let next ← IO.mapTask (t := worker) (prio := prio) fun
+      | .ok worker? => handle options (number + 1) request command worker?
+      | .error _ => IO.Process.exit 1
+    serve options (number + 1) next
 
 public def main (arguments : List String) : IO UInt32 := do
   openAnswers
   answer (json% { "event": "ready" })
   initSearchPath (← findSysroot)
-  serve (← arguments.foldlM addOption {}) (.pure (.ok none))
+  serve (← arguments.foldlM addOption {}) 0 (.pure (.ok none))
   return 0

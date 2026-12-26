@@ -17,6 +17,7 @@ const DEFAULT_MEGABYTES: u64 = 2000;
 
 /// A build keeps several files in memory at once.
 const DEFAULT_BUILD_MEGABYTES: u64 = 6000;
+const DEFAULT_STILL_SECONDS: u64 = 120;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -35,6 +36,8 @@ pub struct Settings {
     pub megabytes: u64,
     /// The same for `loial build`.
     pub build_megabytes: u64,
+    /// A worker that uses no processor time for so long during a build is ended, and `lean` checks its files.
+    pub still_seconds: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
 }
@@ -71,6 +74,7 @@ impl Settings {
                 "build_megabytes",
                 number(&project, "build_megabytes", DEFAULT_BUILD_MEGABYTES)?,
             )?,
+            still_seconds: number(&machine, "still_seconds", DEFAULT_STILL_SECONDS)?,
             busy_workers: number(&machine, "busy_workers", 0)?,
         })
     }

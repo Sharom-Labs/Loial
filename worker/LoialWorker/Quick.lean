@@ -59,8 +59,12 @@ public def addOption (options : Options) (argument : String) : IO Options := do
     | return options.set name.toName value
   Language.Lean.setOption options declaration name.toName value
 
-/-- The driver can ask to stop a check while it runs. -/
-public initialize stopRequested : IO.Ref Bool ← IO.mkRef false
+/-- The driver can ask to stop a check while it runs, or while it waits for its turn. All requests up to this one, in the
+order in which they came, are to be stopped. -/
+public initialize lastStoppedRequest : IO.Ref Nat ← IO.mkRef 0
+
+/-- The number of the last quick check that has begun. -/
+public initialize runningRequest : IO.Ref Nat ← IO.mkRef 0
 
 public def answer (value : Json) : IO Unit :=
   send value
@@ -87,7 +91,7 @@ private inductive Outcome where
 private partial def waitFor (task : Task α) (deadline : Nat) : IO (Option α) := do
   if ← IO.hasFinished task then
     return some task.get
-  if (← stopRequested.get) || (← IO.monoMsNow) ≥ deadline then
+  if (← runningRequest.get) ≤ (← lastStoppedRequest.get) || (← IO.monoMsNow) ≥ deadline then
     return none
   IO.sleep 1
   waitFor task deadline

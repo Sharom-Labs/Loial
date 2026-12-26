@@ -485,8 +485,22 @@ were busy over 5 seconds, and up to 6 over one second. Checking a file starts no
 So the driver counts the busy threads of the worker every 10 ms. If two counts in a row are above N, it tells the worker how
 many threads are too many. That many wait at the next place where a piece of work begins: a theorem, a tactic block, or a
 search. They go on as soon as fewer than N are busy. Only busy threads count, so when the others wait for one that has been
-held back, it may go on, and nothing waits forever. We don't pause processes, because that would also stop a thread that the
+held back, it may go on. We don't pause processes, because that would also stop a thread that the
 others need, and we don't check fewer files at once, because that would leave cores idle most of the time.
+
+We once wrote here that nothing can wait forever. That was wrong, and a build of about 4,000 files hung at its end, with
+every thread waiting. There were two ways to get there:
+
+- The thread of the worker that reads the driver's lines also waited for each file to be prepared, which is a task in the
+  pool. If all threads of the pool were held back, the preparation never began, and the line that lets them go on was never
+  read. Now this thread waits for nothing: each request is a task that follows the one before it.
+- The driver told the worker of free places only while it thought that somebody waited, and it could count one place twice
+  if a thread was slow to take it. Then a thread was held back that the driver didn't know of. Now it repeats every 0.2 s
+  how many places are free.
+
+There are two more nets in case we are wrong again. A thread that was held back for 20 s goes on, and lets all the others go
+on, too. And if a worker uses no processor time for two minutes during a build (`still_seconds`), it is ended, Loial says so,
+and `lean` checks its files.
 
 With the limit, the same build had at most 4.2 cores over 5 seconds. About 3.9 cores were busy whenever there was
 enough work. That was one run each, with other work on the machine, so their times don't show what the limit costs. The average of a whole build is lower, because starting the worker is mostly serial.

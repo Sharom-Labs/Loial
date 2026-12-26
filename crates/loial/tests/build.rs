@@ -847,3 +847,21 @@ fn other_files_and_replayed_proofs_count() {
     assert_eq!(project.loial(&["--fresh"]).1["built"], 1);
     assert_eq!(project.loial(&["--fresh"]).1["built"], 0);
 }
+
+/// Whatever the reason is, a build ends.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_worker_that_stands_still_is_replaced() {
+    let project = Project::new("still");
+    project.write(
+        "Small/Sleeps.lean",
+        "module\n\nmeta import Lean.Elab.Command\n\nrun_cmd (IO.sleep 12000 : IO Unit)\ntheorem last : 1 + 1 = 2 := by decide\n",
+    );
+    std::fs::write(project.settings(), format!("{{\"worker\": {:?}, \"still_seconds\": 4}}", worker_path())).unwrap();
+    let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+    assert!(output.status.success(), "{text}{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(answer["checkedByLeanBecause"]["the worker has done nothing for 4 s"], 1, "{text}");
+    assert!(project.lake_agrees());
+}
