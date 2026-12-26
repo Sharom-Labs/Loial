@@ -97,9 +97,10 @@ public unsafe def fingerprintEntries (scratch : System.FilePath) (entries : Arra
   IO.FS.removeFile scratch
   return print
 
-/-- Whether a part of a name looks like those that Lean makes up and numbers for helpers: `_simp_1_1` or `match_1`. -/
+/-- Whether a part of a name looks like those that Lean makes up and numbers for helpers: `_simp_1_1` or `match_1`.
+`eq_1` doesn't count: Lean reserves such names itself, and a replay derives these theorems again. -/
 private def isNumberedHelper (part : String) : Bool :=
-  (Name.mkSimple part).isInternalDetail && ((part.splitOn "_").getLast?.any (·.isNat))
+  !part.startsWith "eq_" && (Name.mkSimple part).isInternalDetail && ((part.splitOn "_").getLast?.any (·.isNat))
 
 /--
 A declaration of the current file for which its text uses a name like those that Lean makes up. Lean refuses such a name if it
@@ -108,7 +109,8 @@ others. So Loial can't tell whether Lean would accept the declaration.
 -/
 public def helperNameInText? (env : Environment) (source : String) : Option Name := Id.run do
   for (name, _) in declRangeExt.getState (asyncMode := .sync) (env.setExporting false) do
-    for part in (privateToUserName name).components do
+    -- Helpers always stand under the name of a declaration, so a `match_1` at the top is free.
+    for part in (privateToUserName name).components.drop 1 do
       if let .str _ part := part then
         if isNumberedHelper part && (source.splitOn part).length > 1 then
           return some (privateToUserName name)

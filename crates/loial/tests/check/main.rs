@@ -209,9 +209,25 @@ fn names_that_a_reused_proof_takes_stay_taken() {
             project.write_module("Clash", &format!("import Small.{name}\n\n{clash}"));
             project.expect(&["Small/Clash.lean"], 2, &["looks like a name that Lean makes up"]);
         }
+        // The full name counts, however it is written.
+        for text in [
+            format!("namespace {name}.pieces\n\ntheorem match_1_2 : True := trivial\n"),
+            format!("private theorem {name}.nested._simp_1_1 : True := trivial\n"),
+            format!("namespace {name}\n\nprivate theorem nested._simp_1_1 : True := trivial\n"),
+        ] {
+            project.write_module("Clash", &format!("import Small.{name}\n\n{text}"));
+            project.expect(&["Small/Clash.lean"], 2, &["looks like a name that Lean makes up"]);
+        }
+        // Lean's helpers always stand under the name of a declaration, so these are free.
+        let free = "theorem match_1_2 : True := trivial\n\nprivate theorem _simp_1_1 : True := trivial\n";
+        project.write_module("Clash", &format!("import Small.{name}\n\n{free}"));
+        project.expect(&["Small/Clash.lean"], 0, &[]);
+        assert!(project.lean_accepts("Clash"));
         let twice = "theorem PREFIX.nested._simp_1_1 : True := trivial\n".replace("PREFIX", name);
         project.write_module(name, &format!("{text}\n{twice}"));
-        project.expect(&[&file], 2, &["looks like a name that Lean makes up"]);
+        // If the proof isn't reused, Lean's own error comes first.
+        let (code, answer) = project.check(&[&file]);
+        assert!(code != 0, "{answer}");
         assert!(!project.lean_accepts(name));
     }
 }
