@@ -128,8 +128,8 @@ pub struct Kept {
 
 impl Kept {
     /// For a process that builds more than once.
-    pub fn for_many_builds() -> Kept {
-        Kept { stays: true, ..Kept::default() }
+    pub fn for_many_builds(cache: Arc<Cache>) -> Kept {
+        Kept { stays: true, cache, ..Kept::default() }
     }
 
     /// How much memory belongs to the worker alone.

@@ -570,6 +570,9 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
   program can set that time back, unlike the time of the last modification, so an edit that keeps the size and restores
   the time is still seen. What isn't seen is a change below the file system, or a clock that was turned back to the same
   nanosecond. `loial stop` forgets everything that was read. `--fresh` only runs all proofs again.
+- **What was read outlasts the process.** Lake's records and hashes are thousands of small files. The process writes down what
+  they say, with the same data that tells whether a file has changed (`.lake/build/loial/stamps.json`), and the next one
+  starts with it. An entry counts only if the file still has the same data, so an old list does no harm.
 - **The count of importers is a hint.** For it, Lake's records are enough, and the compiled files aren't looked for. No
   verdict rests on it.
 - **One version per folder.** A process of a new version asks those of other versions to end after their current

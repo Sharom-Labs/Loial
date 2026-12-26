@@ -6,6 +6,7 @@
 use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::experiment::Recorded;
+use crate::project::Cache;
 use crate::service::{Asker, CheckRequest, Service};
 use crate::settings::{Settings, project_root};
 use crate::summary::{summary_to_json, summary_to_text};
@@ -20,7 +21,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IDLE_LIMIT: Duration = Duration::from_secs(600);
@@ -255,6 +256,11 @@ fn connect(place: &Place, root: &Path) -> Result<UnixStream, String> {
     }
 }
 
+/// What the next process wants to know about files that are still the same.
+fn stamps_path(root: &Path) -> PathBuf {
+    root.join(".lake/build/loial/stamps.json")
+}
+
 /// What all connections share.
 struct Shared {
     root: PathBuf,
@@ -262,6 +268,7 @@ struct Shared {
     service: Mutex<Service>,
     /// For builds. They have a worker of their own, because it writes other files.
     kept: Mutex<Kept>,
+    cache: Arc<Cache>,
     /// The newest request for each file. An older one isn't of interest anymore.
     newest: Mutex<HashMap<PathBuf, u64>>,
     next_number: AtomicU64,
@@ -290,10 +297,12 @@ pub fn serve(root: &Path) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(problem)?;
     let scratch = place.path("files");
     std::fs::create_dir_all(&scratch).map_err(problem)?;
+    let cache = Arc::new(Cache::read(&stamps_path(root)));
     let shared = Shared {
         root: root.into(),
-        service: Mutex::new(Service::new(root, &scratch)),
-        kept: Mutex::new(Kept::for_many_builds()),
+        service: Mutex::new(Service::new(root, &scratch, cache.clone())),
+        kept: Mutex::new(Kept::for_many_builds(cache.clone())),
+        cache,
         place,
         newest: Mutex::default(),
         next_number: AtomicU64::new(0),
@@ -425,6 +434,8 @@ fn answer(shared: &Shared, stream: UnixStream) {
         }
         _ => {}
     }
+    // By now, the command has its answer.
+    shared.cache.write(&stamps_path(&shared.root));
 }
 
 fn build_for(shared: &Shared, request: &Value, connection: &Mutex<Connection>) -> Result<Value, String> {

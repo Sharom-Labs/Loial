@@ -3,11 +3,13 @@
 //! Everything is compared by content. A file is read again only if the system reports another size, time, or inode.
 
 use crate::header::{Header, parse_header};
-use crate::interface::Record;
+use crate::interface::{Outputs, Record};
 use crate::lake::source_hash;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What the system says about a file without reading it. Writing to a file always changes the last two numbers.
@@ -43,7 +45,14 @@ pub struct Cache {
     records: Known<Option<Arc<Record>>>,
     /// Small files in which Lake has written down the hash of another file.
     hashes: Known<Option<Arc<str>>>,
+    /// How many of the last two were read since they were last written down.
+    unwritten: AtomicUsize,
 }
+
+/// Which version of `Cache::write` has made a file.
+const FORMAT: &str = "1";
+/// With fewer new ones, reading them again is cheaper than writing all of them down.
+const WORTH_WRITING: usize = 200;
 
 fn known<T: Clone>(all: &Known<T>, path: &Path, now: Stamp) -> Option<T> {
     let all = all.lock().ok()?;
@@ -84,6 +93,7 @@ impl Cache {
         }
         let record = Record::read(path).map(Arc::new);
         keep(&self.records, path, now, record.clone());
+        self.unwritten.fetch_add(1, Ordering::Relaxed);
         record
     }
 }
@@ -97,8 +107,67 @@ impl Cache {
         }
         let text = std::fs::read_to_string(path).ok().map(|text| Arc::from(text.trim()));
         keep(&self.hashes, path, now, text.clone());
+        self.unwritten.fetch_add(1, Ordering::Relaxed);
         text
     }
+
+    /// Takes what an earlier process has written down. Nothing in it is believed for a file with another stamp, so an old
+    /// file does no harm, and one that can't be read is as good as none.
+    pub fn read(path: &Path) -> Cache {
+        let cache = Cache::default();
+        let all: Value =
+            std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        if all["format"] != FORMAT {
+            return cache;
+        }
+        for (field, take) in [("records", take_record as fn(&Cache, &Value) -> Option<()>), ("hashes", take_hash)] {
+            for entry in all[field].as_array().into_iter().flatten() {
+                take(&cache, entry);
+            }
+        }
+        cache
+    }
+
+    /// Writes down what was read, if it is worth it.
+    pub fn write(&self, path: &Path) {
+        if self.unwritten.load(Ordering::Relaxed) < WORTH_WRITING {
+            return;
+        }
+        self.unwritten.store(0, Ordering::Relaxed);
+        let (Ok(records), Ok(hashes)) = (self.records.lock(), self.hashes.lock()) else { return };
+        let records = records.iter().filter_map(|(path, (stamp, record))| {
+            let Record { inputs, outputs, has_sorry } = &**record.as_ref()?;
+            Some(json!([path.to_str()?, stamp, inputs, outputs.parts, outputs.ilean, outputs.c, has_sorry]))
+        });
+        let hashes =
+            hashes.iter().filter_map(|(path, (stamp, text))| Some(json!([path.to_str()?, stamp, text.as_deref()?])));
+        let all = json!({
+            "format": FORMAT, "records": records.collect::<Value>(), "hashes": hashes.collect::<Value>(),
+        });
+        let new = path.with_extension(format!("{}.new", std::process::id()));
+        let _ = path.parent().map(std::fs::create_dir_all);
+        if std::fs::write(&new, all.to_string()).and_then(|()| std::fs::rename(&new, path)).is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
+    }
+}
+
+fn stamp_from_json(value: &Value) -> Option<Stamp> {
+    Some((value[0].as_u64()?, value[1].as_u64()?, value[2].as_i64()?, value[3].as_i64()?))
+}
+
+fn take_record(cache: &Cache, entry: &Value) -> Option<()> {
+    let parts = entry[3].as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<_>>>()?;
+    let outputs = Outputs { parts, ilean: entry[4].as_u64()?, c: entry[5].as_u64()? };
+    let record = Record { inputs: entry[2].as_u64()?, outputs, has_sorry: entry[6].as_bool()? };
+    keep(&cache.records, Path::new(entry[0].as_str()?), stamp_from_json(&entry[1])?, Some(Arc::new(record)));
+    Some(())
+}
+
+fn take_hash(cache: &Cache, entry: &Value) -> Option<()> {
+    let text = Some(Arc::from(entry[2].as_str()?));
+    keep(&cache.hashes, Path::new(entry[0].as_str()?), stamp_from_json(&entry[1])?, text);
+    Some(())
 }
 
 /// Lean files below a folder of the project, as paths from its root.
@@ -165,7 +234,31 @@ pub fn module_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::similar_names;
+    use super::{Cache, similar_names};
+
+    #[test]
+    fn what_was_written_down_counts_only_for_the_same_file() {
+        let folder = std::env::temp_dir().join(format!("loial-stamps-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (file, other, saved) = (folder.join("a.hash"), folder.join("b.hash"), folder.join("stamps.json"));
+        std::fs::write(&file, "one").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let cache = Cache::default();
+        assert_eq!(cache.hash_text(&file).as_deref(), Some("one"));
+        assert_eq!(cache.hash_text(&other).as_deref(), Some("other"));
+        cache.unwritten.store(super::WORTH_WRITING, super::Ordering::Relaxed);
+        cache.write(&saved);
+        let now = super::stamp(&other).unwrap();
+        // The same length, so that only the time and the content differ.
+        std::fs::write(&file, "two").unwrap();
+        let cache = Cache::read(&saved);
+        assert_eq!(cache.hashes.lock().unwrap().len(), 2);
+        assert_eq!(super::known(&cache.hashes, &other, now).unwrap().as_deref(), Some("other"));
+        assert_eq!(cache.hash_text(&file).as_deref(), Some("two"));
+        std::fs::write(&saved, "{broken").unwrap();
+        assert_eq!(Cache::read(&saved).hash_text(&file).as_deref(), Some("two"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn finds_misspelled_names() {

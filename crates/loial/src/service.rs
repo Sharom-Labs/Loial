@@ -137,7 +137,7 @@ pub struct Service {
     root: PathBuf,
     /// For files that the worker writes.
     scratch: PathBuf,
-    cache: Cache,
+    cache: Arc<Cache>,
     plans: Plans,
     running: Option<Running>,
     /// For each module, the last version that a worker has made.
@@ -183,11 +183,11 @@ impl Check<'_> {
 }
 
 impl Service {
-    pub fn new(root: &Path, scratch: &Path) -> Service {
+    pub fn new(root: &Path, scratch: &Path, cache: Arc<Cache>) -> Service {
         Service {
             root: root.into(),
             scratch: scratch.into(),
-            cache: Cache::default(),
+            cache,
             plans: Plans::default(),
             running: None,
             made: BTreeMap::new(),
