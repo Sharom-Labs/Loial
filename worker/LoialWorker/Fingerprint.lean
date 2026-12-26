@@ -40,10 +40,19 @@ public def Fingerprint.text (hash : Fingerprint) : String :=
 
 public instance : ToString Fingerprint := ⟨Fingerprint.text⟩
 
+/-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
+public partial def fingerprintSyntax : Syntax → Fingerprint
+  | .missing => seeded 40
+  | .atom _ value => (seeded 41).mix (fingerprintText value)
+  | .ident _ _ name _ => (seeded 42).mix (fingerprintText name.eraseMacroScopes.toString)
+  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (fingerprintText kind.toString))
+
 public structure State where
   /-- By address, so that shared parts are visited once. -/
   seen : Std.HashMap USize Fingerprint := {}
   constants : NameMap Fingerprint := {}
+  /-- For code that only runs. `have` and notes in terms make no difference to it, but a tactic can see them. -/
+  isCode : Bool := false
 
 /-- How a constant is found. -/
 public abbrev FindConstant := Name → Option ConstantInfo
@@ -66,6 +75,16 @@ private partial def ofLevel : Level → Fingerprint
   | .param name => (seeded 14).mix (fingerprintText name.toString)
   | .mvar _ => seeded 15
 
+private def ofNote (key : Name) (value : DataValue) : Fingerprint :=
+  let value := match value with
+    | .ofSyntax stx => fingerprintSyntax stx
+    | .ofName name => fingerprintText name.eraseMacroScopes.toString
+    | .ofString text => fingerprintText text
+    | .ofBool value => fingerprintText (toString value)
+    | .ofNat value => fingerprintText (toString value)
+    | .ofInt value => fingerprintText (toString value)
+  (fingerprintText key.toString).mix value
+
 private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
   let address := ptrAddrUnsafe e
   if let some known := (← get).seen[address]? then
@@ -77,11 +96,16 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
     | .app function argument => do pure <| (seeded 22).mix (← ofExprUnsafe function) |>.mix (← ofExprUnsafe argument)
     | .lam name type body info => do pure <| (← binder 23 name type body).mix (seeded info.toUInt64)
     | .forallE name type body info => do pure <| (← binder 24 name type body).mix (seeded info.toUInt64)
-    | .letE name type value body _ => do pure <| (← binder 25 name type body).mix (← ofExprUnsafe value)
+    | .letE name type value body isHave => do
+      let print := (← binder 25 name type body).mix (← ofExprUnsafe value)
+      pure <| if isHave && !(← get).isCode then print.mix (seeded 30) else print
     | .lit (.natVal number) => pure <| (seeded 26).mix (fingerprintText (toString number))
     | .lit (.strVal text) => pure <| (seeded 27).mix (fingerprintText text)
     | .proj type index value => do pure <| (← ofConstant type).mix (seeded index.toUInt64) |>.mix (← ofExprUnsafe value)
-    | .mdata _ inner => ofExprUnsafe inner
+    | .mdata notes inner => do
+      let print ← ofExprUnsafe inner
+      pure <| if (← get).isCode then print
+        else notes.entries.foldl (init := print.mix (seeded 31)) fun print (key, value) => print.mix (ofNote key value)
     -- Statements are closed before they get here.
     | .fvar _ | .mvar _ => pure <| seeded 28
   modify fun s => { s with seen := s.seen.insert address result }
@@ -118,6 +142,17 @@ public def fingerprintExprM (e : Expr) : FingerprintM Fingerprint :=
 public def fingerprintExpr (env : Environment) (e : Expr) : Fingerprint :=
   (fingerprintExprM e).run' {} |>.run env.find?
 
+/-- How a constant can be used: its type, and the order of its universe parameters, as in `f.{0, 1}`. -/
+public def fingerprintUse (env : Environment) (levels : List Name) (type : Expr) : Fingerprint :=
+  levels.foldl (·.mix <| fingerprintText ·.toString) (fingerprintExpr env type)
+
+/--
+Whether two terms from versions of a file are the same for a tactic. `==` ignores names and kinds of variables. `equal`
+compares also the numbers in the names that Lean has made up, and these change with the text above.
+-/
+public def isSameTerm (env : Environment) (left right : Expr) : Bool :=
+  left == right && (left.equal right || fingerprintExpr env left == fingerprintExpr env right)
+
 /-- The fingerprint of a goal, closed over its variables, whose names a tactic can use. -/
 public def fingerprintGoal (env : Environment) (statement : Expr) (names : Array String) : Fingerprint :=
   names.foldl (fun print name => print.mix (fingerprintText name)) (fingerprintExpr env statement)
@@ -132,18 +167,19 @@ public def fingerprintConstant (info : ConstantInfo) : FingerprintM Fingerprint 
   let levels := info.levelParams.foldl (·.mix <| fingerprintText ·.toString) (seeded kind)
   let statement := levels.mix (← fingerprintExprM info.type)
   match info with
+  | .inductInfo { ctors, .. } =>
+    if (← get).isCode then
+      return if info.isUnsafe then statement.mix (seeded 71) else statement
+    let mut print := if info.isUnsafe then statement.mix (seeded 71) else statement
+    for constructor in ctors do
+      if let some info := (← read) constructor then
+        print := print.mix (fingerprintText constructor.toString) |>.mix (← fingerprintExprM info.type)
+    return print
   | .defnInfo definition =>
     let safety : UInt64 := match definition.safety with | .safe => 70 | .unsafe => 71 | .partial => 72
     return statement.mix (seeded safety) |>.mix (← fingerprintExprM definition.value)
   | .opaqueInfo definition => return statement.mix (← fingerprintExprM definition.value)
   | _ => return if info.isUnsafe then statement.mix (seeded 71) else statement
-
-/-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
-public partial def fingerprintSyntax : Syntax → Fingerprint
-  | .missing => seeded 40
-  | .atom _ value => (seeded 41).mix (fingerprintText value)
-  | .ident _ _ name _ => (seeded 42).mix (fingerprintText name.eraseMacroScopes.toString)
-  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (fingerprintText kind.toString))
 
 /-- All names in a text, as they are written. -/
 public partial def namesIn : Syntax → Array Name

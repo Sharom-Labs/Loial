@@ -22,7 +22,9 @@ Steps of a proof search, the finished proofs, the order of modules, and the byte
 
 **Loial never calls something checked that Lean would reject.** There is one exception, and Loial says when it applies:
 a proof that is reused or replayed is checked by the kernel, but whether its search would still succeed today isn't
-tested. The answer counts these proofs. `--fresh` and every release run without that. `crates/loial/tests/cases` has all ways we know in which Loial once
+tested. The answer counts these proofs. `--fresh` and every release run without that. This covers only what a search looks
+up by itself, such as the list of `simp` lemmas. If the goal or something that the text names has changed for a tactic, the
+text runs. `crates/loial/tests/cases` has all ways we know in which Loial once
 accepted what Lean rejects, or understood it in another way. A test compares both on each of them.
 
 ## Parts
@@ -394,7 +396,9 @@ a command that a macro makes runs normally.
 
 **The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
 proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
-same, and if everything that the proof names still says the same. The text of the proof isn't run then. The kernel checks the
+same, and if everything that the text or the proof names still says the same. Names and kinds of variables count here, too,
+which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is wrong,
+although the old proof still fits. The text of the proof isn't run then. The kernel checks the
 proof in today's surroundings, and the answer says how many proofs were taken over in this way, in the file and in what it
 imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. Helpers that the text would have
 made, such as `f.congr_simp`, can be missing then. Lean makes them in the file that names them, and `loial build` always
@@ -411,11 +415,21 @@ order in the file.
 
 - **The goal** is closed first: `∀` over everything in the context, then the target. Free variables become bound ones,
   so their internal numbers and names don't matter. The fingerprint covers the structure, the constants' names, and
-  the literals. It ignores names of bound variables and notes in the term. Constants whose names Lean has made up
-  (`match_1`, `_proof_3`) count by their content, because their numbers change.
-  The names of hypotheses count, because tactics can refer to them.
-- **The tactic** counts by its words and symbols, without spaces and comments, by what the names in it stand for today,
-  with their statements, and by the options.
+  the literals. Everything else in the term that a tactic can see counts, too: names of bound variables (`intro` without
+  a name can take them over), their kinds (`{n : Nat}` or `(n : Nat)`), names of universes, `have` or `let`, and notes such as
+  `no_index`. At first, the last two were left out, so `simp -zetaHave only` counted as checked for a goal with `have`, where
+  Lean says that it makes no progress. Constants whose names Lean has made up (`match_1`, `_proof_3`) count by their
+  content, because their numbers change. The names and the order of hypotheses count, because tactics can refer to them. One
+  that can't be named, such as `x✝`, counts as hidden.
+  Of the constants in the goal, constructors with the names of their arguments count, and `reducible` and the like, because
+  `cases … with` and `with_reducible rfl` can fail after a change there. The value of a definition that is only in the goal
+  doesn't count: otherwise, one change in a basic definition would make nearly all recordings of a project useless. So a
+  replay can hide that `simp` or `decide` no longer gets through such a definition. That belongs to the exception for searches.
+- **The tactic** counts by its words and symbols, without spaces and comments, by the options, and by what the names in it
+  stand for today: their types, the values of definitions, the constructors, `reducible` and the like, and `elab_as_elim`. If
+  it has explicit universes (`f.{0, 1}`), the order of the universe parameters counts as well. `h.foo`, `.foo`, and
+  `open A in foo` say only after elaboration what they stand for. So a recording notes what Lean has found there and how it
+  can be used, and a replay compares that. Lean's info trees have it, also if the finished proof doesn't.
 - **The syntax** that is active: a fingerprint of the syntax, macros, and elaborators of all imports, and of the text above in
   the same file, without theorems. The same words can mean something else after a new macro. For a module of the project,
   that is what its entries are for, their code, and the code of all functions of the project that they call. For a module

@@ -852,7 +852,7 @@ private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (m
   let infos := infos.qsort fun a b => a.name.toString < b.name.toString
   let prints : FingerprintM Fingerprint := infos.foldlM (init := print) fun print info =>
     return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
-  print := prints.run' {} |>.run fun name => (table.find? name).or (texts.env.find? name)
+  print := prints.run' { isCode := true } |>.run fun name => (table.find? name).or (texts.env.find? name)
   -- Functions of dependencies count with their whole modules.
   let mut outside : NameSet := {}
   for info in infos do

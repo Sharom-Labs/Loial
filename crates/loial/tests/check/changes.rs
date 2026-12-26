@@ -320,3 +320,49 @@ fn initializers_of_another_version() {
         after_change(name, &[("A", &one), ("B", &reads(read)), ("C", uses)], &[("A", &two)], 1, Agrees);
     }
 }
+
+/// The cases for replayed blocks, for reused proofs: the same text, but something that it names is used in another way.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn named_things_are_used_in_another_way() {
+    let mut wrong = Vec::new();
+    for case in ["named_forms", "imported_forms"] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases").join(case);
+        let files = |round: &str| -> Vec<(String, String)> {
+            let entries = std::fs::read_dir(source.join(round)).unwrap().map(|entry| entry.unwrap().path());
+            let name = |path: &Path| path.file_stem().unwrap().to_str().unwrap().to_string();
+            entries
+                .map(|path| (name(&path), std::fs::read_to_string(&path).unwrap().replace("import ", "import P.")))
+                .collect()
+        };
+        let (first, second) = (files("0"), files("1"));
+        let edit = |files: &[(String, String)], twins: &Twins| {
+            files.iter().for_each(|(name, text)| twins.edit(&[(name, text)]));
+        };
+        let twins = Twins::new(case, &[]);
+        edit(&first, &twins);
+        twins.build("P");
+        // The text that the compiled files were made from.
+        for arguments in ["init -q", "add -A P", "-c user.name=test -c user.email=test@example.org commit -qm first"] {
+            let mut git = Command::new("git");
+            git.args(arguments.split(' ')).current_dir(&twins.folders[0]);
+            assert!(git.status().unwrap().success(), "{arguments}");
+        }
+        for (name, _) in first.iter().filter(|(name, _)| !name.ends_with("Base")) {
+            // The first time, the proofs are those of the compiled file, and then those of the last check.
+            for is_known in [false, true] {
+                edit(&first, &twins);
+                if is_known {
+                    twins.expect(name, &[], 0, Agrees);
+                }
+                edit(&second, &twins);
+                let (code, output) = twins.check(&[&format!("P/{name}.lean")]);
+                if code != 1 || !output.starts_with("rejected") {
+                    wrong.push(format!("{case} {name} {is_known}: {output}"));
+                }
+                assert!(!twins.lake(&twins.folders[1], &format!("P.{name}")), "{name}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -8,6 +8,7 @@ import Lean.Data.Json
 import Lean.ReservedNameAction
 import Lean.PrivateName
 import Lean.DeclarationRange
+import Lean.Elab.App
 import all Lean.ExtraModUses
 import all Lean.OriginalConstKind
 import all Lean.AuxRecursor
@@ -130,6 +131,19 @@ private def isMadeOnDemand : Name → Bool
 where
   isHCongrReservedNameSuffix (last : String) : Bool := (last.dropPrefix? "hcongr_").any (·.isNat)
 
+/-- Attributes that change how a declaration of this module can be used in a text that names it. -/
+private def marksIn (data : ModuleData) : NameMap (List String) := Id.run do
+  let mut marks := {}
+  for (extension, entries) in data.entries do
+    if extension == reducibilityCoreExt.name then
+      for (name, status) in (unsafe unsafeCast entries : Array (Name × ReducibilityStatus)) do
+        if status != .semireducible then
+          marks := marks.insert name (status.toAttrString :: (marks.find? name).getD [])
+    else if extension == Lean.Elab.Term.elabAsElim.ext.name then
+      for name in (unsafe unsafeCast entries : Array Name) do
+        marks := marks.insert name ("elab_as_elim" :: (marks.find? name).getD [])
+  return marks
+
 public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let env := env.setExporting false
   let locals := data.constants.foldl (init := ({} : NameMap ConstantInfo)) fun map info => map.insert info.name info
@@ -143,6 +157,7 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let hasPlace := data.entries.foldl (init := ({} : NameSet)) fun names (name, entries) =>
     if name != ``declRangeExt then names
     else (unsafe unsafeCast entries : Array (Name × DeclarationRanges)).foldl (init := names) (·.insert ·.1)
+  let marks := marksIn data
   for info in data.constants do
     if !hasPlace.contains info.name && (hasMadeUpName info.name || isMadeOnDemand info.name ||
         isReservedName env (privateToUserName info.name) || isReservedName env info.name) then
@@ -152,6 +167,7 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
     prints := newPrints
     let (used, newAxioms) := (search.find info.name).run axioms
     axioms := newAxioms
+    let print := ((marks.find? info.name).getD []).foldl (·.mix <| fingerprintText ·) print
     facts := facts.insert info.name (toString print, used.toArray.qsort Name.lt)
   let entries := data.entries.filterMap fun (name, entries) =>
     if entries.isEmpty then none else some (name.toString, entries.size)

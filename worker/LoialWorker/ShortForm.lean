@@ -116,7 +116,7 @@ private def fingerprintGoals (goals : List MVarId) : TacticM (Option String) := 
   let mut print := fingerprintText "goals"
   for goal in goals do
     match ← goal.withContext (closedStatement goal) with
-    | .ok (statement, _, names) => print := print.mix (fingerprintGoal (← getEnv) statement names)
+    | .ok (statement, _, names) => print := print.mix (← fingerprintKnownGoal statement names)
     | .error _ => return none
   return some (toString print)
 
@@ -168,7 +168,7 @@ private def runSearch : Tactic := fun stx => do
     | .ok closed => pure closed
     | .error reason => countReason reason; throwUnsupportedSyntax
   let before ← getEnv
-  let goalText := toString (fingerprintGoal before statement names)
+  let goalText := toString (← fingerprintKnownGoal statement names)
   let tacticText := toString (← fingerprintTactic stx)
   let declaration := ((← Term.getDeclName?).getD .anonymous).toString
   let candidates := current.known[(goalText, tacticText)]?.getD []
@@ -192,6 +192,7 @@ private def runSearch : Tactic := fun stx => do
   let start ← IO.monoNanosNow
   let countMessages : TacticM Nat := return (← Core.getMessageLog).toArray.size + (← getTraceState).traces.size
   let messages ← countMessages
+  let notes := (← getInfoTrees).size
   let short? ← try runAndShorten stx catch problem =>
     let microseconds ← microsecondsSince start
     changeCosts stx fun c =>
@@ -227,7 +228,7 @@ private def runSearch : Tactic := fun stx => do
   if remaining != nothingLeft then
     countReason "not recorded: no short form, and goals are left"
     return
-  match ← goal.withContext (record goal locals before #[]) with
+  match ← goal.withContext (record stx goal locals before #[] notes) with
   | .ok text => addBlock stx (.inr { recording with text, kind := .proof })
   | .error reason => countReason reason
 

@@ -1,0 +1,3 @@
+import NamedEliminatorBase
+theorem t (f : Nat → Nat) (n : Nat) (h : ∀ m, m + 0 = m) : f n + 0 = f n := by
+  exact ind (f n) fun m => h m

@@ -414,6 +414,35 @@ fn a_replay_makes_the_same_helpers() {
     assert_eq!(ours[0], [true, true], "Lean doesn't make this theorem anymore: {ours:?}");
 }
 
+/// A recording notes what short names such as `h.foo` stand for. While that stays the same, the block is replayed.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn blocks_with_short_names_are_replayed() {
+    let project = Project::new("short");
+    let base = "structure Box where\n  size : Nat\n\ntheorem Box.same (b : Box) (n : Nat) : b.size + n = n + b.size := \
+                Nat.add_comm ..\n\ntheorem Box.refl (b : Box) : b = b := rfl\n";
+    project.write_module("Base", base);
+    project.write_module(
+        "Middle",
+        "import Small.Base\n\ntheorem rewrites (b : Box) (h : b.size = 2) : b.size + 1 = 1 + b.size := by\n  \
+         rw [b.same 1]\n\ntheorem simplifies (b : Box) : b.size + 1 = 1 + b.size := by\n  simp only [b.same]\n\n\
+         theorem nests (b : Box) (h : b.size = 2) : 2 = b.size ∧ b = b := by\n  constructor\n  · exact h.symm.trans rfl\n  \
+         · have : b = b := by exact b.refl |>.trans rfl\n    exact this\n\n\
+         theorem shortens (a b : Nat) (h : a = b) : b = a := by\n  exact (.symm h)\n",
+    );
+    project.write_module("Leaf", "import Small.Middle\n");
+    let (code, answer) = project.loial(&[]);
+    assert_eq!(code, 0, "{answer}");
+    project.write_module("Base", &format!("{base}\ndef six : Nat := 6\n"));
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &4.into()), "{answer}");
+    // Only the blocks that name it are searched again.
+    project.write_module("Base", &base.replace("(b : Box) : b = b", "(c : Box) : c = c"));
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &3.into()), "{answer}");
+    assert!(project.loial(&[]).0 == 0 && project.lake_agrees());
+}
+
 /// A warning from inside a block is recorded with the proof. A `match` makes a definition that nobody else needs.
 #[test]
 #[ignore = "needs Lean and a built worker"]

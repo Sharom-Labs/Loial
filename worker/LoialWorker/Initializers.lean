@@ -399,7 +399,7 @@ private def printOf (texts : Texts) (mod name : Name) (called : List ConstantInf
   let infos := infos.toArray.qsort fun a b => a.name.toString < b.name.toString
   let prints : FingerprintM Fingerprint := infos.foldlM (init := default) fun print info =>
     return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
-  return (prints.run' {} |>.run (← texts.madeUp mod infos.toList).find?).text
+  return (prints.run' { isCode := true } |>.run (← texts.madeUp mod infos.toList).find?).text
 
 public def isLeanModule (mod : Name) : Bool :=
   [`Init, `Std, `Lean, `Lake].contains mod.getRoot

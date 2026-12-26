@@ -1,0 +1,8 @@
+{
+ "about": "an annotation in the goal or in a hypothesis",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

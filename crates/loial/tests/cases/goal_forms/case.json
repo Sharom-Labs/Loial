@@ -1,0 +1,15 @@
+{
+ "about": "the same text for another goal: names, kinds, and order of variables, and universes",
+ "compile": [],
+ "check": [
+  "BinderName",
+  "BinderKind",
+  "InstanceKind",
+  "StrictKind",
+  "HypothesisOrder",
+  "HiddenHypothesis",
+  "UniverseName",
+  "UniverseInGoal"
+ ],
+ "jobs": 1
+}

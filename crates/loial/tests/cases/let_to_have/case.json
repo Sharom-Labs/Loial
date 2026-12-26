@@ -1,0 +1,8 @@
+{
+ "about": "a goal with `have` instead of `let`, which `simp` can keep",
+ "compile": [],
+ "check": [
+  "F"
+ ],
+ "jobs": 1
+}

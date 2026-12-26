@@ -1,0 +1,23 @@
+{
+ "about": "something that the text names is used in another way now",
+ "compile": [],
+ "check": [
+  "NamedKind",
+  "NamedName",
+  "NamedUniverses",
+  "NamedDot",
+  "NamedNote",
+  "LostOpen",
+  "NamedValue",
+  "NamedReducible",
+  "NamedEliminator",
+  "GoalReducible",
+  "NamedFields",
+  "NamedCases",
+  "LostUniverses",
+  "LostDot",
+  "LostShortName",
+  "Macro"
+ ],
+ "jobs": 1
+}

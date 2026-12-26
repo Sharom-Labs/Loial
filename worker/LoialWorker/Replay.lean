@@ -119,11 +119,10 @@ private partial def Earlier.expand (earlier : Earlier) (proof : Expr) : Expr :=
       | _ => none
     if expanded == proof then proof else earlier.expand expanded
 
-private def saysTheSame (now : AsyncConstantInfo) (before : ConstantInfo) : Bool :=
-  now.sig.get.type == before.type && match before with
-    | .defnInfo before => now.toConstantInfo.value? == some before.value
-    | .thmInfo _ | .axiomInfo _ => true
-    | _ => now.toConstantInfo.numLevelParams == before.numLevelParams
+private def saysTheSame (env : Environment) (now : AsyncConstantInfo) (before : ConstantInfo) : Bool :=
+  isSameTerm env now.sig.get.type before.type && now.sig.get.levelParams == before.levelParams && match before with
+    | .defnInfo before => now.toConstantInfo.value?.any (isSameTerm env · before.value)
+    | _ => true
 
 /-- Whether everything that the proof names still says the same. -/
 private def Earlier.stillHolds (earlier : Earlier) (env : Environment) (proof : Expr) : Bool :=
@@ -132,7 +131,7 @@ private def Earlier.stillHolds (earlier : Earlier) (env : Environment) (proof : 
       | none, _ => false
       -- From another file.
       | some _, none => true
-      | some now, some before => saysTheSame now before
+      | some now, some before => saysTheSame env now before
 
 /-- Whether the theorem's text means today what it meant in the earlier version. -/
 private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : String) (now : String) (env : Environment)
@@ -156,7 +155,7 @@ private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : Strin
   for (other, range) in earlier.ranges do
     if other != name && range.selectionRange.pos.lt start && words.contains (lastPart other) then
       let some before := earlier.constants[other]? | return false
-      unless (env.findAsync? other).any (saysTheSame · before) do
+      unless (env.findAsync? other).any (saysTheSame env · before) do
         return false
   for (other, _) in ranges do
     if other != name && words.contains (lastPart other) then
@@ -179,12 +178,13 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
         return none
       locals := locals.push declaration.toExpr
   let statement ← instantiateMVars (← Meta.mkForallFVars locals (← instantiateMVars expected))
-  if statement.hasMVar || statement != info.type then
+  if statement.hasMVar || !isSameTerm (← getEnv) statement info.type then
     return none
   if !earlier.meansTheSame name text (← getFileMap).source (← getEnv) position then
     return none
   let proof := earlier.expand info.value
-  if !earlier.stillHolds (← getEnv) proof then
+  -- The text needn't name what is in the statement: `variable` can bring it in.
+  if !(earlier.stillHolds (← getEnv) proof && earlier.stillHolds (← getEnv) statement) then
     return none
   reusedProofs.modify (·.push name)
   return some (proof.beta locals)

@@ -12,6 +12,7 @@ import all Lean.ExtraModUses
 import all Lean.Environment
 import all Lean.Namespace
 import all Lean.ReducibilityAttrs
+import Lean.Elab.App
 import Lean.Elab.Tactic.BuiltinTactic
 import all Lean.DeclarationRange
 
@@ -89,6 +90,8 @@ public structure Session where
   /-- The recordings from the request, by goal and tactic, with their numbers. -/
   private known : Std.HashMap (String × String) (List (Nat × Recording))
   public blocks : Array Block := #[]
+  /-- What definitions and inductive types consist of. -/
+  private contents : NameMap Fingerprint := {}
   /-- Why blocks were searched although recordings were at hand, and why some can't be recorded, with numbers. -/
   public reasons : Std.HashMap String Nat := {}
   public tactics : Std.HashMap String Costs := {}
@@ -215,6 +218,10 @@ private structure Effects where
   doesn't need them, so a replay has to derive them, too.
   -/
   derived : Array Json
+  /--
+  What the text names without its full name, as in `h.foo` or `.foo`, with the fingerprint of how it can be used.
+  -/
+  named : Array (Json × String)
   deriving ToJson, FromJson
 
 /-- The parts of a name. As one text, names with numbers couldn't be read again. -/
@@ -364,13 +371,81 @@ private def changedExtensions (before after : Environment) : IO (Array Name) := 
             changed := changed.push extension.name
   return changed
 
+/-- Whether the text can name something that only its elaboration finds. -/
+private def hasShortNames (stx : Syntax) : TacticM Bool := do
+  let isShort (part : Syntax) : Bool :=
+    part.isOfKind ``Parser.Term.dotIdent || part.isOfKind ``Parser.Term.open || part.isOfKind ``Parser.Tactic.open ||
+      -- Not `h.1`.
+      (part.isOfKind ``Parser.Term.proj || part.isOfKind ``Parser.Term.pipeProj) && part[2].isIdent
+  if (stx.find? isShort).isSome then
+    return true
+  (namesIn stx).anyM fun name => do
+    return !name.isAtomic && ((← resolveGlobalName name).all fun (_, fields) => !fields.isEmpty)
+
+
+/--
+What the parts of a definition or an inductive type are: its value, or its constructors with the names of their arguments.
+A file can need the same one for many blocks.
+-/
+private def fingerprintContent (name : Name) (info : AsyncConstantInfo) : TacticM Fingerprint := do
+  let env ← getEnv
+  if let some known := (← sessions.get).find? env.mainModule >>= (·.contents.find? name) then
+    return known
+  let print := match info.toConstantInfo with
+    | .defnInfo { value, .. } => fingerprintExpr env value
+    | .inductInfo { ctors, .. } => ctors.foldl (init := fingerprintText "constructors") fun print constructor =>
+      let print := print.mix (fingerprintText constructor.toString)
+      (env.findAsync? constructor).elim print fun info => print.mix (fingerprintExpr env info.sig.get.type)
+    | _ => fingerprintText "nothing"
+  changeSession fun session => { session with contents := session.contents.insert name print }
+  return print
+
+/-- What a tactic can do with a constant that is only in the goal: how far it is unfolded, and its constructors. -/
+private def fingerprintShape? (name : Name) (info : AsyncConstantInfo) : TacticM (Option Fingerprint) := do
+  match info.kind with
+  | .induct => return some (← fingerprintContent name info)
+  | .defn =>
+    let status := getReducibilityStatusCore (← getEnv) name
+    return if status == .semireducible then none else some (fingerprintText status.toAttrString)
+  | _ => return none
+
+/-- How a constant that the text names can be used there. -/
+private def fingerprintUseOf? (name : Name) (withUniverses : Bool) : TacticM (Option Fingerprint) := do
+  let env ← getEnv
+  let some info := env.findAsync? name | return none
+  let mut print := fingerprintUse env (if withUniverses then info.sig.get.levelParams else []) info.sig.get.type
+  if let some shape ← fingerprintShape? name info then
+    print := print.mix shape
+  if info.kind matches .defn then
+    print := print.mix (← fingerprintContent name info)
+  if Lean.Elab.Term.elabAsElim.hasTag env name then
+    print := print.mix (fingerprintText "elab_as_elim")
+  return some print
+
+/--
+The fingerprint of a goal, and of what the constants in it are for a tactic. The values of definitions aren't part of it:
+otherwise, a change of one that is in most goals of a project would make nearly all recordings useless.
+-/
+public def fingerprintKnownGoal (statement : Expr) (names : Array String) : TacticM Fingerprint := do
+  let env ← getEnv
+  let mut print := fingerprintGoal env statement names
+  for name in statement.getUsedConstants do
+    if let some info := env.findAsync? name then
+      if let some shape ← fingerprintShape? name info then
+        print := print.mix (fingerprintText name.toString) |>.mix shape
+  return print
+
 private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
   let [effects, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
   let effects : Except String Effects := Json.parse effects >>= fromJson?
-  let .ok { uses, messages, derived } := effects
+  let .ok { uses, messages, derived, named } := effects
     | return .error "not replayed: recorded by an earlier version"
   let .ok derived := derived.mapM nameOfJson | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
+  for (name, print) in named do
+    let .ok name := nameOfJson name | return .error "not replayed: the recording is broken"
+    if (← fingerprintUseOf? name true).map toString != some print then
+      return .error "not replayed: something that the text names is used in another way now"
   for name in derived ++ proof.getUsedConstants do
     if !(← getEnv).contains name && isReservedName (← getEnv) name then
       try executeReservedNameAction name catch _ => pure ()
@@ -387,8 +462,42 @@ private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recordi
   printAgain stx messages
   return .ok ()
 
+/-- The constants at the head of all terms that Lean has noted for a text, or `none` if a part is missing. -/
+private partial def headsIn (assignment : PersistentHashMap MVarId InfoTree) (found : NameSet) : InfoTree → Option NameSet
+  | .context _ tree => headsIn assignment found tree
+  | .hole id => assignment.find? id >>= headsIn assignment found
+  | .node info trees =>
+    let found := match info with
+      | .ofTermInfo { expr, .. } => match expr.getAppFn.consumeMData with
+        | .const name _ => found.insert name
+        | _ => found
+      | _ => found
+    trees.foldlM (headsIn assignment) found
+
+/-- What short names in the text stand for. `first` is the number of notes that Lean had made before. -/
+private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (Array (Json × String))) := do
+  if !(← hasShortNames stx) then
+    return .ok #[]
+  let { enabled, trees, assignment, .. } ← getInfoState
+  let some heads := (trees.toArray.toSubarray first).toArray.foldlM (headsIn assignment) {}
+    | return .error "not recorded: Lean hasn't noted all of what the text names"
+  if !enabled then
+    return .error "not recorded: Lean doesn't note what the text names"
+  let words := (namesIn stx).foldl (init := ({} : NameSet)) fun words name =>
+    name.components.foldl (init := words) (·.insert ·)
+  let isNamed (name : Name) : Bool := match privateToUserName name with
+    | .str _ last => words.contains (.mkSimple last)
+    | _ => false
+  let mut named := #[]
+  for name in heads do
+    if isNamed name then
+      if let some print ← fingerprintUseOf? name true then
+        named := named.push (nameToJson name, toString print)
+  return .ok named
+
 /-- The text of a recording, or why there is none. -/
-private def record (goal : MVarId) (locals : Array Expr) (before : Environment) (messages : Array BlockMessage) :
+private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before : Environment)
+    (messages : Array BlockMessage) (firstNote : Nat) :
     TacticM (Except String String) := do
   let proof ← instantiateMVars (.mvar goal)
   if proof.hasExprMVar then
@@ -408,7 +517,10 @@ private def record (goal : MVarId) (locals : Array Expr) (before : Environment) 
   let uses := (usedModules (← getEnv)).toList.toArray.filter (!old.contains ·)
   let uses := uses.map fun use => { use with : ModuleUse }
   let derived := (addedNames before (← getEnv)).toArray.filter (isReservedName (← getEnv) ·)
-  let effects : Effects := { uses, messages, derived := derived.map nameToJson }
+  let named ← match ← shortNamesOf stx firstNote with
+    | .ok named => pure named
+    | .error reason => return .error reason
+  let effects : Effects := { uses, messages, derived := derived.map nameToJson, named }
   return (← proofToText proof |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
 
 /--
@@ -417,12 +529,15 @@ else today, or if a name is gone, it is another block.
 -/
 private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
   let mut print := (← fingerprintAbove).mix (fingerprintSyntax stx)
-  let env ← getEnv
+  let levels ← Term.getLevelNames
+  let namesUniverses := (stx.find? (·.isOfKind ``Parser.Term.explicitUniv)).isSome
   for name in namesIn stx do
+    if levels.contains name then
+      print := print.mix (fingerprintText s!"universe {name}")
     for (constant, fields) in ← resolveGlobalName name do
       print := print.mix (fingerprintText s!"{constant} {fields}")
-      if let some info := env.findAsync? constant then
-        print := print.mix (fingerprintExpr env info.sig.get.type)
+      if let some use ← fingerprintUseOf? constant namesUniverses then
+        print := print.mix use
   let mut options := #[]
   for (name, value) in ← getOptions do
     if name == internal.cmdlineSnapshots.name then
@@ -468,7 +583,7 @@ private def runBlock : Tactic := fun stx => do
     | .error reason => countReason reason; throwUnsupportedSyntax
   let start ← IO.monoNanosNow
   let before ← getEnv
-  let goalText := toString (fingerprintGoal before statement names)
+  let goalText := toString (← fingerprintKnownGoal statement names)
   let tacticText := toString (← fingerprintTactic stx)
   let declaration := ((← Term.getDeclName?).getD .anonymous).toString
   let candidates := current.known[(goalText, tacticText)]?.getD []
@@ -488,6 +603,7 @@ private def runBlock : Tactic := fun stx => do
   let start ← IO.monoNanosNow
   let messages := (← Core.getMessageLog).toArray.size
   let traces := (← getTraceState).traces.size
+  let notes := (← getInfoTrees).size
   -- With snapshots for an editor, the messages would go there, and couldn't be counted.
   Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
   let microseconds := ((← IO.monoNanosNow) - start) / 1000
@@ -497,7 +613,7 @@ private def runBlock : Tactic := fun stx => do
   -- `trace "..."` becomes a message only at the end of the command.
   let messages? ← if (← getTraceState).traces.size != traces then pure none else newMessages stx messages
   let some messages := messages? | countReason "not recorded: the block has messages that can't be kept"
-  match ← goal.withContext (record goal locals before messages) with
+  match ← goal.withContext (record stx goal locals before messages notes) with
   | .ok text =>
     addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds, kind := .proof, remaining := nothingLeft })
   | .error reason => countReason reason

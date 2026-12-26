@@ -335,6 +335,22 @@ fn wrong_proofs_are_rejected() {
     project.expect(&[LEAF_FILE], 0, &[]);
 }
 
+/// Lean numbers the names that nobody has written, and the numbers change with the text above.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn made_up_names_of_variables_dont_matter() {
+    let project = Project::new("numbers");
+    let text = "theorem first : 1 + 1 = 2 := by decide\n\ndef Both (p : Nat → Nat → Prop) : Prop := ∀ a b, p a b\n\n\
+                theorem hidden : ∀ _ : Nat, ∀ _ : Nat, (fun _ => 1) 2 = 1 := by\n  intro _ _\n  rfl\n\n\
+                theorem uses : Both fun _ _ => True := by\n  have := hidden 1 2\n  exact fun _ _ => trivial\n";
+    project.write_module("Numbers", text);
+    project.expect(&["Small/Numbers.lean"], 0, &[]);
+    let changed = text.replace("by decide", "by\n  have : ∀ _ : Nat, True := fun _ => trivial\n  intros\n  rfl");
+    project.write_module("Numbers", &changed);
+    project.expect(&["Small/Numbers.lean"], 0, &["2 proofs from earlier"]);
+    assert!(project.lean_accepts("Numbers"));
+}
+
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn changes_in_imports_are_seen() {
