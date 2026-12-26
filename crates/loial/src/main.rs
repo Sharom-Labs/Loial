@@ -46,12 +46,17 @@ usage:
   loial show FILE                              print a file of recordings
 options:
   -j N, --jobs N                               use at most N cores in total. Otherwise the variable LOIAL_JOBS counts,
-                                               then \"jobs\" in the configuration, and then the machine's cores";
+                                               then \"jobs\" in the configuration, and then the machine's cores
+  -V, --version                                show the version of Loial, and the commit that it was built from";
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| ["-h", "--help"].contains(&argument.as_str())) {
         println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if arguments.iter().any(|argument| ["-V", "--version"].contains(&argument.as_str())) {
+        println!("loial {}{}", env!("CARGO_PKG_VERSION"), env!("LOIAL_COMMIT"));
         return ExitCode::SUCCESS;
     }
     let result = take_argument(&mut arguments).and_then(|jobs| {
