@@ -115,9 +115,15 @@ By default, Loial records finished proofs, which replay fastest and take much ro
 `"recordings": "searches"` in the configuration, records only what searches found, such as `simp only [a, b]`.
 
 A recording is replayed if the goal, the text of the proof, and what the text names are the same for Lean's tactics. The
-kernel checks the proof again. There is one exception: Loial doesn't test whether a search would still succeed. After a
-change in the `simp` lemmas, or in the value of a definition that is only in the goal, a proof can count as checked although
-its text no longer finds it. The output counts the replayed proofs, and `--fresh` runs all texts.
+kernel checks the proof again. But its text isn't run, so a replayed proof can count as checked although its text no longer
+works, after one of these changes:
+
+- What a search looks up by itself has changed, such as the `simp` lemmas or the value of a definition that is only in the goal.
+- A declaration that the text names has another attribute. Loial notices `reducible` and the like, and `elab_as_elim`.
+- The text uses a macro, and something that the macro's result names has changed. Loial notices a change of the macro itself.
+
+The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions, with the
+same limits.
 
 Each checkout of a project has its own recordings. `loial build --recordings-from FOLDER` also replays those of another one,
 for example in a new worktree, without changing them.
