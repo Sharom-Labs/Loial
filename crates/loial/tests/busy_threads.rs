@@ -6,7 +6,7 @@ mod common;
 
 use common::{worker_folder, worker_path};
 use loial::experiment::{Configuration, Experiment, Method};
-use loial::usage::usage_of;
+use loial::usage::{busy_threads, usage_of};
 use loial::worker::Worker;
 use serde_json::json;
 use std::process::Command;
@@ -31,40 +31,63 @@ fn slow_file() -> String {
 /// The tests measure all processes that this one has started, so only one of them runs at a time.
 static ALONE: Mutex<()> = Mutex::new(());
 
-/// The processor time of all processes that this test has started, again and again until `done`.
-fn sample(done: &AtomicBool) -> Vec<(f64, f64)> {
+/// What the processes that this test has started have used until some moment.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    seconds: f64,
+    processor_seconds: f64,
+    /// The number of threads that were running or ready to run, summed up over time.
+    ready_seconds: f64,
+}
+
+/// Looks again and again until `done`.
+fn sample(done: &AtomicBool) -> Vec<Sample> {
     let start = Instant::now();
-    let mut samples = Vec::new();
+    let (mut samples, mut ready_seconds) = (Vec::new(), 0.0);
     while !done.load(Ordering::Relaxed) {
         let children = Command::new("pgrep").args(["-P", &std::process::id().to_string()]).output().unwrap();
         let children = String::from_utf8(children.stdout).unwrap();
+        let children: Vec<u32> = children.lines().filter_map(|id| id.parse().ok()).collect();
         // `pgrep` itself has ended by now.
-        let used = children.lines().filter_map(|id| usage_of(id.parse().ok()?).ok());
-        let used: Duration = used.map(|usage| usage.processor_time).sum();
-        samples.push((start.elapsed().as_secs_f64(), used.as_secs_f64()));
-        std::thread::sleep(Duration::from_millis(500));
+        let used: Duration =
+            children.iter().filter_map(|&id| usage_of(id).ok()).map(|usage| usage.processor_time).sum();
+        let seconds = start.elapsed().as_secs_f64();
+        samples.push(Sample { seconds, processor_seconds: used.as_secs_f64(), ready_seconds });
+        let mut last = start.elapsed();
+        while start.elapsed().as_secs_f64() < seconds + 0.5 {
+            std::thread::sleep(Duration::from_millis(10));
+            let ready: usize = children.iter().filter_map(|&id| busy_threads(id).ok()).sum();
+            let now = start.elapsed();
+            ready_seconds += ready as f64 * (now - last).as_secs_f64();
+            last = now;
+        }
     }
     samples
 }
 
-/// The averages over all periods of this many seconds.
-fn averages(samples: &[(f64, f64)], seconds: f64) -> Vec<f64> {
-    let from = |(place, first): (usize, &(f64, f64))| {
-        let last = samples[place..].iter().find(|sample| sample.0 >= first.0 + seconds)?;
+/// The averages of `value` over all periods of 5 seconds.
+fn averages(samples: &[Sample], value: impl Fn(&Sample) -> f64) -> Vec<f64> {
+    let from = |(place, first): (usize, &Sample)| {
+        let last = samples[place..].iter().find(|sample| sample.seconds >= first.seconds + 5.0)?;
         // The worker has ended if less was used later.
-        (last.1 >= first.1).then(|| (last.1 - first.1) / (last.0 - first.0))
+        (last.processor_seconds >= first.processor_seconds)
+            .then(|| (value(last) - value(first)) / (last.seconds - first.seconds))
     };
     samples.iter().enumerate().filter_map(from).collect()
 }
 
-fn assert_near(jobs: usize, samples: &[(f64, f64)]) {
-    let averages = averages(samples, 5.0);
-    let most = averages.iter().copied().fold(0.0, f64::max);
-    eprintln!("-j {jobs}: at most {most:.2} cores over 5 s, in {} periods", averages.len());
-    assert!(averages.len() >= 5, "{samples:?}");
-    assert!(most <= jobs as f64 + 0.3, "-j {jobs}, but {most:.2} cores: {averages:?}");
-    // On a machine with other work, Loial gets less.
-    assert!(most >= jobs as f64 * 0.75, "-j {jobs}, but only {most:.2} cores: {averages:?}");
+/// Loial may not use more cores than it was told, and it shouldn't hold back more threads than necessary. On a machine with
+/// other work, it gets fewer cores, and that isn't its fault. So the first is about processor time, and the second about
+/// threads that have something to do, whether or not the system has a core for them.
+fn assert_near(jobs: usize, samples: &[Sample]) {
+    let most = |averages: &[f64]| averages.iter().copied().fold(0.0, f64::max);
+    let used = averages(samples, |sample| sample.processor_seconds);
+    let ready = averages(samples, |sample| sample.ready_seconds);
+    let (most_used, most_ready) = (most(&used), most(&ready));
+    eprintln!("-j {jobs}: at most {most_used:.2} cores and {most_ready:.2} threads over 5 s, {} periods", used.len());
+    assert!(used.len() >= 5, "{samples:?}");
+    assert!(most_used <= jobs as f64 + 0.3, "-j {jobs}, but {most_used:.2} cores: {used:?}");
+    assert!(most_ready >= jobs as f64 * 0.75, "-j {jobs}, but only {most_ready:.2} threads were ready: {ready:?}");
 }
 
 #[test]
