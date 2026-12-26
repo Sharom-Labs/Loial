@@ -5,7 +5,7 @@
 mod common;
 
 use common::{worker_folder, worker_path};
-use loial::recordings::RecordingFile;
+use loial::recordings::{FINGERPRINTS, RecordingFile};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -466,7 +466,7 @@ fn recordings_of_another_checkout_are_replayed() {
     };
     let text = build_after(&|file| file.fingerprints = 1);
     assert!(text.contains("another version of Loial") && !text.contains("replayed, checked"), "{text}");
-    let text = build_after(&|file| file.fingerprints = 2);
+    let text = build_after(&|file| file.fingerprints = FINGERPRINTS);
     assert!(text.contains("3 proofs replayed") && !text.contains("version of Loial"), "{text}");
     let text = build_after(&|file| file.recordings.iter_mut().for_each(|recording| recording.goal.0 += 1));
     assert!(text.contains("nothing was replayed"), "{text}");
@@ -1581,4 +1581,69 @@ fn a_theorem_that_becomes_false_is_never_replayed() {
     // Lean says the same of each.
     let (code, answer) = project.loial(&["--fresh"]);
     assert_eq!((code, names(&answer["unfinished"])), (1, expected));
+}
+
+/// A goal can contain the proof of the block before it. That counts only by what it proves, and data counts in full.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_in_a_goal_count_by_their_statements() {
+    let project = Project::new("proofs-in-goals");
+    let changes = |name: &str, before: &str, old: &str, new: &str| {
+        assert!(before.contains(old), "{name}");
+        let text = |text: &str| text.replace("theorem t", &format!("theorem t{name}"));
+        project.write_module(name, &text(before));
+        assert_eq!(project.loial(&[]).0, 0, "{name}");
+        project.write_module(name, &text(&before.replacen(old, new, 1)));
+        let (code, answer) = project.loial(&[]);
+        let fresh = |answer: &Value| names(&answer["unfinished"]).join(" ");
+        let found = (counts(&project, name), code, fresh(&answer));
+        let (code, answer) = project.loial(&["--fresh"]);
+        assert_eq!((found.1, &found.2), (code, &fresh(&answer)), "{name}");
+        std::fs::remove_file(project.folder.join(format!("Small/{name}.lean"))).unwrap();
+        (found.0, found.1)
+    };
+    let pair = "theorem t : ∃ s : {n : Nat // n < 10}, s.1 = 3 :=\n  let s : {n : Nat // n < 10} := ⟨3, by decide⟩\n  \
+                let f (k : Nat) : {n : Nat // k ≤ n} := ⟨k + s.1, by omega⟩\n  \
+                have h : ∀ k, (f k).1 = k + 3 := by intro k; rfl\n  ⟨s, by exact (h 0 ▸ rfl)⟩\n";
+    assert_eq!(changes("Neighbor", pair, "3, by decide", "3, by omega"), ((3, 1), 0));
+    assert_eq!(changes("Binder", pair, "by omega", "by exact Nat.le_add_right k _"), ((3, 1), 0));
+    // From here on, the later block is wrong after the change.
+    let cases = [
+        ("Subtype", pair, "⟨3, by", "⟨4, by"),
+        ("BelowBinder", pair, "⟨k + s.1, by", "⟨k + s.1 + 1, by"),
+        (
+            "Instance",
+            "theorem t : True :=\n  let i : Inhabited Nat := ⟨3⟩\n  have h : i.default = 3 := by rfl\n  trivial\n",
+            "⟨3⟩",
+            "⟨4⟩",
+        ),
+        (
+            "Decidable",
+            "theorem t (p : Prop) (h : p) : True :=\n  let d : Decidable p := isTrue h\n  \
+             have : @decide p d = true := by rfl\n  trivial\n",
+            "isTrue h",
+            "Classical.propDecidable p",
+        ),
+        (
+            "AnySort",
+            "def pick.{u} {α : Sort u} (a _ : α) : α := a\n\
+             theorem t.{u} (α : Sort u) (f : α → Nat) (a b : α) : True :=\n  let x := pick a b\n  \
+             have : f x = f a := by rfl\n  trivial\n",
+            "pick a b\n",
+            "pick b a\n",
+        ),
+        (
+            "SameName",
+            "theorem size : 1 < 3 := by decide\ntheorem t : True :=\n  let s := Fin.mk _ size\n  \
+             have : s.rev.val = 1 := by decide\n  trivial\n",
+            "1 < 3",
+            "1 < 4",
+        ),
+    ];
+    for (name, before, old, new) in cases {
+        let ((replayed, _), code) = changes(name, before, old, new);
+        assert_eq!(code, 1, "{name}");
+        // What isn't affected can be replayed: the bounds of `Subtype` and `BelowBinder`.
+        assert!(replayed == 0 || before == pair, "{name}");
+    }
 }

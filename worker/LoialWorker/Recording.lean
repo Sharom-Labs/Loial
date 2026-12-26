@@ -324,9 +324,14 @@ private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Arra
     return .error "not recordable: the context isn't known completely"
   return .ok (statement, locals, names)
 
-/-- Replaces theorems and definitions that were added inside the block by their content, such as `match_1`. -/
+/--
+Replaces theorems and definitions that were added inside the block by their content, such as `match_1`. The same for
+theorems that Lean has made for other blocks of the file, because they have other numbers next time.
+-/
 private partial def withoutNewConstants (before : Environment) (proof : Expr) : MetaM (Option Expr) := do
-  let isNew name := !before.contains name
+  let isOfOthers name := hasMadeUpName name && (before.getModuleIdxFor? name).isNone &&
+    (before.findAsync? name).any (·.kind matches .thm) && !isReservedName before name
+  let isNew name := !before.contains name || isOfOthers name
   if !(proof.getUsedConstants.any isNew) then
     return some proof
   let after ← getEnv
@@ -472,11 +477,52 @@ private def fingerprintUseOf? (name : Name) (withUniverses : Bool) : TacticM (Op
   return some print
 
 /--
+Replaces proofs inside a statement by what they prove. A block beside this one can have left its proof there, which isn't
+the same when it was replayed, and two proofs of one proposition are equal for Lean. What a proof proves is taken from
+its place, because its own type can be written in several ways. Where it isn't known to be a proposition, everything stays:
+for `Sort u`, for example, and for data such as an instance of `Decidable`. Variables stay, too.
+-/
+private def withoutProofs (statement : Expr) : MetaM Expr := do
+  let mark (proposition : Expr) : Expr := mkApp (mkConst ``lcProof) proposition
+  let pre (e : Expr) : MetaM TransformStep := do
+    match e with
+    | .letE name type value body nondep =>
+      if value.isFVar || !(← isProp type) then
+        return .continue
+      return .continue (some (.letE name type (mark type) body nondep))
+    | .app .. =>
+      let (function, arguments) := (e.getAppFn, e.getAppArgs)
+      if function.isConstOf ``lcProof then
+        return .continue
+      let infos := (← getFunInfoNArgs function arguments.size).paramInfo
+      if !infos.any (·.isProp) then
+        return .continue
+      let mut type ← inferType function
+      let mut others := arguments
+      for argument in arguments, number in 0...* do
+        unless type.isForall do
+          type ← whnf type
+        let .forallE _ expected rest _ := type | break
+        if infos[number]?.any (·.isProp) && !argument.isFVar && (← isProp expected) then
+          others := others.set! number (mark expected)
+        type := rest.instantiate1 argument
+      return .continue (some (mkAppN function others))
+    | _ => return .continue
+  -- Lean goes on as if nobody had looked. If this fails, the statement stays as it is, and at worst a search is repeated.
+  let (coreState, metaState) := (← getThe Core.State, ← getThe Meta.State)
+  let result ← withTheReader Core.Context ({ · with maxHeartbeats := 0 }) <|
+    tryCatchRuntimeEx (transform statement pre) fun _ => pure statement
+  set coreState
+  set metaState
+  return result
+
+/--
 The fingerprint of a goal, and of what the constants in it are for a tactic. The values of definitions aren't part of it:
 otherwise, a change of one that is in most goals of a project would make nearly all recordings useless.
 -/
 public def fingerprintKnownGoal (statement : Expr) (names : Array String) : TacticM Fingerprint := do
   let env ← getEnv
+  let statement ← withoutProofs statement
   let mut print := fingerprintGoal env statement names
   for name in statement.getUsedConstants do
     if let some info := env.findAsync? name then
@@ -562,7 +608,8 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   if proof.hasExprMVar then
     return .error "not recorded: the proof isn't complete"
   let some proof ← withoutNewConstants before proof | return .error "not recorded: the block adds more than theorems and definitions"
-  let proof ← instantiateMVars (← mkLambdaFVars locals proof (usedLetOnly := false))
+  -- A replay puts today's variables in, so what their types and values are needn't be recorded.
+  let proof := locals.foldl (init := proof.abstract locals) fun body _ => .lam `x (.sort 0) body .default
   if proof.hasFVar then
     return .error "not recorded: the proof isn't closed"
   if hasAdditionalAxiom before proof then
@@ -637,9 +684,14 @@ private def runBlock : Tactic := fun stx => do
   if !isInProof stx options || debug.skipKernelTC.get options then
     countReason "not recordable: not in the proof of a plain theorem that the kernel checks"
     throwUnsupportedSyntax
+  -- What Loial does here must not use up the limit for the text.
+  let heartbeats ← IO.getNumHeartbeats
   let (statement, locals, names) ← match ← goal.withContext (closedStatement goal) with
     | .ok closed => pure closed
-    | .error reason => countReason reason; throwUnsupportedSyntax
+    | .error reason =>
+      countReason reason
+      IO.setNumHeartbeats heartbeats
+      throwUnsupportedSyntax
   let start ← IO.monoNanosNow
   let before ← getEnv
   let goalText := toString (← fingerprintKnownGoal statement names)
@@ -659,6 +711,7 @@ private def runBlock : Tactic := fun stx => do
       changeSession fun s => { s with replayMicroseconds := s.replayMicroseconds + microseconds }
       return
     | .error reason => countReason reason
+  IO.setNumHeartbeats heartbeats
   let start ← IO.monoNanosNow
   let messages := (← Core.getMessageLog).toArray.size
   let traces := (← getTraceState).traces.size
@@ -672,7 +725,10 @@ private def runBlock : Tactic := fun stx => do
   -- `trace "..."` becomes a message only at the end of the command.
   let messages? ← if (← getTraceState).traces.size != traces then pure none else newMessages stx messages
   let some messages := messages? | countReason "not recorded: the block has messages that can't be kept"
-  match ← goal.withContext (record stx goal locals before messages notes) with
+  let heartbeats ← IO.getNumHeartbeats
+  let recorded ← goal.withContext (record stx goal locals before messages notes)
+  IO.setNumHeartbeats heartbeats
+  match recorded with
   | .ok text =>
     addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds, kind := .proof, remaining := nothingLeft })
   | .error reason => countReason reason

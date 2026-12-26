@@ -428,6 +428,11 @@ order in the file.
   `cases … with` and `with_reducible rfl` can fail after a change there. The value of a definition that is only in the goal
   doesn't count: otherwise, one change in a basic definition would make nearly all recordings of a project useless. So a
   replay can hide that `simp` or `decide` no longer gets through such a definition. That belongs to the exception for searches.
+  A proof inside the goal counts only by what it proves. A block beside this one can have left it there, for example in
+  `⟨3, by simp⟩`, and it isn't the same after a replay as after a search. In one file with such places, 7 of 39 blocks were
+  searched each time. All proofs of a proposition are equal for Lean, and the kernel checks the result. What it proves is taken
+  from the type that its place asks for, and only if that type is known to be a proposition. Data in the goal counts in
+  full, also instances of `Decidable`.
 - **The tactic** counts by its words and symbols, without spaces and comments, by the options, and by what the names in it
   stand for today: their types, the values of definitions, the constructors, `reducible` and the like, and `elab_as_elim`. If
   it has explicit universes (`f.{0, 1}`), the order of the universe parameters counts as well. `h.foo`, `.foo`, and
