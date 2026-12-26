@@ -183,8 +183,11 @@ For our 3,617 files, with modules added to the best state that has nothing the f
   unknown, and Loial names them. A new use in another module of the package isn't part of the fingerprint, because finding
   it would mean reading every term of the package. The fingerprint is taken from the compiled modules themselves, with their
   private parts. It once used what the checked file sees, and then files without `module`, which see private helpers of all
-  modules, had other fingerprints than the list. For plain references there is a second check: the worker compares them
-  with their first values, and stops sharing the process if one has changed.
+  modules, had other fingerprints than the list. It is about elaborated terms, so the same text can have another one with
+  another version of Lean: 4.36 finds the comparison of strings through another instance than 4.35, and `getState` has
+  one more argument there. So an entry can be in the list several times. For plain references there is a second check: the
+  worker compares them with their first values, and stops sharing the process if one has changed. Two caches of linters
+  are excepted, because nearly every file fills them.
 - Facts that Lean derives on demand, such as `foo.eq_1`, are kept in a reference inside the environment
   (`realizeMapRef`, `Environment.lean:542`) that all files from one state would share. The worker gives every file a
   new one.
@@ -248,7 +251,8 @@ What this rests on, and what we do about it:
 - *The worker is compiled with the project's version of Lean.* Its sources are the same for all versions. What differs in
   Lean's functions is in `LoialWorker/Versions.lean`, where `from_lean 36 then a else b` chooses when the worker is compiled.
   Between 4.35 and 4.36 that is three functions. Whether another version really gives the same files as `lean` has to be
-  shown by the tests, with a worker for that version.
+  shown by the tests, with a worker for that version: they use the one in `worker/lean-toolchain`. A new version of Mathlib
+  can also have other state, which somebody has to review (`all_state_of_mathlib_was_reviewed` finds it).
 - *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
   result, and are read again. Files that other elaborators open are invisible to both.
 - *Something may be hidden by the text itself.* If a text has `include_str`, or could have switched off the warning for
@@ -555,6 +559,11 @@ first line isn't a comparison with Lake: that needs processor times of plain `le
 
 In samples from the second line's run, the kernel took about 38% of the time, linters 11%, making states 9%, writing files
 8%, and Loial's own part of the replays 12%.
+
+Another project has 794 files without the module system on Lean 4.35, and all of them see all of Mathlib. Loial built it with
+four files at a time, on a laptop without other work, in 4,167 s, with 15,909 s of processor time and 6.3 GB. All files
+shared one worker. There is no measurement of Lake for the whole project. Of the 16,463 s that the files took together,
+1,366 s went to making their states, half of that to the entries of extensions.
 
 A worker first plans only for the files that are ready, if they are few. Often no others follow, because a changed proof
 changes nothing for importers. Planning for the whole library took 12 s of the 17 s that the third line needed before.
