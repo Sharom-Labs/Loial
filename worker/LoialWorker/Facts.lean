@@ -104,8 +104,8 @@ private def isNumberedHelper (part : String) : Bool :=
 
 /--
 A declaration of the current file for which its text uses a name like those that Lean makes up. Lean refuses such a name if it
-has made it for a proof before, but the helpers of a proof that was replayed or reused aren't there, in this file or in
-others. So Loial can't tell whether Lean would accept the declaration.
+has made it for a proof before. The helpers of a proof that was replayed or reused aren't there, in this file or in others, so
+such a file needs a build without these. The driver sees to that.
 -/
 public def helperNameInText? (env : Environment) (source : String) : Option Name := Id.run do
   for (name, _) in declRangeExt.getState (asyncMode := .sync) (env.setExporting false) do
@@ -116,13 +116,12 @@ public def helperNameInText? (env : Environment) (source : String) : Option Name
           return some (privateToUserName name)
   return none
 
-/-- The same for files that `lean` gets, from their text alone, so that also a use of such a name counts. -/
+/--
+The same for files that `lean` gets, and for those with errors, from their text alone. So a use of such a name counts, too: it
+fails if the helper isn't there.
+-/
 public def helperNameInTextOnly? (source : String) : Option Name :=
   (source.splitToList (!isIdRest ·)).findSome? fun word => if isNumberedHelper word then some (.mkSimple word) else none
-
-public def aboutHelperName (name : Name) : String :=
-  s!"`{name}` looks like a name that Lean makes up for the helpers of a proof. Loial doesn't keep the helpers of proofs that \
-    it takes over, so it can't tell whether this name is still free. Another name solves this."
 
 /-- Lean calls such a name reserved only if it knows the function, and `factsOf` gets the surroundings before the file. -/
 private def isMadeOnDemand : Name → Bool

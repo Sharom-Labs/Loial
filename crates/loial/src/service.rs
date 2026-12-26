@@ -7,6 +7,7 @@ use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
+use crate::notes::read_notes;
 use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::settings::Settings;
@@ -149,6 +150,8 @@ pub struct Service {
     /// Numbers these versions.
     count: u64,
     findings: Option<KnownFindings>,
+    /// Modules with compiled files in which proofs were replayed. This is read only if a check depends on it.
+    replayed: BTreeSet<String>,
     /// What the current check has spent its time on, for the log.
     laps: Laps,
 }
@@ -177,6 +180,8 @@ const LOG_BYTES: u64 = 4_000_000;
 
 /// Why a file has no result.
 enum Problem {
+    /// A name in the file can be that of a helper, and those of reused proofs are missing.
+    NeedsHelpers(String),
     /// The file is wrong. Without a reason, the messages say what is wrong.
     Failed(Option<String>),
     /// The check can't be finished.
@@ -199,11 +204,17 @@ impl From<&str> for Problem {
 struct Check<'a> {
     seen: Seen,
     request: &'a CheckRequest,
+    /// Whether proofs that were reused or replayed are taken from nowhere, not even from compiled files.
+    is_exact: bool,
     asker: &'a mut dyn Asker,
     report: &'a mut Report,
 }
 
 impl Check<'_> {
+    fn is_fresh(&self) -> bool {
+        self.request.fresh || self.is_exact
+    }
+
     fn inputs(&self, module: usize) -> Result<Inputs, String> {
         let inputs = self.seen.plan.inputs(module, &self.seen.interfaces);
         inputs.ok_or_else(|| format!("an import of {} isn't known", self.seen.module(module).name))
@@ -221,6 +232,7 @@ impl Service {
             made: BTreeMap::new(),
             count: 0,
             findings: None,
+            replayed: BTreeSet::new(),
             laps: Laps::default(),
         }
     }
@@ -243,7 +255,15 @@ impl Service {
             let mut report = Report::new(file);
             self.laps.start(started);
             self.laps.end("start");
-            report.verdict = match self.check_file(file, request, asker, &mut report) {
+            let mut result = self.check_file(file, request, false, asker, &mut report);
+            if let Err(Problem::NeedsHelpers(name)) = &result {
+                asker.say(&format!(
+                    "{name} can be the name of a helper, so everything is checked without earlier proofs"
+                ));
+                report = Report::new(file);
+                result = self.check_file(file, request, true, asker, &mut report);
+            }
+            report.verdict = match result {
                 Ok(()) => Verdict::Passed,
                 Err(Problem::Failed(reason)) => {
                     report.reason = reason;
@@ -251,6 +271,10 @@ impl Service {
                 }
                 Err(Problem::Stopped(reason)) => {
                     report.reason = Some(reason);
+                    Verdict::Incomplete
+                }
+                Err(Problem::NeedsHelpers(name)) => {
+                    report.reason = Some(format!("{name} can be the name of a helper that is missing"));
                     Verdict::Incomplete
                 }
             };
@@ -288,6 +312,7 @@ impl Service {
         &mut self,
         file: &Path,
         request: &CheckRequest,
+        is_exact: bool,
         asker: &mut dyn Asker,
         report: &mut Report,
     ) -> Result<(), Problem> {
@@ -305,7 +330,7 @@ impl Service {
         let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);
         let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
         self.laps.end("imports of all files");
-        let mut check = Check { seen: Seen::new(plan), request, asker, report };
+        let mut check = Check { seen: Seen::new(plan), request, is_exact, asker, report };
         let number = check.seen.plan.find(&target).ok_or_else(|| format!("{target} isn't in the plan"))?;
         let result = self.check_target(&mut check, number);
         // A file that was changed meanwhile isn't rejected either: the errors are about a text that is gone.
@@ -353,7 +378,7 @@ impl Service {
         }
         self.laps.end("compiled files");
         let inputs = check.inputs(target)?;
-        let known = self.made_version(check, target, &inputs).filter(|_| !check.request.fresh);
+        let known = self.made_version(check, target, &inputs).filter(|_| !check.is_fresh());
         let made = match known {
             Some(made) => made,
             None => self.check_module(check, target, &inputs, true)?,
@@ -442,7 +467,10 @@ impl Service {
         }
         let folders =
             std::iter::once(None).chain(check.request.settings.compiled.iter().map(|path| Some(path.as_path())));
-        for folder in folders.filter(|_| plan.is_open(module)) {
+        // What is known about replays is known only for the project's own folder.
+        let has_replays = check.is_exact && self.replayed.contains(&check.seen.module(module).name);
+        let is_usable = |folder: &Option<&Path>| !check.is_exact || folder.is_none() && !has_replays;
+        for folder in folders.filter(|_| plan.is_open(module)).filter(is_usable) {
             if let Some(record) = plan.record(module, folder, &self.cache)
                 && record.inputs == inputs.hash
                 && !record.has_sorry
@@ -453,7 +481,7 @@ impl Service {
             }
         }
         let made = self.made_version(check, module, inputs);
-        let made = made.filter(|made| !check.request.fresh || made.untested.is_empty());
+        let made = made.filter(|made| !check.is_fresh() || made.untested.is_empty());
         Ok(made.map(|made| {
             let parts = made.interface.parts.clone();
             (Version::Made(Box::new(made)), parts)
@@ -596,6 +624,21 @@ impl Service {
         ))))
     }
 
+    /// Whether helpers of proofs can be missing in what the checked file sees, or in itself.
+    fn lacks_helpers(&mut self, check: &Check, answer: &Value) -> bool {
+        let notes = read_notes(&self.root);
+        self.replayed = notes.into_iter().filter(|(_, note)| note.replayed > 0).map(|(name, _)| name).collect();
+        let is_lacking = |(number, version): (usize, &Option<Version>)| match version {
+            Some(Version::Made(made)) => !made.untested.is_empty(),
+            Some(Version::Compiled { .. }) if check.seen.plan.is_own(number) => {
+                let is_elsewhere = !check.is_exact && !check.request.settings.compiled.is_empty();
+                is_elsewhere || self.replayed.contains(&check.seen.module(number).name)
+            }
+            _ => false,
+        };
+        !texts_in(&answer["untested"]).is_empty() || check.seen.versions.iter().enumerate().any(is_lacking)
+    }
+
     /// Checks one module.
     fn check_module(
         &mut self,
@@ -653,7 +696,7 @@ impl Service {
             "compiled": compiled.as_ref().map(Version::to_json),
             "compiledText": earlier_text,
             "changed": changed,
-            "fresh": check.request.fresh,
+            "fresh": check.is_fresh(),
             "distrusted": [],
             "limitMilliseconds": check.request.limit.as_millis() as u64,
             "key": key,
@@ -689,6 +732,11 @@ impl Service {
             let limit = check.request.limit.as_secs();
             let reason = check.report.reason.take().unwrap_or_else(|| "a command has no result".into());
             return Err(Problem::Stopped(format!("{reason} within {limit} s (--limit SECONDS allows more)")));
+        }
+        if let Some(helper) = answer["helperName"].as_str()
+            && self.lacks_helpers(check, &answer)
+        {
+            return Err(Problem::NeedsHelpers(helper.into()));
         }
         if answer["ok"] != true {
             return Err(Problem::Failed(None));

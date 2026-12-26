@@ -315,11 +315,58 @@ fn names_that_a_replayed_block_takes_stay_taken() {
     let (code, answer) = project.loial(&[]);
     assert_eq!(code, 0, "{answer}");
     assert!(answer["replayed"].as_u64() > Some(1), "{answer}");
+    let expect = |module: &str, text: &str, expected: i32| {
+        project.write_module(module, &format!("import Small.Middle\n\n{text}\n"));
+        let (code, answer) = project.loial(&[&format!("Small/{module}.lean")]);
+        assert_eq!(code, expected, "{text}\n{answer}");
+        answer
+    };
+    // It needs no helper, so nothing is built again.
+    let answer = expect("Leaf", "theorem match_1_2 : True := trivial", 0);
+    assert_eq!(answer["built"], 1, "{answer}");
+    let answer = expect("Leaf", "def uses := @nested._simp_1_1", 0);
+    assert_eq!(answer["built"], 2, "{answer}");
+    // Now `Middle` has its helpers, and this is quick.
     for helper in ["nested._simp_1_1", "pieces._proof_1_1", "pieces.match_1_2"] {
-        project.write_module("Leaf", &format!("import Small.Middle\n\ntheorem {helper} : True := trivial\n"));
-        let (code, answer) = project.loial(&[]);
-        assert_eq!(code, 1, "{helper} {answer}");
+        let answer = expect("Leaf", &format!("theorem {helper} : True := trivial"), 1);
+        assert_eq!(answer["built"], 0, "{answer}");
     }
+    assert!(!project.run("lake", &["build", "Small.Leaf"]).status.success());
+}
+
+/// The same for files that `lean` checks because linters of Mathlib and `warningAsError` decide about them. A module with the
+/// name of such a linter is enough for that.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_for_lean_see_the_helpers_too() {
+    let project = Project::new("linters");
+    let build = |arguments: &[&str]| {
+        let output = project.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "--json"], arguments].concat());
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), answer)
+    };
+    std::fs::create_dir_all(project.folder.join("Mathlib/Tactic/Linter")).unwrap();
+    project.write("Mathlib/Tactic/Linter/Header.lean", "");
+    let lakefile = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &format!("{lakefile}\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n"));
+    let base = "def five : Nat := 5\n";
+    let middle = "import Small.Base\nimport Mathlib.Tactic.Linter.Header\n\ntheorem nested (n : Nat) (h : n < n) : \
+                  False := by\n  simp only [Nat.lt_irrefl] at h\n";
+    let leaf = |name: &str| {
+        format!("import Small.Middle\n\nset_option warningAsError true\n\ntheorem {name} : True := trivial\n")
+    };
+    project.write_module("Base", base);
+    project.write_module("Middle", middle);
+    project.write_module("Leaf", &leaf("plain"));
+    let (code, answer) = build(&[]);
+    assert_eq!((code, &answer["checkedByLean"]), (0, &1.into()), "{answer}");
+    project.write_module("Base", &format!("{base}\ndef six : Nat := 6\n"));
+    project.write_module("Leaf", &leaf("nested._simp_1_1"));
+    let (code, answer) = build(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &1.into()), "{answer}");
+    let (code, answer) = build(&["Small/Leaf.lean"]);
+    assert_eq!(code, 1, "{answer}");
+    assert!(answer.to_string().contains("has already been declared"), "{answer}");
 }
 
 /// `simp` makes the theorem `Route.congr_simp`, and so does a replay. It is in the compiled file, as after a search.

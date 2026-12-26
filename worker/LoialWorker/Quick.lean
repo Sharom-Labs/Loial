@@ -291,8 +291,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     -- The last finished check stays the one to continue from.
     | return (worker, result.mergeObj (json% { "ok": false, "stopped": true }))
   let env := finished.last.elabSnap.resultSnap.get.cmdState.env
-  if let some name := helperNameInText? env request.text then
-    return (worker, result.mergeObj (json% { "ok": false, "refused": $(aboutHelperName name) }))
+  let helperName := helperNameInText? env request.text <|>
+    if finished.errors != 0 then helperNameInTextOnly? request.text else none
   let hadMessages := declRangeExt.getState (asyncMode := .sync) env |>.foldl (init := ({} : NameSet)) fun names name _ =>
     if finished.withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
   let proofs := Earlier.ofEnvironment request.text env hadMessages
@@ -303,7 +303,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let opened := (worker.opened.filter (·.name != name)).push file
   worker := { worker with opened := opened.extract (opened.size - openFilesLimit) }
   let result := result.mergeObj (json% {
-    "ok": $(finished.errors == 0), "errors": $(finished.errors), "untested": $(finished.untested),
+    "ok": $(finished.errors == 0), "helperName": $(helperName.map toString), "errors": $(finished.errors), "untested": $(finished.untested),
     "misfits": $(finished.misfits), "unproved": $(finished.unproved) })
   if finished.errors != 0 then
     return (worker, result)

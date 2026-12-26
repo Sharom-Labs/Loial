@@ -708,8 +708,10 @@ large leaf, the changed proof alone took 3.4 to 3.7 s.
 A test sends 20 requests to one process, with changed proofs, changed definitions below, and errors, and compares the files
 with Lake's each time. After `--fresh`, all parts are equal. After a replay, the public part is, so importers aren't built
 again. The private part isn't: it has the recorded proofs, and Lean makes no helpers for them. Lean refuses to declare the name of a
-helper again, and Loial wouldn't notice that. So it doesn't check a file that itself declares a name of this form, such as
-`foo._simp_1_1` or `foo.match_1`, and says why.
+helper again, and Loial wouldn't notice that. So if a file declares a name of this form, such as `foo._simp_1_1` or
+`foo.match_1`, Loial looks whether something in it or below it was replayed or reused. If so, it builds or checks these files
+again without that, and then Lean's verdict holds. The same happens if a file with errors, or one that goes to `lean`, has such
+a name anywhere in its text.
 
 **Commands before the first change don't run again.** A process that stays keeps the results of the last two files that it
 has built. If the header, the options, the versions of all imports, and the files read by `include_str` are the same, Lean's

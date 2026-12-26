@@ -189,6 +189,10 @@ struct UnknownState {
 
 struct Build<'request> {
     request: &'request BuildRequest,
+    /// Files that are built without replays, whatever was asked for.
+    exact: &'request HashSet<String>,
+    /// Files that have to be among them. The next round builds them.
+    more_exact: HashSet<String>,
     plan: Arc<Plan>,
     /// Whether the next build can use the same worker.
     keeps: bool,
@@ -230,6 +234,30 @@ fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
 }
 
 pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<Summary, String> {
+    let mut exact = HashSet::new();
+    let (mut summary, mut more) = build_with(request, &exact, kept, asker)?;
+    while !more.is_empty() {
+        exact.extend(more);
+        let last = summary;
+        (summary, more) = build_with(request, &exact, kept, asker)?;
+        summary.finished_before = last.finished_before;
+        summary.built += last.built;
+        summary.elapsed += last.elapsed;
+        summary.processor_time += last.processor_time;
+        summary.peak_private_bytes = summary.peak_private_bytes.max(last.peak_private_bytes);
+        summary.workers += last.workers;
+    }
+    Ok(summary)
+}
+
+/// Builds the files in `exact` without replays. Also returns files that have to be among them, too. Then the summary is that of
+/// an unfinished build.
+fn build_with(
+    request: &BuildRequest,
+    exact: &HashSet<String>,
+    kept: &mut Kept,
+    asker: &Asker,
+) -> Result<(Summary, HashSet<String>), String> {
     let start = Instant::now();
     let say = asker.say;
     let folder = request.root.join(".lake/build/loial");
@@ -247,7 +275,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
     let cache = kept.cache.clone();
     let targets = find_targets(&workspace, request, &cache)?;
     if targets.is_empty() {
-        return Ok(Summary { elapsed: start.elapsed(), ..Summary::default() });
+        return Ok((Summary { elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
     let plan = kept.plans.read(&workspace, &targets, &cache, request.settings.jobs.count())?;
     let log_path = folder.join("log.jsonl");
@@ -266,6 +294,8 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
     }
     let mut build = Build {
         request,
+        exact,
+        more_exact: HashSet::new(),
         interfaces: vec![None; count],
         open_imports: Vec::new(),
         importers,
@@ -311,7 +341,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
     let is_waiting =
         |&module: &usize| build.interfaces[module].is_none() && !named.contains(&build.plan.modules[module].name);
     build.summary.waiting = (0..count).filter(is_waiting).map(|m| build.plan.modules[m].name.clone()).collect();
-    Ok(build.summary)
+    Ok((build.summary, build.more_exact))
 }
 
 fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) -> Result<Vec<String>, String> {
@@ -430,11 +460,40 @@ impl Build<'_> {
         self.plan.locate(module, None, &record, &self.cache).is_some().then_some(record)
     }
 
+    /// Whether the module is to be built without replays.
+    fn is_fresh(&self, module: usize) -> bool {
+        self.request.fresh || self.exact.contains(self.name(module))
+    }
+
+    /// A replayed proof leaves out the helpers that Lean declares for it, such as `foo._simp_1_1`. If a file has a name of this
+    /// form, Lean's verdict can depend on them. Then that file and all below it are built again without replays, and this
+    /// returns true.
+    fn needs_helpers(&mut self, module: usize, details: &Value) -> Result<bool, String> {
+        let Some(name) = details["helperName"].as_str() else { return Ok(false) };
+        let below: Vec<usize> =
+            self.plan.closure(module).into_iter().filter(|&other| self.plan.is_own(other)).collect();
+        let is_replayed = |&other: &usize| self.notes.get(self.name(other)).is_some_and(|note| note.replayed > 0);
+        let replays_itself = details["replayed"].as_u64().is_some_and(|count| count > 0);
+        if !replays_itself && !below.iter().any(|other| *other != module && is_replayed(other)) {
+            return Ok(false);
+        }
+        if self.is_fresh(module) {
+            return Err(format!("{} was replayed although it shouldn't be", self.name(module)));
+        }
+        (self.say)(&format!(
+            "{} has the name {name}, which can be that of a helper, so it is built without replays, and so is all below it",
+            self.name(module)
+        ));
+        let names: Vec<String> = below.into_iter().map(|other| self.name(other).to_string()).collect();
+        self.more_exact.extend(names);
+        Ok(true)
+    }
+
     /// Whether the compiled files of a module say what its text says today.
     fn is_finished(&self, module: usize, inputs: &Inputs, record: &Record) -> bool {
         let note = self.notes.get(self.name(module)).filter(|note| note.inputs == record.inputs);
         let is_known = match note {
-            Some(note) => are_current(&note.files_read) && !(self.request.fresh && note.replayed > 0),
+            Some(note) => are_current(&note.files_read) && !(self.is_fresh(module) && note.replayed > 0),
             None => self.plan.is_open(module),
         };
         inputs.hash == record.inputs && is_known
@@ -935,6 +994,9 @@ impl Build<'_> {
             if let Some(reason) = details["refused"].as_str() {
                 self.write_log(&json!({"step": "refused", "module": self.name(check.module), "problem": reason}))?;
                 let needs_lean = details["needsLean"] == true;
+                if needs_lean && self.needs_helpers(check.module, details)? {
+                    continue;
+                }
                 if kept.is_old && !needs_lean {
                     // That can come from earlier builds, and a new worker decides.
                     (self.say)(&format!("the worker is replaced: {reason}"));
@@ -968,7 +1030,9 @@ impl Build<'_> {
                 }
                 continue;
             }
-            self.take_answer(check, details)?;
+            if !self.needs_helpers(check.module, details)? {
+                self.take_answer(check, details)?;
+            }
             is_full = is_full || worker.usage().private_bytes > limit;
         };
         if result.is_ok() && !is_full && refused.is_empty() {
@@ -1050,10 +1114,10 @@ impl Build<'_> {
         known: Option<Vec<Recording>>,
     ) -> Result<(Running, Value), String> {
         // Without recordings, all proofs are to be searched.
-        let continues = self.keeps && known.is_none() && !self.request.fresh;
+        let continues = self.keeps && known.is_none() && !self.is_fresh(module);
         // Without a readable file, everything is searched.
         let read = || RecordingFile::read(&self.recording_path(module)).map(|file| file.recordings).unwrap_or_default();
-        let known = known.unwrap_or_else(|| if self.request.fresh { Vec::new() } else { read() });
+        let known = known.unwrap_or_else(|| if self.is_fresh(module) { Vec::new() } else { read() });
         let new = self.new_folder(module)?;
         let request = json!({
             "command": "check",
