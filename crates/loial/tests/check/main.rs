@@ -291,6 +291,10 @@ fn unchanged_files_and_edited_proofs() {
     let (code, output) = project.check(&["--json", LEAF_FILE]);
     let answer: Value = serde_json::from_str(&output).unwrap();
     assert!(code == 0 && answer["exit"] == 0 && answer["files"][0]["result"] == "checked", "{output}");
+    let log = std::fs::read_to_string(project.path(".lake/build/loial/checks.jsonl")).unwrap();
+    let times: Vec<u64> =
+        log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["at"].as_u64().unwrap()).collect();
+    assert!(times.len() > 1 && times.is_sorted(), "{log}");
 }
 
 #[test]

@@ -276,6 +276,8 @@ impl Service {
         let is_full = path.metadata().is_ok_and(|data| data.len() > LOG_BYTES);
         let log = File::options().create(true).append(!is_full).write(true).truncate(is_full).open(path);
         let entry = json!({
+            // When it ended, in milliseconds since 1970: the pauses between checks say how long an idle worker is worth its memory.
+            "at": milliseconds_since_1970(),
             "file": file, "milliseconds": report.milliseconds, "leanMilliseconds": report.own_milliseconds,
             "parts": std::mem::take(&mut self.laps.parts),
         });
