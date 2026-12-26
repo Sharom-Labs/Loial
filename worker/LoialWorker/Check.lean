@@ -275,6 +275,9 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let env ← state.startFile setup imports
   let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options
+  if let some linters := lintersThatDecide? options source state.sees then
+    let reason := s!"other files could have changed {linters}"
+    return (worker, return json% { "ok": false, "refused": $(reason), "needsLean": true })
   let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
     (headerStx? := header)
   let headerText := String.Pos.Raw.extract source 0 parserState.pos

@@ -76,10 +76,19 @@ private initialize references : IO.Ref (Array Reference) ← IO.mkRef #[]
 private initialize changedReferences : IO.Ref (NameMap Name) ← IO.mkRef {}
 
 /--
-References that hold nothing from which a file could learn something about another one, or only for messages and
-interactive tools. Everything else counts as dangerous once it has changed.
+References that ordinary files change, but that only decide about messages, by module and name. Everything else counts as
+dangerous once it has changed. Each is in `reviewed`, too, so it counts as unknown state if its code is different.
+
+In some files, messages decide whether they are accepted; `lintersThatDecide?` finds these.
+
+Files without `module` see private references, and `Mathlib` has these linters on. Without this list, the first file that
+fills a cache would block the process for all others.
 -/
-private def harmless : List Name := []
+private def harmless : List (Name × String) := [
+  -- What a linter has found out about classes from imports.
+  (`Mathlib.Tactic.Linter.OverlappingInstances, "Mathlib.Linter.OverlappingInstances.classProjectionsCache"),
+  -- A file with settings of a linter, which is read once.
+  (`Mathlib.Tactic.Linter.DirectoryDependency, "Mathlib.Linter.DirectoryDependency.forbiddenImportDirsCache")]
 
 /-- Whether a type is a reference, seen through definitions such as `IO.Ref`. -/
 private partial def isReference (env : Environment) (type : Expr) : Bool :=
@@ -464,9 +473,28 @@ public def unknownStateFor? (sees : Name → Bool) : BaseIO (Option (Name × Str
 /-- Files that were started in this process, and the unknown state that the last one could see. -/
 private initialize filesHere : IO.Ref (Nat × Option String) ← IO.mkRef (0, none)
 
-/-- Takes the process for a file. Files with unknown state don't share one. The result says why it isn't possible. -/
-public def takeProcess? (sees : Name → Bool) : BaseIO (Option String) := do
-  let unknown := (← unknownStateFor? sees).map (·.2)
+/--
+Linters keep what they have found out, some of it about names and instances that another file can have changed. That decides
+only about warnings, but in some files, a warning decides whether they are accepted. Such a file doesn't share a process.
+The names are searched in the text, because code that isn't elaborated yet can't be asked. A macro of the project that
+hides `#guard_msgs` isn't noticed.
+-/
+public def lintersThatDecide? (options : Options) (source : String) (sees : Name → Bool) : Option String :=
+  let has (word : String) := (source.splitOn word).length > 1
+  if warningAsError.get options || has "warningAsError" || has "guard_msgs" then
+    if linters.any sees then some "what linters of Mathlib keep, and warnings decide about this file" else none
+  else none
+where
+  linters : List Name := [
+    `Mathlib.Tactic.Linter.DirectoryDependency, `Mathlib.Tactic.Linter.Header, `Mathlib.Tactic.Linter.MinImports,
+    `Mathlib.Tactic.Linter.OverlappingInstances, `Mathlib.Tactic.Linter.UnusedTactic]
+
+/--
+Takes the process for a file. Files with unknown state don't share one, and `linters` is from `lintersThatDecide?`. The
+result says why it isn't possible.
+-/
+public def takeProcess? (sees : Name → Bool) (linters : Option String) : BaseIO (Option String) := do
+  let unknown := ((← unknownStateFor? sees).map (·.2)).or linters
   filesHere.modifyGet fun (count, before) =>
     match before, unknown with
     | some state, _ => (some s!"an earlier file could change {state}", (count, before))
@@ -499,11 +527,14 @@ public def noteInitialized (env : Environment) (options : Options) (levels new :
   let now ← (← references.get).mapM fun reference => return { reference with value := ← reference.ref.get }
   references.set now
 
+private def isHarmless (reference : Reference) : Bool :=
+  harmless.contains (reference.module, (privateToUserName reference.name).toString)
+
 /-- Looks which references have changed since they were created. -/
 public def findChangedReferences : IO (NameMap Name) := do
   let mut changed ← changedReferences.get
   for reference in ← references.get do
-    if !changed.contains reference.name && !harmless.contains reference.name then
+    if !changed.contains reference.name && !isHarmless reference then
       if unsafe !ptrEq (← reference.ref.get) reference.value then
         changed := changed.insert reference.name reference.module
   changedReferences.set changed

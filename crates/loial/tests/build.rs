@@ -369,7 +369,10 @@ fn one_refusal_is_enough_for_all_files_with_the_same_state() {
     for (state, files) in [("Other", ["A1", "A2", "A3"]), ("Small.State", ["B1", "B2", "B3"])] {
         for file in files {
             let theorem = file.to_lowercase();
-            project.write_module(file, &format!("module\n\nimport {state}\n\npublic theorem {theorem} : 1 + 1 = 2 := rfl\n"));
+            project.write_module(
+                file,
+                &format!("module\n\nimport {state}\n\npublic theorem {theorem} : 1 + 1 = 2 := rfl\n"),
+            );
         }
     }
     // Files that come later are refused, too.
@@ -380,7 +383,7 @@ fn one_refusal_is_enough_for_all_files_with_the_same_state() {
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(output.status.success() && answer["checkedByLean"] == 7, "{answer}");
     let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
-    assert_eq!(log.matches("\"refused\"").count(), 2, "{log}");
+    assert_eq!(log.matches("needs a process of its own").count(), 2, "{log}");
     assert_same_as_lake(&project);
 }
 

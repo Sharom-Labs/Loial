@@ -235,7 +235,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
     | .error problem => return (worker, json% { "ok": false, "problem": $(toString problem) })
   let mut worker := worker.keep state report
-  if let some reason ← takeProcess? state.sees then
+  if let some reason ← takeProcess? state.sees (lintersThatDecide? options request.text state.sees) then
     return (worker, json% { "ok": false, "refused": $(reason) })
   renewCaches state.keys
   let stateMilliseconds ← since start

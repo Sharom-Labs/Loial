@@ -934,7 +934,8 @@ impl Build<'_> {
             let details = &answer.value;
             if let Some(reason) = details["refused"].as_str() {
                 self.write_log(&json!({"step": "refused", "module": self.name(check.module), "problem": reason}))?;
-                if kept.is_old {
+                let needs_lean = details["needsLean"] == true;
+                if kept.is_old && !needs_lean {
                     // That can come from earlier builds, and a new worker decides.
                     (self.say)(&format!("the worker is replaced: {reason}"));
                     self.ready.push(check.module);
@@ -944,7 +945,11 @@ impl Build<'_> {
                     continue;
                 }
                 self.learn_unknown_state(check.module, details, reason);
-                if answers == 0 || details["unknownState"].is_string() || self.refused.contains(&check.module) {
+                if needs_lean
+                    || answers == 0
+                    || details["unknownState"].is_string()
+                    || self.refused.contains(&check.module)
+                {
                     self.leave_to_lean(check.module, reason);
                 } else {
                     refused.push(check.module);
