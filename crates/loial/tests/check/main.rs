@@ -292,6 +292,28 @@ fn private_names_stay_private() {
     project.expect(&[LEAF_FILE, "Small/Other.lean", "Small/Base.lean"], 0, &[]);
 }
 
+/// Drafts are often in a hidden folder, which no library contains.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_file_of_no_library_is_checked_like_one_of_the_project() {
+    let project = Project::new("draft");
+    let options = "[leanOptions]\nautoImplicit = true\n";
+    let lakefile = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &lakefile.replace("[[lean_lib]]", &format!("{options}[[lean_lib]]")));
+    project.build(&["Leaf"]);
+    let text = "module\n\nimport Small.Middle\n\ntheorem draft (h : a = b) : b = a ∧ Small.three = 3 := ⟨h.symm, Small.three_eq⟩\n";
+    let file = ".drafts/2 new-ones/Try.lean";
+    std::fs::create_dir_all(project.folder.join(".drafts/2 new-ones")).unwrap();
+    project.write(file, text);
+    project.expect(&[file], 0, &["1 declaration"]);
+    project.write(file, &text.replace("h.symm", "h"));
+    project.expect(&[file], 1, &[&format!("{file}:5:"), "error in draft"]);
+    project.write(file, &text.replace("⟨h.symm, Small.three_eq⟩", "sorry"));
+    project.expect(&[file], 1, &["sorry"]);
+    project.write(".lake/Try.lean", text);
+    project.expect(&[".lake/Try.lean"], 2, &["no library"]);
+}
+
 /// A proof that runs until someone stops it.
 const ENDLESS: &str = "set_option maxHeartbeats 0 in\ntheorem endless : True := by\n  repeat (have := 1; clear this)\n  trivial\n\ntheorem last";
 

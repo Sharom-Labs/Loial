@@ -287,14 +287,15 @@ impl Service {
         asker: &mut dyn Asker,
         report: &mut Report,
     ) -> Result<(), Problem> {
-        let workspace = {
+        let mut workspace = {
             let asker = std::cell::RefCell::new(&mut *asker);
-            Arc::new(Workspace::read(&self.root, &request.settings, &|line| asker.borrow_mut().say(line))?)
+            Workspace::read(&self.root, &request.settings, &|line| asker.borrow_mut().say(line))?
         };
         self.laps.end("project");
-        let Some(target) = workspace.module_of(file) else {
+        let Some(target) = workspace.module_of(file).or_else(|| workspace.add_file(file)) else {
             return Err(Problem::Stopped("it belongs to no library of the project".into()));
         };
+        let workspace = Arc::new(workspace);
         let jobs = request.settings.jobs.count();
         // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
         let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);

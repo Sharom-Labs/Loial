@@ -564,6 +564,8 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
   answer comes as soon as it has one, with the time that it took itself and the time that Loial added.
 - **The rest of the file** is elaborated again, with the proofs of unchanged theorems from the last version.
 - **Imports that aren't up to date are checked first**, at any depth. See "When a result still counts".
+- **A file outside of all libraries**, such as a draft in a hidden folder, is checked as if it belonged to the library of the
+  project's default target, with the same options. Its module is named after its path. Nothing can import it.
 - **The files that import it** are only counted, if they see a change. `--importers` checks them.
 - **Never an old answer.** Every request looks at all sources and records again, at the start and at the end. A file is
   read again if its inode, its size, or the time of its last change of status differs, and then its content decides. No

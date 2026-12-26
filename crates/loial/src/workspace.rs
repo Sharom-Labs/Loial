@@ -48,6 +48,7 @@ impl Glob {
     }
 }
 
+#[derive(Clone)]
 pub struct Library {
     pub name: String,
     /// The number of its package.
@@ -185,6 +186,26 @@ impl Workspace {
             let module = module_name(file.strip_prefix(&library.source).ok()?);
             library.has(&module).then_some(module)
         })
+    }
+
+    /// Adds a file that belongs to no library, as if it belonged to that of the project's default target, and returns its
+    /// module. `None` if it can't belong to the project, or if there is no such library.
+    pub fn add_file(&mut self, file: &Path) -> Option<String> {
+        let path = file.strip_prefix(&self.root).ok()?;
+        // Files of downloaded packages, and what tools have put there.
+        if path.starts_with(".lake") {
+            return None;
+        }
+        let own = || self.libraries.iter().filter(|library| library.package == 0);
+        let is_default = |library: &&Library| self.packages[0].default_targets.contains(&library.name);
+        let mut library = own().find(is_default).or_else(|| own().next())?.clone();
+        let module = module_name(path);
+        library.source.clone_from(&self.root);
+        library.roots = Vec::new();
+        library.globs = vec![Glob::One(module.clone())];
+        self.libraries.push(library);
+        self.key.push_str(&format!(" {module}"));
+        Some(module)
     }
 
     /// All modules of the project's own libraries.
