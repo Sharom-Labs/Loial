@@ -7,8 +7,9 @@ mod common;
 use common::{worker_folder, worker_path};
 use loial::worker::Worker;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LOAD_LIMIT: Duration = Duration::from_secs(120);
@@ -25,26 +26,15 @@ impl Fixture {
     fn new(name: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!("loial-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let prefix = Command::new("lean").arg("--print-prefix").current_dir(worker_folder()).output().unwrap();
-        let mut command = Command::new(worker_path());
-        command.env("LEAN_NUM_THREADS", "2").env("LEAN_SYSROOT", String::from_utf8(prefix.stdout).unwrap().trim());
-        let mut worker = Worker::start(command).unwrap();
+        let mut worker = Worker::start(command()).unwrap();
         worker
             .ask(&json!({"command": "load", "setup": setup("A"), "isModule": true, "files": []}), LOAD_LIMIT)
             .unwrap();
         Fixture { worker, root }
     }
 
-    /// Asks for a check of a file with many theorems.
     fn check(&mut self, number: u64) {
-        let path = |extension: &str| self.root.join(format!("A{number}.{extension}"));
-        let theorems = (0..40).map(|theorem| format!("theorem t{theorem} (n : Nat) : n + 0 = n := by\n  simp\n"));
-        std::fs::write(path("lean"), format!("module\n{}", theorems.collect::<String>())).unwrap();
-        let request = json!({
-            "command": "check", "id": number, "source": path("lean"), "setup": setup(&format!("A{number}")),
-            "olean": path("olean"), "ilean": path("ilean"), "c": path("c"), "recordings": [],
-        });
-        self.worker.send(&request).unwrap();
+        self.worker.send(&check(&self.root, number)).unwrap();
     }
 
     fn tell(&mut self, busy: u64, limit: u64) {
@@ -76,6 +66,25 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// A worker with two threads in its pool.
+fn command() -> Command {
+    let prefix = Command::new("lean").arg("--print-prefix").current_dir(worker_folder()).output().unwrap();
+    let mut command = Command::new(worker_path());
+    command.env("LEAN_NUM_THREADS", "2").env("LEAN_SYSROOT", String::from_utf8(prefix.stdout).unwrap().trim());
+    command
+}
+
+/// Asks for a check of a file with many theorems.
+fn check(root: &Path, number: u64) -> Value {
+    let path = |extension: &str| root.join(format!("A{number}.{extension}"));
+    let theorems = (0..40).map(|theorem| format!("theorem t{theorem} (n : Nat) : n + 0 = n := by\n  simp\n"));
+    std::fs::write(path("lean"), format!("module\n{}", theorems.collect::<String>())).unwrap();
+    json!({
+        "command": "check", "id": number, "source": path("lean"), "setup": setup(&format!("A{number}")),
+        "olean": path("olean"), "ilean": path("ilean"), "c": path("c"), "recordings": [],
+    })
 }
 
 fn setup(name: &str) -> Value {
@@ -142,4 +151,34 @@ fn a_stop_counts_for_the_requests_before_it() {
         let answer = fixture.worker.receive(SOON).unwrap();
         assert_eq!((answer.id(), answer.value["stopped"] == true), (Some(id), is_stopped), "{}", answer.value);
     }
+}
+
+/// If Loial is killed, nobody stops its worker. Lean's usual end of a program waits for tasks, and in the middle of an import
+/// it once waited forever.
+#[test]
+#[ignore = "needs the built worker"]
+fn a_worker_ends_with_its_input() {
+    let root = std::env::temp_dir().join(format!("loial-end-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for milliseconds in [0, 100, 300, 1000] {
+        let mut command = command();
+        command.env("LOIAL_ANSWERS", root.join("answers")).stdin(Stdio::piped()).stdout(Stdio::null());
+        std::fs::write(root.join("answers"), "").unwrap();
+        let mut worker = command.spawn().unwrap();
+        let mut input = worker.stdin.take().unwrap();
+        let load = json!({"command": "load", "setup": setup("A"), "isModule": true, "files": []});
+        writeln!(input, "{load}").unwrap();
+        (0..6).for_each(|number| writeln!(input, "{}", check(&root, number)).unwrap());
+        std::thread::sleep(Duration::from_millis(milliseconds));
+        drop(input);
+        let start = Instant::now();
+        while worker.try_wait().unwrap().is_none() {
+            if start.elapsed() > SOON {
+                worker.kill().unwrap();
+                panic!("the worker goes on after {milliseconds} ms");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

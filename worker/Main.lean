@@ -132,7 +132,9 @@ private partial def serve (options : Options) (number : Nat) (worker : Task (Exc
   let line ← (← IO.getStdin).getLine
   if line.isEmpty then
     endWaiting
-    return
+    -- Lean's own end of a program waits for running tasks, and some of these would wait for others that don't start anymore.
+    -- Whoever closed the input wants no more answers.
+    IO.Process.exit 0
   let request ← IO.ofExcept (Json.parse line)
   match ← IO.ofExcept (request.getObjValAs? String "command") with
   | "stop" =>
