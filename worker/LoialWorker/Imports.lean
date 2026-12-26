@@ -1100,11 +1100,13 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     | none => pure (← stateOf false settings modules imports wanted.modules wanted.facts, wanted.modules.size, 0)
   if made.isNone then
     steps := steps ++ (← stepsOfState.get).2
+  let buildMilliseconds := (← IO.monoMsNow) - resolvedAt
+  let _ ← lap "state"
+  let importedSyntax ← if wantsSyntax then modules.importedSyntax wanted state.env else pure {}
+  steps := steps.push (← lap "syntax")
   return .inr (state, {
-    addedModules, widenedModules, steps, extensionProblem := problem
-    importedSyntax := ← if wantsSyntax then modules.importedSyntax wanted state.env else pure {}
-    resolveMilliseconds := resolvedAt - start
-    buildMilliseconds := (← IO.monoMsNow) - resolvedAt })
+    addedModules, widenedModules, steps, extensionProblem := problem, importedSyntax
+    resolveMilliseconds := resolvedAt - start, buildMilliseconds })
 
 /-- How many of some files see each part of a module. -/
 private structure Counts where
