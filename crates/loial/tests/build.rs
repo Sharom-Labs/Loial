@@ -297,6 +297,31 @@ fn a_replay_finds_equation_theorems() {
     assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
 }
 
+/// Lean declares helpers for a proof, and refuses to declare their names again. This also holds if a block is replayed.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn names_that_a_replayed_block_takes_stay_taken() {
+    let project = Project::new("taken");
+    let base = "def five : Nat := 5\n";
+    let middle = "import Small.Base\n\ntheorem nested (n : Nat) (h : n < n) : False := by\n  \
+                  simp only [Nat.lt_irrefl] at h\n\n\
+                  theorem pieces : (⟨3, by decide⟩ : Fin 5).val = 3 := by\n  \
+                  have h : ∀ x : Fin 5, x.val < 5 := by intro x; omega\n  exact (match h 3 with | _ => rfl)\n";
+    project.write_module("Base", base);
+    project.write_module("Middle", middle);
+    project.write_module("Leaf", "import Small.Middle\n");
+    assert_eq!(project.loial(&[]).0, 0);
+    project.write_module("Base", &format!("{base}\ndef six : Nat := 6\n"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!(code, 0, "{answer}");
+    assert!(answer["replayed"].as_u64() > Some(1), "{answer}");
+    for helper in ["nested._simp_1_1", "pieces._proof_1_1", "pieces.match_1_2"] {
+        project.write_module("Leaf", &format!("import Small.Middle\n\ntheorem {helper} : True := trivial\n"));
+        let (code, answer) = project.loial(&[]);
+        assert_eq!(code, 1, "{helper} {answer}");
+    }
+}
+
 /// `simp` makes the theorem `Route.congr_simp`, and so does a replay. It is in the compiled file, as after a search.
 #[test]
 #[ignore = "needs Lean and a built worker"]

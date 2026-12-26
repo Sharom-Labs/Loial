@@ -236,6 +236,9 @@ where
       current := next.get
     return some current.elabSnap.resultSnap.get.cmdState
 
+private def errorAt (file text : String) : Message :=
+  { fileName := file, pos := { line := 1, column := 0 }, severity := .error, data := text }
+
 /-- The last build of a file, if its commands would find everything as it was. -/
 private def lastBuild? (request : CheckRequest) (header options : String) (keys : Array String) : IO (Option BuiltFile) := do
   unless request.continues?.getD false do
@@ -276,6 +279,9 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options
   if let some linters := lintersThatDecide? options source state.sees then
+    if let some name := helperNameInTextOnly? source then
+      let message := errorAt request.source.toString (aboutHelperName name)
+      return (worker, return json% { "ok": false, "messages": [$(← message.toJson)] })
     let reason := s!"other files could have changed {linters}"
     return (worker, return json% { "ok": false, "refused": $(reason), "needsLean": true })
   let messages := checkDeprecatedImports env imports options inputCtx (HeaderSyntax.startPos header) messages
@@ -324,6 +330,9 @@ where
     let final := (Language.Lean.waitForFinalCmdState? snapshot).map (·.env)
     for file in old do
       file.release (if file.name == setup.name then final else none)
+  let helperName := (Language.Lean.waitForFinalCmdState? snapshot).bind (helperNameInText? ·.env inputCtx.inputString)
+  let messages := helperName.elim messages fun name =>
+    messages.push (errorAt request.source.toString (aboutHelperName name))
   let (messages, hasErrors) ← showMessages messages inputCtx.fileMap recorded
   let some final := Language.Lean.waitForFinalCmdState? snapshot
     | return json% { "ok": false, "messages": $(messages) }

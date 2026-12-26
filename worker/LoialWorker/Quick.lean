@@ -291,6 +291,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     -- The last finished check stays the one to continue from.
     | return (worker, result.mergeObj (json% { "ok": false, "stopped": true }))
   let env := finished.last.elabSnap.resultSnap.get.cmdState.env
+  if let some name := helperNameInText? env request.text then
+    return (worker, result.mergeObj (json% { "ok": false, "refused": $(aboutHelperName name) }))
   let hadMessages := declRangeExt.getState (asyncMode := .sync) env |>.foldl (init := ({} : NameSet)) fun names name _ =>
     if finished.withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
   let proofs := Earlier.ofEnvironment request.text env hadMessages

@@ -185,6 +185,37 @@ fn wait(mut child: Child) -> (i32, String) {
 
 const LEAF_FILE: &str = "Small/Leaf.lean";
 
+/// Lean declares helpers for a proof, and refuses to declare their names again. This also holds if the proof is reused.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn names_that_a_reused_proof_takes_stay_taken() {
+    let project = Project::new("taken");
+    for (name, header) in [("Plain", ""), ("Modern", "module\n\npublic section\n\n")] {
+        let text = format!(
+            "{header}theorem {name}.nested (n : Nat) (h : n < n) : False := by\n  simp only [Nat.lt_irrefl] at h\n\n\
+             theorem {name}.pieces : (⟨3, by decide⟩ : Fin 5).val = 3 := by\n  \
+             have h : ∀ x : Fin 5, x.val < 5 := by intro x; omega\n  exact (match h 3 with | _ => rfl)\n\n\
+             theorem {name}.other : 1 + 1 = 2 := by decide\n"
+        );
+        project.write_module(name, &text);
+        project.build(&[name]);
+        project.run("git", &["add", "-A"]);
+        project.run("git", &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "more"]);
+        project.write_module(name, &text.replace("= 2 := by decide", "= 2 := by rfl"));
+        let file = format!("Small/{name}.lean");
+        project.expect(&[&file], 0, &["2 proofs from earlier"]);
+        for helper in ["nested._simp_1_1", "pieces._proof_1_1", "pieces.match_1_2"] {
+            let clash = format!("theorem {name}.{helper} : True := trivial\n");
+            project.write_module("Clash", &format!("import Small.{name}\n\n{clash}"));
+            project.expect(&["Small/Clash.lean"], 2, &["looks like a name that Lean makes up"]);
+        }
+        let twice = "theorem PREFIX.nested._simp_1_1 : True := trivial\n".replace("PREFIX", name);
+        project.write_module(name, &format!("{text}\n{twice}"));
+        project.expect(&[&file], 2, &["looks like a name that Lean makes up"]);
+        assert!(!project.lean_accepts(name));
+    }
+}
+
 /// `simp` makes the theorem `Route.congr_simp` in the file. If the proof is reused, `simp` doesn't run, and the theorem isn't
 /// there. Lean then makes it in the importer that names it.
 #[test]
@@ -205,7 +236,8 @@ fn importers_can_name_what_a_reused_proof_did_not_make() {
     project.run("git", &["add", "-A"]);
     project.run("git", &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "more"]);
     project.write_module("Route", &route.replace("by decide", "by rfl"));
-    project.expect(&["Small/Route.lean"], 0, &["Route.congr_simp"]);
+    let answer = project.expect(&["Small/Route.lean"], 0, &["1 proof from earlier"]);
+    assert!(!answer.contains("gone"), "{answer}");
     project.expect(&["Small/User.lean", "Small/PlainUser.lean"], 0, &[]);
     assert!(project.lean_accepts("User") && project.lean_accepts("PlainUser"));
 }
