@@ -185,6 +185,31 @@ fn wait(mut child: Child) -> (i32, String) {
 
 const LEAF_FILE: &str = "Small/Leaf.lean";
 
+/// `simp` makes the theorem `Route.congr_simp` in the file. If the proof is reused, `simp` doesn't run, and the theorem isn't
+/// there. Lean then makes it in the importer that names it.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn importers_can_name_what_a_reused_proof_did_not_make() {
+    let project = Project::new("helpers");
+    let route = "module\n\npublic section\n\n@[expose] def Route (n : Nat) (_ : 0 < n) : Prop := n = n\n\n\
+                 theorem route (n : Nat) (h : 0 < n) (h' : 0 < n + 0) : Route (n + 0) h' = Route n h := by\n  \
+                 simp only [Nat.add_zero]\n\ntheorem other : 1 + 1 = 2 := by decide\n";
+    project.write_module("Route", route);
+    let user = "import Small.Route\n\ntheorem user (n : Nat) (h : 0 < n) : Route n h = Route n h :=\n  \
+                Route.congr_simp n n rfl h\n\ntheorem again (n : Nat) (h : 0 < n) (h' : 0 < n + 0) : \
+                Route (n + 0) h' = Route n h := by\n  simp only [Nat.add_zero]\n";
+    project.write_module("User", &format!("module\n\n{user}"));
+    project.write_module("PlainUser", user);
+    project.build(&["Route"]);
+    // The text that the compiled file was made from.
+    project.run("git", &["add", "-A"]);
+    project.run("git", &["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "more"]);
+    project.write_module("Route", &route.replace("by decide", "by rfl"));
+    project.expect(&["Small/Route.lean"], 0, &["Route.congr_simp"]);
+    project.expect(&["Small/User.lean", "Small/PlainUser.lean"], 0, &[]);
+    assert!(project.lean_accepts("User") && project.lean_accepts("PlainUser"));
+}
+
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn unchanged_files_and_edited_proofs() {

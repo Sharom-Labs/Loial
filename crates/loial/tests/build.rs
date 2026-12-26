@@ -297,6 +297,43 @@ fn a_replay_finds_equation_theorems() {
     assert_eq!((code, &answer["built"], &answer["replayed"]), (0, &2.into(), &1.into()));
 }
 
+/// `simp` makes the theorem `Route.congr_simp`, and so does a replay. It is in the compiled file, as after a search.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_replay_makes_the_same_helpers() {
+    let project = Project::new("helpers");
+    let base = "module\n\npublic section\n\n@[expose] def Route (n : Nat) (_ : 0 < n) : Prop := n = n\n";
+    let middle = "module\n\npublic import Small.Base\n\npublic section\n\n\
+                  @[expose] def Near (n : Nat) (_ : 0 < n) : Prop := n = n\n\n\
+                  theorem near (n : Nat) (h : 0 < n) (h' : 0 < n + 0) :\n    \
+                  (Route (n + 0) h' ∧ Near (n + 0) h') = (Route n h ∧ Near n h) := by\n  simp only [Nat.add_zero]\n";
+    let leaf = "import Small.Middle\n\ntheorem leaf (n : Nat) (h : 0 < n) : Near n h = Near n h :=\n  \
+                Near.congr_simp n n rfl h\n\ntheorem route (n : Nat) (h : 0 < n) : Route n h = Route n h :=\n  \
+                Route.congr_simp n n rfl h\n";
+    project.write_module("Base", base);
+    project.write_module("Middle", middle);
+    project.write_module("Leaf", leaf);
+    assert_eq!(project.loial(&[]).0, 0);
+    project.write_module("Base", &format!("{base}\ndef six : Nat := 6\n"));
+    let (code, answer) = project.loial(&[]);
+    // The other one is in `Old`.
+    assert_eq!((code, &answer["replayed"]), (0, &2.into()), "{answer}");
+    assert!(project.lake_agrees());
+    let has_helpers = || {
+        let bytes =
+            |part: &str| std::fs::read(project.folder.join(".lake/build/lib/lean/Small/Middle").with_extension(part));
+        ["olean", "olean.private"].map(|part| {
+            let bytes = bytes(part).unwrap();
+            ["Near", "congr_simp"].map(|name| bytes.windows(name.len()).any(|found| found == name.as_bytes()))
+        })
+    };
+    let ours = has_helpers();
+    std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
+    assert!(project.run("lake", &["build"]).status.success());
+    assert_eq!(ours, has_helpers());
+    assert_eq!(ours[0], [true, true], "Lean doesn't make this theorem anymore: {ours:?}");
+}
+
 /// A warning from inside a block is recorded with the proof. A `match` makes a definition that nobody else needs.
 #[test]
 #[ignore = "needs Lean and a built worker"]

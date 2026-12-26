@@ -396,7 +396,9 @@ a command that a macro makes runs normally.
 proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
 same, and if everything that the proof names still says the same. The text of the proof isn't run then. The kernel checks the
 proof in today's surroundings, and the answer says how many proofs were taken over in this way, in the file and in what it
-imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. This
+imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. Helpers that the text would have
+made, such as `f.congr_simp`, can be missing then. Lean makes them in the file that names them, and `loial build` always
+makes them again. This
 needs no files of its own, and works for the first check.
 
 A replayed block has no info trees and gives no warnings from inside, so `.ilean` data and linter messages are

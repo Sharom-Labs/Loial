@@ -40,6 +40,15 @@ struct Sample {
     ready_seconds: f64,
 }
 
+/// Ends `sample`, also if the test fails before. Otherwise, it would wait for the samples forever.
+struct EndOfSamples<'done>(&'done AtomicBool);
+
+impl Drop for EndOfSamples<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Looks again and again until `done`.
 fn sample(done: &AtomicBool) -> Vec<Sample> {
     let start = Instant::now();
@@ -121,8 +130,9 @@ fn a_worker_keeps_to_the_number_of_jobs() {
         let done = AtomicBool::new(false);
         let samples = std::thread::scope(|scope| {
             let sampler = scope.spawn(|| sample(&done));
+            let end = EndOfSamples(&done);
             Experiment::run(&configuration, "run", Method::Loial).unwrap();
-            done.store(true, Ordering::Relaxed);
+            drop(end);
             sampler.join().unwrap()
         });
         let results = std::fs::read_to_string(configuration.output.join("run/results.jsonl")).unwrap();
@@ -153,6 +163,7 @@ fn a_worker_keeps_below_the_size_of_its_pool() {
     let done = AtomicBool::new(false);
     let samples = std::thread::scope(|scope| {
         let sampler = scope.spawn(|| sample(&done));
+        let end = EndOfSamples(&done);
         for number in 0..8 {
             let path = |extension: &str| root.join(format!("Slow{number}.{extension}"));
             std::fs::write(path("lean"), slow_file()).unwrap();
@@ -166,7 +177,7 @@ fn a_worker_keeps_below_the_size_of_its_pool() {
             let answer = worker.receive(limit).unwrap();
             assert_eq!(answer.value["ok"], true, "{}", answer.value);
         }
-        done.store(true, Ordering::Relaxed);
+        drop(end);
         sampler.join().unwrap()
     });
     assert_near(2, &samples);
