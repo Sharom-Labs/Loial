@@ -114,6 +114,14 @@ its `loial.json`: `{"axioms": ["Project.trusted", "Project.native.*"]}`.
 By default, Loial records finished proofs, which replay fastest and take much room. `--recordings searches`, or
 `"recordings": "searches"` in the configuration, records only what searches found, such as `simp only [a, b]`.
 
+A recording is replayed if the goal, the text of the proof, and what the text names are the same for Lean's tactics. The
+kernel checks the proof again. There is one exception: Loial doesn't test whether a search would still succeed. After a
+change in the `simp` lemmas, or in the value of a definition that is only in the goal, a proof can count as checked although
+its text no longer finds it. The output counts the replayed proofs, and `--fresh` runs all texts.
+
+Each checkout of a project has its own recordings. `loial build --recordings-from FOLDER` also replays those of another one,
+for example in a new worktree, without changing them.
+
 ## Number of cores
 
 `-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within

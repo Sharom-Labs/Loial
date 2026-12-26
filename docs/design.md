@@ -441,6 +441,8 @@ order in the file.
   That is a question of speed and of honest reporting, not of correctness. The statement is always elaborated anew, and
   the kernel checks the recorded proof against exactly this goal in the current environment. Only then does it count. So
   what the fingerprint misses can only leave a text that no longer proves its theorem by itself, and `--fresh` finds that.
+- Recordings of another checkout can be used, too (`--recordings-from`), because nothing in them or in the fingerprints depends
+  on the folder. They are only read, and what fits is written to the project's own recordings. Its own ones come first.
 - A recording of the same declaration is tried first. One from another declaration can be used, too: its goal and text
   are the same, and the proof is checked in its new place.
 

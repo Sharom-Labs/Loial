@@ -1,5 +1,5 @@
 use loial::answer::Style;
-use loial::build::{Asker, BuildRequest, Kept, Targets, build};
+use loial::build::{Asker, BuildRequest, Kept, Targets, build, recordings_folder};
 use loial::experiment::{Configuration, Experiment, Method, Recorded};
 use loial::facts::write_facts;
 use loial::jobs::take_argument;
@@ -22,6 +22,7 @@ usage:
       --importers                              also build what imports the files
       --fresh                                  replay no proofs, and build files again that have replayed ones
       --recordings proofs | searches           as for `experiment`
+      --recordings-from FOLDER                 also replay what another checkout of the project has recorded
       --json                                   for programs
                                                Exit code: 0 finished, 1 rejected by Lean, 2 not checked
   loial check [OPTIONS] [FILE...]              check files that are being edited, and everything that they import.
@@ -73,15 +74,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// Where the checkout to which a folder belongs has its recordings.
+fn recordings_of(folder: &Path) -> Result<PathBuf, String> {
+    let folder = folder.canonicalize().map_err(|problem| format!("{}: {problem}", folder.display()))?;
+    let recordings = recordings_folder(&project_root(&folder.join("file"))?);
+    if recordings.is_dir() { Ok(recordings) } else { Err(format!("there are no recordings in {}", folder.display())) }
+}
+
 fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     let (mut files, mut since, mut importers, mut recordings) = (Vec::new(), None, false, None);
-    let (mut json, mut fresh) = (false, false);
+    let (mut json, mut fresh, mut other) = (false, false, None);
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
         let mut value = || arguments.next().copied().ok_or_else(|| format!("{argument} needs a value"));
         match argument {
             "--since" => since = Some(value()?.to_string()),
             "--recordings" => recordings = Some(value()?),
+            "--recordings-from" => other = Some(value()?),
             "--importers" => importers = true,
             "--fresh" => fresh = true,
             "--json" => json = true,
@@ -99,9 +108,13 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
         (None, false) => Targets::Files(files),
         (None, true) => Targets::Default,
     };
+    if fresh && other.is_some() {
+        return Err("--fresh replays nothing, so --recordings-from can't be used with it".into());
+    }
+    let recordings_from = other.map(|folder| recordings_of(&here.join(folder))).transpose()?;
     let settings = Settings::read(&root, jobs)?;
     let recorded = Recorded::choose(recordings)?;
-    let request = BuildRequest { root, targets, importers, recordings: recorded, fresh, settings };
+    let request = BuildRequest { root, targets, importers, recordings: recorded, recordings_from, fresh, settings };
     // A build of everything can need all the memory that it may have, and nobody waits for the next one.
     if !importers && !matches!(request.targets, Targets::Default) {
         return resident::build(&request, recordings, &here, json);

@@ -414,6 +414,48 @@ fn a_replay_makes_the_same_helpers() {
     assert_eq!(ours[0], [true, true], "Lean doesn't make this theorem anymore: {ours:?}");
 }
 
+/// Another checkout of the project has other files, and its recordings fit all the same.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn recordings_of_another_checkout_are_replayed() {
+    let text = "import Small.Base\n\ntheorem adds (a b : Nat) : a + b = b + a := by omega\n\n\
+                theorem decides : 3 < 5 := by decide\n\ntheorem names (h : two = 2) : 2 = two := by\n  exact h.symm\n";
+    let (first, second) = (Project::new("first-checkout"), Project::new("second-checkout"));
+    for project in [&first, &second] {
+        project.write_module("Middle", text);
+        project.write_module("Leaf", "import Small.Middle\n");
+    }
+    assert_eq!(first.loial(&[]).0, 0);
+    let recording = || std::fs::read(first.folder.join(".lake/build/loial/recordings/Small/Middle.cbor")).unwrap();
+    let before = recording();
+    second.write_module("Middle", &text.replace("3 < 5", "3 < 6"));
+    second.write_module("Base", &format!("{BASE}\ndef six : Nat := 6\n"));
+    // From a folder inside the other checkout, and through the process of the project.
+    let from = first.folder.join("Small");
+    let options = ["--recordings-from", from.to_str().unwrap(), "Small/Middle.lean"];
+    let (code, answer) = second.loial(&options);
+    assert_eq!((code, &answer["replayed"]), (0, &2.into()), "{answer}");
+    let log = std::fs::read_to_string(second.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    let mut checks = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let check = checks.find(|entry| entry["step"] == "check" && entry["module"] == "Small.Middle").unwrap();
+    assert_eq!(check["searched"], 1, "{check}");
+    // By now, the project has all of them itself.
+    second.write_module("Base", &format!("{BASE}\ndef seven : Nat := 7\n"));
+    assert_eq!(second.loial(&["Small/Middle.lean"]).1["replayed"], 3);
+    // A build of everything runs without that process.
+    second.write_module("Middle", text);
+    std::fs::remove_dir_all(second.folder.join(".lake/build/loial/recordings")).unwrap();
+    let (code, answer) = second.loial(&options[..2]);
+    assert!(code == 0 && answer["replayed"].as_u64() >= Some(3), "{answer}");
+    assert!(second.lake_agrees());
+    assert_eq!(recording(), before);
+    // Nothing to replay from, and nothing to replay.
+    let folder = second.folder.to_str().unwrap();
+    std::fs::remove_dir_all(second.folder.join(".lake/build/loial/recordings")).unwrap();
+    assert_eq!(first.loial(&["--recordings-from", folder]).0, 2);
+    assert_eq!(second.loial(&["--fresh", options[0], options[1]]).0, 2);
+}
+
 /// A recording notes what short names such as `h.foo` stand for. While that stays the same, the block is replayed.
 #[test]
 #[ignore = "needs Lean and a built worker"]

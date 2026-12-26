@@ -152,7 +152,7 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
     };
     let question = json!({
         "command": "build", "targets": files, "since": since, "importers": request.importers, "fresh": request.fresh,
-        "recordings": recordings, "jobs": request.settings.jobs.count(), "here": here, "json": json,
+        "recordings": recordings, "recordingsFrom": request.recordings_from, "jobs": request.settings.jobs.count(), "here": here, "json": json,
     });
     let answers = talk(connect(&Place::of(&request.root)?, &request.root)?, &question)?;
     let (Some(text), Some(code)) = (answers[0]["text"].as_str(), answers[0]["code"].as_u64()) else {
@@ -453,6 +453,7 @@ fn build_for(shared: &Shared, request: &Value, connection: &Mutex<Connection>) -
         },
         importers: request["importers"] == true,
         recordings: Recorded::choose(request["recordings"].as_str())?,
+        recordings_from: request["recordingsFrom"].as_str().map(PathBuf::from),
         fresh: request["fresh"] == true,
         settings: Settings::read(&shared.root, Some(&jobs.to_string()))?,
     };

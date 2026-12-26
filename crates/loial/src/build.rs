@@ -46,12 +46,19 @@ pub enum Targets {
     Since(String),
 }
 
+/// Where a project has its recordings.
+pub fn recordings_folder(root: &Path) -> PathBuf {
+    root.join(".lake/build/loial/recordings")
+}
+
 pub struct BuildRequest {
     pub root: PathBuf,
     pub targets: Targets,
     /// Also build everything that imports the targets.
     pub importers: bool,
     pub recordings: Recorded,
+    /// The recordings of another checkout of the project, which are only read.
+    pub recordings_from: Option<PathBuf>,
     /// Replay nothing, and build everything again that has replayed proofs.
     pub fresh: bool,
     pub settings: Settings,
@@ -1099,7 +1106,19 @@ impl Build<'_> {
     }
 
     fn recording_path(&self, module: usize) -> PathBuf {
-        self.folder.join("recordings").join(relative_module_path(self.name(module), "cbor"))
+        recordings_folder(&self.request.root).join(relative_module_path(self.name(module), "cbor"))
+    }
+
+    /// The recordings of a file, and what another checkout has besides. A file that can't be read has none.
+    fn read_recordings(&self, module: usize) -> Vec<Recording> {
+        let read = |path: &Path| RecordingFile::read(path).map(|file| file.recordings).unwrap_or_default();
+        let mut known = read(&self.recording_path(module));
+        if let Some(folder) = &self.request.recordings_from {
+            let own: HashSet<_> = known.iter().map(|recording| (recording.goal, recording.tactic)).collect();
+            let others = read(&folder.join(relative_module_path(self.name(module), "cbor")));
+            known.extend(others.into_iter().filter(|other| !own.contains(&(other.goal, other.tactic))));
+        }
+        known
     }
 
     fn inputs(&self, module: usize) -> Result<Inputs, String> {
@@ -1115,9 +1134,8 @@ impl Build<'_> {
     ) -> Result<(Running, Value), String> {
         // Without recordings, all proofs are to be searched.
         let continues = self.keeps && known.is_none() && !self.is_fresh(module);
-        // Without a readable file, everything is searched.
-        let read = || RecordingFile::read(&self.recording_path(module)).map(|file| file.recordings).unwrap_or_default();
-        let known = known.unwrap_or_else(|| if self.is_fresh(module) { Vec::new() } else { read() });
+        let known =
+            known.unwrap_or_else(|| if self.is_fresh(module) { Vec::new() } else { self.read_recordings(module) });
         let new = self.new_folder(module)?;
         let request = json!({
             "command": "check",
