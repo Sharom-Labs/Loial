@@ -928,6 +928,17 @@ impl Build<'_> {
         (0..self.plan.modules.len()).filter(is_open).collect()
     }
 
+    /// Whether another file that isn't finished could be checked beside this one. Those that import it can't.
+    fn has_company(&self, module: usize) -> bool {
+        let mut importers = HashSet::from([module]);
+        let mut open = vec![module];
+        while let Some(module) = open.pop() {
+            open.extend(self.importers[module].iter().filter(|&&importer| importers.insert(importer)));
+        }
+        (0..self.plan.modules.len())
+            .any(|other| self.plan.is_own(other) && self.interfaces[other].is_none() && !importers.contains(&other))
+    }
+
     /// What some of the files that are left import from packages, directly or through files of the project. The latter
     /// aren't all compiled yet.
     fn sample(&self, kind: &Kind, turn: (usize, usize)) -> Value {
@@ -1270,6 +1281,7 @@ impl Build<'_> {
             "recordings": known.iter().map(recording_to_json).collect::<Vec<_>>(),
             "keeps": self.keeps,
             "continues": continues,
+            "threads": self.has_company(module).then(|| self.request.settings.jobs.count()),
         });
         let inputs = self.inputs(module)?;
         Ok((Running { module, inputs, known, other_fingerprints, sent: Instant::now() }, request))

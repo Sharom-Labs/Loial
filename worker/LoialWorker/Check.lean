@@ -34,6 +34,8 @@ public structure CheckRequest where
   public keeps? : Option Bool
   /-- Whether commands before the first change needn't run again. -/
   public continues? : Option Bool
+  /-- The number of threads, if other files can need them, too. -/
+  public threads? : Option Nat
   deriving FromJson
 
 public def allCommands (first : Language.Lean.CommandParsedSnapshot) : Array USize := Id.run do

@@ -241,8 +241,18 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   let marked := mkNode replayKind #[.atom (.synthetic first last) text, value[1]]
   elabMarked (stx.setArg 1 (decl.setArg 3 (value.setArg 1 marked)))
 
+/-- Lean adds the task of a proof first, and then that of its check by the kernel. -/
+private def elabInTurn : Command.CommandElab := fun stx => do
+  let file := (← getEnv).mainModule
+  takeTurn file
+  let before := (← get).snapshotTasks.size
+  elabTheorem stx
+  let tasks := (← get).snapshotTasks
+  if let (some proof, some check) := (tasks[before]?, tasks[before + 1]?) then
+    noteProof file proof.task check.task
+
 initialize
   Term.termElabAttribute.addBuiltin replayKind `Loial.elabReusable elabReusable
-  Command.commandElabAttribute.addBuiltin ``Parser.Command.declaration `Loial.elabTheorem elabTheorem
+  Command.commandElabAttribute.addBuiltin ``Parser.Command.declaration `Loial.elabInTurn elabInTurn
 
 end Loial

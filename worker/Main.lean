@@ -99,9 +99,14 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
     match command, worker? with
     | "load", _ => run do load options (← IO.ofExcept (fromJson? request))
     | "check", some worker =>
-      let (worker, rest) ← prepareCheck worker (← IO.ofExcept (fromJson? request))
+      let request : CheckRequest ← IO.ofExcept (fromJson? request)
+      let endTurns ← match request.threads? with
+        | some threads => beginTurns request.setup.name threads
+        | none => pure (pure ())
+      let (worker, rest) ← prepareCheck worker request
       discard <| IO.asTask do
         let value ← try rest catch problem => pure (json% { "error": $(toString problem) })
+        endTurns
         answer (withId id value)
       return some worker
     | "quick", some worker =>

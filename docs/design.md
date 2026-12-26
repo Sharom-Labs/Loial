@@ -572,6 +572,18 @@ search. They go on as soon as fewer than N are busy. Only busy threads count, so
 held back, it may go on. We don't pause processes, because that would also stop a thread that the
 others need, and we don't check fewer files at once, because that would leave cores idle most of the time.
 
+**Files take turns in the pool.** Lean makes a task of each proof as soon as it has read the statement, and the pool takes
+the oldest first. In a build of our library with `-j 3`, a file with 119 proofs and 350 s of search filled the queue. Two files
+beside it, which hundreds of others import, had 0.7 s and 3.5 s of search and took 126 s and 128 s, and nothing else could
+start. Tasks have priorities, but Lean's own elaborator starts the proofs, and it gives none.
+
+So the thread that reads a file's statements waits before the next declaration while the file has as many tasks as it may:
+one for each thread that the other files being checked leave, and at least one. Proofs that aren't finished count, and so does
+one check by the kernel, since the kernel takes the proofs of a file in their order. If no other file could run beside it, a file
+has no limit. That includes every build of one file, and a change that only its own importers wait for. `loial check` has none,
+either. The limit holds from the request on, and 20 ms longer than the check, because the next file would otherwise find
+the threads taken. A proof that has begun isn't interrupted, so a short file can still wait for the end of one.
+
 We once wrote here that nothing can wait forever. That was wrong, and a build of about 4,000 files hung at its end, with
 every thread waiting. There were two ways to get there:
 

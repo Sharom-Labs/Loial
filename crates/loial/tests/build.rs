@@ -1325,6 +1325,37 @@ fn private_definitions_of_other_files_are_told_apart() {
     assert_eq!((code, names(&answer["unfinished"])), (1, vec!["Small.Uses"]));
 }
 
+/// Lean's pool takes the oldest task first, and a file with many long proofs makes all of its tasks at once.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn short_files_do_not_wait_for_all_proofs_of_a_long_one() {
+    let project = Project::new("turns");
+    for file in ["Base", "Middle", "Leaf", "Old"] {
+        std::fs::remove_file(project.folder.join(format!("Small/{file}.lean"))).unwrap();
+    }
+    let proofs = |name: &str, count: usize, size: usize| -> String {
+        let head = "module\n\npublic section\n\nset_option maxRecDepth 100000\n";
+        let proofs = (0..count).map(|number| {
+            format!(
+                "\ntheorem {name}{number} : ∀ a b : Fin {size}, a.val + b.val + {number} = b.val + a.val + {number} := by\n  \
+                 decide\n"
+            )
+        });
+        std::iter::once(head.to_string()).chain(proofs).collect()
+    };
+    project.write_module("Long", &proofs("long", 30, 35));
+    project.write_module("Short", &proofs("short", 5, 2));
+    assert_eq!(project.loial(&[]).0, 0);
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    let time = |module: &str| {
+        let steps = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        steps.filter(|step| step["module"] == module).find_map(|step| step["milliseconds"].as_u64()).unwrap()
+    };
+    let (long, short) = (time("Small.Long"), time("Small.Short"));
+    eprintln!("{long} ms and {short} ms");
+    assert!(short * 3 < long, "{short} ms beside a file with {long} ms");
+}
+
 /// Private names contain the name of the file, and so do those of theorems that Lean makes there for itself.
 #[test]
 #[ignore = "needs Lean and a built worker"]
