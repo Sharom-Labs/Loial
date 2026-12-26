@@ -232,11 +232,13 @@ private def runSearch : Tactic := fun stx => do
   if let some text := short? then
     let text ← goal.withContext (withEffects before goal uses names text)
     let after ← Tactic.saveState
+    let trees ← getInfoTrees
     initial.restore
     let start ← IO.monoNanosNow
     let result ← runReplacement stx others text remaining
     let needed ← microsecondsSince start
     after.restore
+    modifyInfoState ({ · with trees })
     match result with
     | .ok () =>
       if needed * 10 < microseconds * 8 || microseconds < leastMicrosecondsForProof || remaining != nothingLeft then
