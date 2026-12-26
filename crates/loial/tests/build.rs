@@ -351,6 +351,39 @@ fn files_with_ordinary_initializers_share_a_process() {
     assert_same_as_lake(&project);
 }
 
+/// A worker refuses a file with unknown state only after it has made the state after the imports, which takes seconds with a
+/// large package. So the others that see the same don't try.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn one_refusal_is_enough_for_all_files_with_the_same_state() {
+    let project = Project::new("refusals");
+    let state = "module\n\npublic meta import Lean\n\npublic meta initialize counter : IO.Ref Nat ← IO.mkRef 0\n";
+    let mut settings = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    settings.push_str("[[require]]\nname = \"other\"\npath = \"other\"\n");
+    project.write("lakefile.toml", &settings);
+    std::fs::create_dir_all(project.folder.join("other")).unwrap();
+    project.write("other/lakefile.toml", "name = \"other\"\n[[lean_lib]]\nname = \"Other\"\n");
+    project.write("other/lean-toolchain", &std::fs::read_to_string(project.folder.join("lean-toolchain")).unwrap());
+    project.write("other/Other.lean", state);
+    project.write_module("State", state);
+    for (state, files) in [("Other", ["A1", "A2", "A3"]), ("Small.State", ["B1", "B2", "B3"])] {
+        for file in files {
+            let theorem = file.to_lowercase();
+            project.write_module(file, &format!("module\n\nimport {state}\n\npublic theorem {theorem} : 1 + 1 = 2 := rfl\n"));
+        }
+    }
+    // Files that come later are refused, too.
+    project.write_module("Later", "module\n\nimport Small.A1\nimport Other\n\ntheorem later : 1 + 1 = 2 := a1\n");
+    let output = project.run("lake", &["build", "Other"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json", "-j", "1"]);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success() && answer["checkedByLean"] == 7, "{answer}");
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    assert_eq!(log.matches("\"refused\"").count(), 2, "{log}");
+    assert_same_as_lake(&project);
+}
+
 /// At first, only one file of a new project can be checked. The worker has to plan for those that come after it, too, or it
 /// would be replaced as soon as they are ready.
 #[test]

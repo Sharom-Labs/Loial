@@ -177,6 +177,16 @@ struct Running {
     sent: Instant,
 }
 
+/// State that code can change. Files that see it can't share a process.
+struct UnknownState {
+    /// The module that creates it, if it belongs to the project.
+    own: Option<usize>,
+    /// How the refused file sees it, if it is in a package.
+    is_module: bool,
+    packages: Vec<Import>,
+    reason: String,
+}
+
 struct Build<'request> {
     request: &'request BuildRequest,
     plan: Arc<Plan>,
@@ -198,8 +208,8 @@ struct Build<'request> {
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
-    /// State in packages that nobody has reviewed.
-    unknown_state: HashSet<String>,
+    /// State that nobody has reviewed, from the first file that was refused because of it.
+    unknown_state: Vec<UnknownState>,
     /// Some modules run code when they are imported, and that can't be undone in a process. So each file has a place: the
     /// process that can check it, and its turn there. Later turns have imported more.
     turns: HashMap<usize, (usize, usize)>,
@@ -266,7 +276,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         cache,
         ready: Vec::new(),
         refused: HashSet::new(),
-        unknown_state: HashSet::new(),
+        unknown_state: Vec::new(),
         turns: HashMap::new(),
         for_lean: Vec::new(),
         folder,
@@ -488,9 +498,44 @@ impl Build<'_> {
             self.fail(module, Some(reason), Vec::new());
             return;
         }
-        match self.plan.library(module).lean_arguments() {
-            Ok(_) => self.ready.push(module),
-            Err(argument) => self.leave_to_lean(module, &format!("Lake calls Lean with {argument}")),
+        if let Err(argument) = self.plan.library(module).lean_arguments() {
+            self.leave_to_lean(module, &format!("Lake calls Lean with {argument}"));
+        } else if let Some(reason) = self.unknown_state_reason(module) {
+            self.leave_to_lean(module, &reason);
+        } else {
+            self.ready.push(module);
+        }
+    }
+
+    /// Why a worker would refuse a file, if an earlier refusal shows that. A worker takes seconds to find out by itself.
+    fn unknown_state_reason(&self, module: usize) -> Option<String> {
+        if self.unknown_state.is_empty() {
+            return None;
+        }
+        let (own, packages) = self.visible_imports(module);
+        let is_module = self.plan.modules[module].source.header.is_module;
+        let is_seen = |state: &&UnknownState| match state.own {
+            Some(own_module) => own.contains(&own_module),
+            None => state.is_module == is_module && state.packages.iter().all(|import| packages.contains(import)),
+        };
+        self.unknown_state.iter().find(is_seen).map(|state| state.reason.clone())
+    }
+
+    /// Later files that see the same state go to `lean` at once.
+    fn learn_unknown_state(&mut self, module: usize, details: &Value, reason: &str) {
+        let Some(state) = details["unknownState"].as_str() else { return };
+        if self.unknown_state_reason(module).is_some() {
+            return;
+        }
+        (self.say)(&format!("code can change {state} so lean checks each file that sees it"));
+        let place = details["unknownStateIn"].as_str();
+        let own =
+            (0..self.plan.modules.len()).find(|&number| self.plan.is_own(number) && Some(self.name(number)) == place);
+        let is_module = self.plan.modules[module].source.header.is_module;
+        let packages = self.visible_imports(module).1;
+        self.unknown_state.push(UnknownState { own, is_module, packages, reason: reason.into() });
+        for module in std::mem::take(&mut self.ready) {
+            self.add_ready(module);
         }
     }
 
@@ -794,6 +839,11 @@ impl Build<'_> {
     }
 
     fn package_imports(&self, file: usize) -> Vec<Import> {
+        self.visible_imports(file).1
+    }
+
+    /// The project's modules that a file sees, and what these and the file import from packages.
+    fn visible_imports(&self, file: usize) -> (HashSet<usize>, Vec<Import>) {
         let mut found: Vec<Import> = Vec::new();
         let mut seen = HashMap::new();
         let mut open = vec![(file, true, false)];
@@ -822,7 +872,7 @@ impl Build<'_> {
             }
             open.extend(next.into_iter().rev());
         }
-        found
+        (seen.into_keys().map(|(number, _, _)| number).collect(), found)
     }
 
     /// Checks files of one kind until none is ready, or until the worker has to be replaced.
@@ -893,13 +943,8 @@ impl Build<'_> {
                     is_full = true;
                     continue;
                 }
-                let unknown = details["unknownState"].as_str();
-                if let Some(state) = unknown
-                    && self.unknown_state.insert(state.into())
-                {
-                    (self.say)(&format!("code can change {state} so lean checks each file that sees it"));
-                }
-                if answers == 0 || unknown.is_some() || self.refused.contains(&check.module) {
+                self.learn_unknown_state(check.module, details, reason);
+                if answers == 0 || details["unknownState"].is_string() || self.refused.contains(&check.module) {
                     self.leave_to_lean(check.module, reason);
                 } else {
                     refused.push(check.module);

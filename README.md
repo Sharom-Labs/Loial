@@ -34,7 +34,8 @@ cargo install --locked --git https://github.com/Sharom-Labs/Loial --rev COMMIT l
 ```
 
 The worker has to be compiled with the project's version of Lean. Loial does that by itself the first time that a project
-needs it, and keeps the result in `~/.cache/loial` for all projects and working copies. For now, that is Lean 4.36.0 only.
+needs it, and keeps the result in `~/.cache/loial` for all projects and working copies. For now, that is Lean 4.35.0 and
+4.36.0 only.
 
 Lines for a `justfile`. Each version gets a folder of its own below `~/.cache/loial`, so working copies with different
 versions don't disturb each other, and a repeated setup does nothing:

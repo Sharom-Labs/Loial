@@ -709,8 +709,9 @@ them out, too. And the option for this isn't part of a recording's fingerprint, 
 **One process belongs to one environment.** The paths of `lean`, `lake`, and `git`, and the variables of elan, Lake, Lean, and
 Loial, are part of its name. Otherwise a process that was started with a wrong `PATH` would go on failing after a correction.
 
-**Files that `lean` checks.** A file that sees initializers with unknown state gets a `lean` process of its own. The last lines
-of a build say how many files that were, and why, because it is slow and otherwise easy to miss. To judge an initializer, the
+**Files that `lean` checks.** A file that sees initializers with unknown state gets a `lean` process of its own. A worker
+finds out only after it has made the state after the imports, so after one refusal, Loial gives all files with the same state to
+`lean` without asking. The last lines of a build say how many files that were, and why, because it is slow and otherwise easy to miss. To judge an initializer, the
 worker reads its code in the private part of the compiled file. Lake's setup files don't name that part for packages, and
 `loial experiment` had passed these lists on, so 96 of 100 files went to `lean`. `loial build` finds the parts itself.
 

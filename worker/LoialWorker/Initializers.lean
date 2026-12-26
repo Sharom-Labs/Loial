@@ -160,7 +160,8 @@ one of these:
 - no state at all, but a function that looks like it, for example because it has a reference while it runs
 
 Each has its module, its name as a user sees it, and `printOf` when it was reviewed. With another print, it counts as
-unknown until somebody has looked at it again. Code in a file can still write to it directly, and so can other modules
+unknown until somebody has looked at it again. An entry can be here several times, for
+several versions of its package. Code in a file can still write to it directly, and so can other modules
 of a new version of the package. `findChangedReferences` is there for these.
 -/
 private def reviewed : List (Name × String × String) := [
@@ -172,16 +173,24 @@ private def reviewed : List (Name × String × String) := [
     "Aesop.declaredRuleSetsRef", "9a900d5259e7be9071e41d24f8d943f3"),
   (`Batteries.Linter.UnreachableTactic,
     "Batteries.Linter.UnreachableTactic.ignoreTacticKindsRef", "b0394564037d4f58a1fada960450e81c"),
+  (`Batteries.Linter.UnreachableTactic,
+    "Batteries.Linter.UnreachableTactic.ignoreTacticKindsRef", "28dc5eea2f9aa8f658f2e3b0509098a7"),
   (`Batteries.Tactic.SqueezeScope,
     "Batteries.Tactic.squeezeScopes", "a40e1729d182b246f8a5fad172da8802"),
   (`ImportGraph.Tools.MinImports,
     "ImportGraph.Shake.initFn._@.ImportGraph.Tools.MinImports.86945323._hygCtx._hyg.2", "6eaa7af5e32d74f1ba41412144505ba7"),
   (`LeanSearchClient.LoogleSyntax,
     "LeanSearchClient.loogleCache", "cef16b7943df772198ff6f6c62d9e363"),
+  (`LeanSearchClient.LoogleSyntax,
+    "LeanSearchClient.loogleCache", "61c9b354f05bbedf1ed3fc401bb8e1c7"),
   (`LeanSearchClient.Syntax,
     "LeanSearchClient.leanSearchCache", "9d995de37315484d5e3ae6aae3777339"),
   (`LeanSearchClient.Syntax,
+    "LeanSearchClient.leanSearchCache", "2d16817efa69747f8c7fea7946134429"),
+  (`LeanSearchClient.Syntax,
     "LeanSearchClient.stateSearchCache", "b8395dca2d043ce2157816d36f463f66"),
+  (`LeanSearchClient.Syntax,
+    "LeanSearchClient.stateSearchCache", "76a4a94f2b972008edeae14eaa5a02c5"),
   (`Mathlib.Tactic.Bound.Attribute,
     "Mathlib.Tactic.Bound.initFn._@.Mathlib.Tactic.Bound.Attribute.2543913104._hygCtx._hyg.2", "1ed971f7a40b4829af30096a540b198b"),
   (`Mathlib.Tactic.CategoryTheory.Reassoc,
@@ -214,14 +223,22 @@ private def reviewed : List (Name × String × String) := [
     "Mathlib.Tactic.Linarith.nnrealToRealTransform", "d52671bd9b8c8abb03298428c2032ff3"),
   (`Mathlib.Tactic.Linter.DirectoryDependency,
     "Mathlib.Linter.DirectoryDependency.forbiddenImportDirsCache", "9964f47afd4e294e9151724bb84c3964"),
+  (`Mathlib.Tactic.Linter.DirectoryDependency,
+    "Mathlib.Linter.DirectoryDependency.forbiddenImportDirsCache", "532a542fb22bc15d4e7db68207d73405"),
   (`Mathlib.Tactic.Linter.Header,
     "Mathlib.Linter.inLibraryRootMutex", "d63fd91cb4210736f754acd1d19f1a87"),
+  (`Mathlib.Tactic.Linter.Header,
+    "Mathlib.Linter.inLibraryRootMutex", "9a40f97eae492d8d50b1b92363d43ebe"),
   (`Mathlib.Tactic.Linter.MinImports,
     "Mathlib.Linter.minImportsRef", "db8635be3ab3d63b5dd46110c12f06fb"),
   (`Mathlib.Tactic.Linter.OverlappingInstances,
     "Mathlib.Linter.OverlappingInstances.classProjectionsCache", "796850195ca1461703b2df46bf6d952b"),
   (`Mathlib.Tactic.Linter.UnusedTactic,
     "Mathlib.Linter.UnusedTactic.ignoreTacticKindsRef", "7a5e1894aff4c105e2f40e78fc9faf59"),
+  (`Mathlib.Tactic.Linter.UnusedTactic,
+    "Mathlib.Linter.UnusedTactic.ignoreTacticKindsRef", "7c7bc4118acbf24459dc06ff94b67651"),
+  (`Mathlib.Tactic.Linter.UnusedTacticExtension,
+    "Mathlib.Linter.UnusedTactic.allowedRef", "1e4dc47de990fb4e8d4d14246bc819f0"),
   (`Mathlib.Tactic.Ring.Basic,
     "Mathlib.Tactic.Ring.ringCleanupRef", "d83cb245df90f213bb0be79d2a50d1b3"),
   (`Mathlib.Tactic.Translate.Attributes,
@@ -230,6 +247,8 @@ private def reviewed : List (Name × String × String) := [
     "Mathlib.Tactic.LibraryRewrite.ExtState.default", "6b18b4e608806fd197f4e4811e86e942"),
   (`Mathlib.Tactic.Widget.LibraryRewrite,
     "Mathlib.Tactic.LibraryRewrite.importedRewriteLemmasExt", "cae270c7b4f2d372b1b5fea87cc7455b"),
+  (`Mathlib.Tactic.Widget.LibraryRewrite,
+    "Mathlib.Tactic.LibraryRewrite.importedRewriteLemmasExt", "2993c40c0dbf3b8fb1a2c0d57e34b2cf"),
   (`ProofWidgets.Cancellable,
     "ProofWidgets.runningRequests", "bc91eea7a0f45e120427ed359a399a21")]
 
@@ -437,17 +456,17 @@ public def renewCaches (keys : Array String) : BaseIO Unit := do
 public def areCachesFilled : BaseIO Bool :=
   cachesOfImports.anyM fun (isEmpty, _) => return !(← isEmpty)
 
-/-- Unknown state that a file sees. -/
-public def unknownStateFor? (sees : Name → Bool) : BaseIO (Option String) :=
+/-- Unknown state that a file sees, and the module that creates it. -/
+public def unknownStateFor? (sees : Name → Bool) : BaseIO (Option (Name × String)) :=
   return (← unknownState.get).foldl (init := none) fun found mod states =>
-    if sees mod then found.or (states[0]?.map toString) else found
+    if sees mod then found.or (states[0]?.map fun state => (mod, toString state)) else found
 
 /-- Files that were started in this process, and the unknown state that the last one could see. -/
 private initialize filesHere : IO.Ref (Nat × Option String) ← IO.mkRef (0, none)
 
 /-- Takes the process for a file. Files with unknown state don't share one. The result says why it isn't possible. -/
 public def takeProcess? (sees : Name → Bool) : BaseIO (Option String) := do
-  let unknown ← unknownStateFor? sees
+  let unknown := (← unknownStateFor? sees).map (·.2)
   filesHere.modifyGet fun (count, before) =>
     match before, unknown with
     | some state, _ => (some s!"an earlier file could change {state}", (count, before))

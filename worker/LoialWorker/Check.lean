@@ -268,9 +268,10 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
     | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })
     | .inr made => pure made
   let worker := worker.keep state report
-  if let some name ← unknownStateFor? state.sees then
+  if let some (mod, name) ← unknownStateFor? state.sees then
     let reason := s!"code can change {name}, so it needs a process of its own"
-    return (worker, return json% { "ok": false, "refused": $(reason), "unknownState": $(name) })
+    return (worker, return json% {
+      "ok": false, "refused": $(reason), "unknownState": $(name), "unknownStateIn": $(mod) })
   let env ← state.startFile setup imports
   let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options
