@@ -13,7 +13,7 @@ macro_rules! sources {
     ($($name:literal),* $(,)?) => { [$(($name, include_str!(concat!("../../../worker/", $name)))),*] };
 }
 
-const SOURCES: [(&str, &str); 14] = sources![
+const SOURCES: [(&str, &str); 15] = sources![
     "LoialWorker/Check.lean",
     "LoialWorker/Facts.lean",
     "LoialWorker/Fingerprint.lean",
@@ -25,6 +25,7 @@ const SOURCES: [(&str, &str); 14] = sources![
     "LoialWorker/Recording.lean",
     "LoialWorker/Replay.lean",
     "LoialWorker/ShortForm.lean",
+    "LoialWorker/Versions.lean",
     "Main.lean",
     "lake-manifest.json",
     "lakefile.toml",

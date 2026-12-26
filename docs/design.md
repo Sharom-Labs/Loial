@@ -181,7 +181,9 @@ For our 3,617 files, with modules added to the best state that has nothing the f
   statements or proofs. Each entry has a fingerprint of the declaration, of the functions that its initializer runs, and of
   everything in its module that uses it. So after an update of a package, only entries whose code is different count as
   unknown, and Loial names them. A new use in another module of the package isn't part of the fingerprint, because finding
-  it would mean reading every term of the package. For plain references there is a second check: the worker compares them
+  it would mean reading every term of the package. The fingerprint is taken from the compiled modules themselves, with their
+  private parts. It once used what the checked file sees, and then files without `module`, which see private helpers of all
+  modules, had other fingerprints than the list. For plain references there is a second check: the worker compares them
   with their first values, and stops sharing the process if one has changed.
 - Facts that Lean derives on demand, such as `foo.eq_1`, are kept in a reference inside the environment
   (`realizeMapRef`, `Environment.lean:542`) that all files from one state would share. The worker gives every file a
@@ -243,6 +245,10 @@ What this rests on, and what we do about it:
   own, with the same size in `LEAN_STACK_SIZE_KB`. In a test with a deep recursion, both failed at the same depth for each
   size. Besides `-D` and `--tstack`, no argument is known to the worker. `loial check` refuses files with others, and
   `loial build` leaves them to `lean`.
+- *The worker is compiled with the project's version of Lean.* Its sources are the same for all versions. What differs in
+  Lean's functions is in `LoialWorker/Versions.lean`, where `from_lean 36 then a else b` chooses when the worker is compiled.
+  Between 4.35 and 4.36 that is three functions. Whether another version really gives the same files as `lean` has to be
+  shown by the tests, with a worker for that version.
 - *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
   result, and are read again. Files that other elaborators open are invisible to both.
 - *Something may be hidden by the text itself.* If a text has `include_str`, or could have switched off the warning for

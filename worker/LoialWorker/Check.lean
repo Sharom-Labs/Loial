@@ -3,6 +3,7 @@ module
 public import Lean.Elab.Frontend
 import all Lean.Elab.Frontend
 public import LoialWorker.Imports
+import LoialWorker.Versions
 public import LoialWorker.Recording
 public import LoialWorker.Replay
 public import LoialWorker.ShortForm
@@ -350,9 +351,7 @@ where
   let axioms := (additionalAxioms final.env).map fun (name, axioms) => (name.toString, axioms.map toString)
   let answer := answer.mergeObj (json% { "axioms": $(axioms) })
   let mut env := final.env
-  let logTasks := Language.Lean.foldCmdSnaps? snapshot #[]
-    (· ++ ·.elabSnap.resultSnap.get.codeQualityEntryTasks) |>.getD #[]
-  for task in logTasks do
+  for task in lateLintEntries snapshot final do
     env := Linter.codeQualityLogExt.modifyState env (· ++ task.get)
   let finalOptions := final.scopes[0]!.opts
   -- `lean` forgets the syntax of a command when it is done, so it stores no positions for these messages.

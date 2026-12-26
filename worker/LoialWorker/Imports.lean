@@ -5,6 +5,7 @@ public import Lean.Data.Json
 import Std.Data.HashMap.AdditionalOperations
 public import LoialWorker.Initializers
 public import LoialWorker.Fingerprint
+import LoialWorker.Versions
 import all LoialWorker.Initializers
 import all Lean.Environment
 import all Lean.ScopedEnvExtension
@@ -593,8 +594,7 @@ private unsafe def importExtensions (env : Environment) (options : Options) (pri
       let made ← importScoped extension initializedPrint (unsafeCast (prints.zip state.importedEntries)) context
       pure (unsafeCast made)
     | none => description.addImportedFn state.importedEntries context
-  let mut env := description.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
-    { state with state := newState }
+  let mut env := startExtension description.toEnvExtension env { state with state := newState }
   noteStep description.name.toString (isExtension := true)
   if description.name == regularInitAttr.ext.name then
     runInitAttrs env options
@@ -696,7 +696,6 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   finish "constants"
   -- Modules of other files can have registered extensions since the state was made.
   let extensions ← EnvExtension.ensureExtensionsArraySize base.extensions
-  let extGens ← EnvExtension.ensureGensArraySize base.extGens
   let (extensions, changed) ← addEntries extensions modules.size newData
   -- Extensions that weren't there when the state was made know nothing of its modules.
   let isLate (extension : PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) :=
@@ -708,10 +707,10 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
       extensions := extension.toEnvExtension.modifyStateImpl extensions fun s => { s with importedEntries := entries }
   finish "entries"
   let irBaseExts ← addIREntries (← EnvExtension.ensureExtensionsArraySize base.irBaseExts) modules.size code
-  let privateBase : Kernel.Environment := { base with
+  let privateBase ← withCounters base { base with
     const2ModIdx := numbers
     constants := .fromHashMap privateConstants false
-    extensions, irBaseExts, extGens
+    extensions, irBaseExts
     header := {
       trustLevel := settings.trustLevel, imports, isModule := settings.isModule
       modules := modules.map (·.toEffectiveImport)
@@ -757,7 +756,7 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
         let entries := if isByNumber then old.importedEntries else sorted.map (old.importedEntries[·]!)
         let made ← extension.addImportedFn entries context
         pure <| if extension.name == indirectModUseExt.name then unsafeCast (sortIndirectUses places (unsafeCast made)) else made
-    env := extension.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env { old with state := newState }
+    env := startExtension extension.toEnvExtension env { old with state := newState }
     finish extension.name.toString (isExtension := !continues)
   -- Attributes can have been registered since the state was made, too.
   env ← updateEnvAttributes env
@@ -1143,7 +1142,7 @@ private unsafe def withFreshStates (env : Environment) : IO Environment := do
   let mut env := env
   for extension in ← EnvExtension.envExtensionsRef.get do
     if !isPersistent.contains extension.idx then
-      env := extension.setState (asyncMode := .sync) (log := .unlogged) env (← extension.mkInitial)
+      env := startExtension extension env (← extension.mkInitial)
   return env
 
 /--
