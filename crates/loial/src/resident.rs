@@ -393,6 +393,10 @@ impl Asker for Connection<'_> {
         }
         self.is_gone().then(|| "nobody waits for the answer".into())
     }
+
+    fn is_ending(&self) -> bool {
+        self.shared.stopping.load(Ordering::SeqCst)
+    }
 }
 
 fn answer(shared: &Shared, stream: UnixStream) {

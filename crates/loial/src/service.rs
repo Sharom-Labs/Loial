@@ -125,6 +125,8 @@ pub trait Asker {
     fn say(&mut self, line: &str);
     /// A reason to stop, for example because the same file was asked for again.
     fn stop_reason(&mut self) -> Option<String>;
+    /// Whether nothing else will be asked after this.
+    fn is_ending(&self) -> bool;
 }
 
 struct Running {
@@ -761,6 +763,7 @@ impl Service {
         let mut allowed = LOAD_LIMIT + check.request.limit;
         let mut stopping: Option<(Instant, String)> = None;
         let mut last_look = Instant::now();
+        let mut has_loaded = false;
         loop {
             match worker.next_event(LOOK_INTERVAL)? {
                 Some(Event::Answer(answer)) => {
@@ -771,6 +774,7 @@ impl Service {
                     };
                 }
                 Some(Event::Command(command)) => {
+                    has_loaded = true;
                     last_sign = Instant::now();
                     allowed = check.request.limit + STOP_LIMIT;
                     if stopping.is_none() {
@@ -780,7 +784,10 @@ impl Service {
                 Some(Event::Printed(_) | Event::Ready) | None => {}
             }
             if let Some((since, reason)) = &stopping {
-                if since.elapsed() > STOP_LIMIT {
+                // As long as the worker loads the imports, it can't stop. The next request needs them, too, and with a new
+                // worker it would wait for all of it again.
+                let is_loading = !has_loaded && !check.asker.is_ending();
+                if since.elapsed() > if is_loading { LOAD_LIMIT } else { STOP_LIMIT } {
                     return Err(reason.clone());
                 }
                 continue;

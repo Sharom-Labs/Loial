@@ -349,6 +349,21 @@ fn an_unfinished_check_is_no_result() {
     project.expect(&[LEAF_FILE], 0, &[]);
 }
 
+/// The command is killed, for example by whoever started it with a time limit.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_check_that_nobody_waits_for_ends() {
+    let project = Project::new("abandoned");
+    project.write_module("Leaf", &LEAF.replace("theorem last", ENDLESS));
+    let mut child = project.loial(&["check", "--limit", "300", LEAF_FILE]).stdout(Stdio::null()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let start = Instant::now();
+    project.expect(&["Small/Other.lean"], 0, &[]);
+    assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+}
+
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_changed_meaning_isnt_taken_from_memory() {

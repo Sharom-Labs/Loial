@@ -579,6 +579,8 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
   verdict rests on it.
 - **One version per folder.** A process of a new version asks those of other versions to end after their current
   requests.
+- **A check that nobody waits for is stopped**, because the command was ended or the same file was asked for again. While the
+  worker loads imports, it can't stop. It is left to finish them, because the next request needs them as well.
 - **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
   checked". Lean gives no message for a command that is stopped, so nothing of a stopped check is used.
 - `sorry` and additional axioms are never passed, wherever they are among the imports.
