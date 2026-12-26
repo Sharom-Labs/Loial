@@ -244,7 +244,7 @@ struct Build<'request> {
 
 /// The last parts of the names of a file's theorems. It doesn't matter if some of them aren't names, because a recording is
 /// only used for the same goal and text.
-fn theorem_names(text: &str) -> HashSet<String> {
+pub fn theorem_names(text: &str) -> HashSet<String> {
     let mut words = text.split_whitespace();
     let mut names = HashSet::new();
     while let Some(word) = words.next() {
@@ -257,8 +257,13 @@ fn theorem_names(text: &str) -> HashSet<String> {
     names
 }
 
+/// The part of a theorem's name that a move to another namespace leaves as it is.
+pub fn last_part(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or_default().to_string()
+}
+
 /// All files with recordings in a folder and below it, also those of files that are gone.
-fn find_recordings(folder: &Path, files: &mut Vec<PathBuf>) {
+pub fn find_recordings(folder: &Path, files: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -1179,7 +1184,6 @@ impl Build<'_> {
             return Ok(());
         }
         let start = Instant::now();
-        let last_part = |name: &str| name.rsplit('.').next().unwrap_or_default().to_string();
         let mut files = Vec::new();
         find_recordings(&recordings_folder(&self.request.root), &mut files);
         files.sort();

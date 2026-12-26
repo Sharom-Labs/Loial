@@ -4,19 +4,23 @@
 //! it was made from the same text, with the same options, and with imports that show the same. See `versions`.
 
 use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
+use crate::build::{find_recordings, last_part, recordings_folder, theorem_names};
+use crate::experiment::recording_to_json;
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
+use crate::module_graph::relative_module_path;
 use crate::notes::read_notes;
 use crate::plan::{Plan, Plans, in_parallel};
-use crate::project::{Cache, stamp};
+use crate::project::{Cache, Stamp, stamp};
+use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::usage::Usage;
 use crate::versions::{Made, Seen, Version};
 use crate::worker::{Event, Worker};
 use crate::workspace::Workspace;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -77,6 +81,8 @@ pub struct Report {
     pub removed: Vec<String>,
     /// Theorems of the file and of its imports whose proofs were reused, so that their text wasn't run.
     pub untested: u64,
+    /// Their names, with those of the file itself first.
+    pub untested_names: Vec<String>,
     pub importers_checked: u64,
     pub importers_failed: Vec<String>,
     /// Files that import this one, directly or not, and that see a change. They weren't checked.
@@ -100,6 +106,7 @@ impl Report {
             added: Vec::new(),
             removed: Vec::new(),
             untested: 0,
+            untested_names: Vec::new(),
             importers_checked: 0,
             importers_failed: Vec::new(),
             importers_open: 0,
@@ -152,8 +159,56 @@ pub struct Service {
     findings: Option<KnownFindings>,
     /// Modules with compiled files in which proofs were replayed. This is read only if a check depends on it.
     replayed: BTreeSet<String>,
+    recordings: RecordingIndex,
+    /// Files whose last version the worker still has, with what they saw. The newest is the last.
+    kept_by_worker: Vec<(String, String)>,
     /// What the current check has spent its time on, for the log.
     laps: Laps,
+}
+
+/// As in the worker.
+const OPEN_FILES: usize = 4;
+
+/// Which file has recordings of which theorems. Files that are still the same aren't read again.
+#[derive(Default)]
+struct RecordingIndex {
+    theorems: HashMap<PathBuf, (Option<Stamp>, HashSet<String>)>,
+}
+
+impl RecordingIndex {
+    /// The recordings of a file: its own ones, and for theorems without any those of theorems with the same names.
+    fn find(&mut self, root: &Path, module: &str, text: &str) -> Vec<Recording> {
+        let folder = recordings_folder(root);
+        let read = |path: &Path| {
+            let file = RecordingFile::read(path).ok().filter(|file| file.fingerprints == FINGERPRINTS);
+            file.map(|file| file.recordings).unwrap_or_default()
+        };
+        let own = folder.join(relative_module_path(module, "cbor"));
+        let mut found = read(&own);
+        let mut names = theorem_names(text);
+        for recording in &found {
+            names.remove(&last_part(&recording.declaration));
+        }
+        if names.is_empty() {
+            return found;
+        }
+        let mut files = Vec::new();
+        find_recordings(&folder, &mut files);
+        files.sort();
+        for path in files.iter().filter(|path| **path != own) {
+            let now = stamp(path);
+            if self.theorems.get(path).is_none_or(|(known, _)| *known != now) {
+                let declarations = RecordingFile::declarations(path).unwrap_or_default();
+                self.theorems.insert(path.clone(), (now, declarations.iter().map(|name| last_part(name)).collect()));
+            }
+            if !self.theorems[path].1.is_disjoint(&names) {
+                found.extend(read(path).into_iter().filter(|one| names.contains(&last_part(&one.declaration))));
+            }
+        }
+        let mut seen = HashSet::new();
+        found.retain(|recording| seen.insert((recording.goal, recording.tactic)));
+        found
+    }
 }
 
 /// The parts of a check, one after the other, in milliseconds.
@@ -233,6 +288,8 @@ impl Service {
             count: 0,
             findings: None,
             replayed: BTreeSet::new(),
+            recordings: RecordingIndex::default(),
+            kept_by_worker: Vec::new(),
             laps: Laps::default(),
         }
     }
@@ -242,6 +299,7 @@ impl Service {
     }
 
     pub fn stop_worker(&mut self) {
+        self.kept_by_worker.clear();
         if let Some(running) = self.running.take() {
             running.worker.stop();
         }
@@ -391,11 +449,14 @@ impl Service {
             check.report.removed = texts_in(&answer["removed"]);
         }
         check.seen.set(target, Version::Made(Box::new(made.clone())), made.interface.clone());
-        let untested = check.seen.versions.iter().flatten().map(|version| match version {
-            Version::Made(made) => made.untested.len() as u64,
-            Version::Compiled { .. } => 0,
+        let others = check.seen.versions.iter().enumerate().filter(|&(number, _)| number != target);
+        let versions = std::iter::once(&check.seen.versions[target]).chain(others.map(|(_, version)| version));
+        let names = versions.flatten().filter_map(|version| match version {
+            Version::Made(made) => Some(made.untested.iter().cloned()),
+            Version::Compiled { .. } => None,
         });
-        check.report.untested = untested.sum();
+        check.report.untested_names = names.flatten().collect();
+        check.report.untested = check.report.untested_names.len() as u64;
         // In every answer, also if nothing is checked anew.
         self.look_for_axioms(check, target)?;
         self.laps.end("axioms");
@@ -698,6 +759,7 @@ impl Service {
             "changed": changed,
             "fresh": check.is_fresh(),
             "distrusted": [],
+            "recordings": [], "origins": [], "packageOrigins": [],
             "limitMilliseconds": check.request.limit.as_millis() as u64,
             "key": key,
             "olean": folder.join("M.olean"),
@@ -705,10 +767,40 @@ impl Service {
         self.laps.end("texts");
         self.start_worker(check, module)?;
         self.laps.end("worker");
+        // What decides whether the worker can go on from its last version of the file.
+        let seen =
+            json!([source.header.is_module, format!("{:?}", source.header.imports), quick["sources"]]).to_string();
+        let is_kept = self.kept_by_worker.iter().any(|(known, saw)| *known == name && *saw == seen);
+        if compiled.is_none() && !is_kept && !check.is_fresh() {
+            let recordings = self.recordings.find(&self.root, &name, &text);
+            if !recordings.is_empty() {
+                quick["recordings"] = recordings.iter().map(recording_to_json).collect();
+                let key = |import: usize| {
+                    Some(json!([check.seen.module(import).name, check.seen.versions[import].as_ref()?.key()]))
+                };
+                quick["origins"] = check.seen.local_imports(module).into_iter().filter_map(key).collect();
+                let origin = |number: usize| {
+                    let record = check.seen.plan.record(number, None, &self.cache)?;
+                    Some(json!([check.seen.module(number).name, format!("{:016x}", record.inputs)]))
+                };
+                let packages =
+                    check.seen.plan.closure(module).into_iter().filter(|&number| !check.seen.plan.is_own(number));
+                quick["packageOrigins"] = packages.filter_map(origin).collect();
+            }
+            self.laps.end("recordings");
+        }
         let before = check.report.clone();
         let mut answer = self.exchange(check, module, &quick, is_target)?;
         self.laps.end("check");
-        let details = ["stateMilliseconds", "checkedMilliseconds", "totalMilliseconds", "steps", "refused"];
+        let details = [
+            "stateMilliseconds",
+            "checkedMilliseconds",
+            "totalMilliseconds",
+            "steps",
+            "refused",
+            "replayed",
+            "reasons",
+        ];
         self.laps.parts.push(details.iter().map(|name| (name.to_string(), answer[name].clone())).collect());
         if answer["refused"].is_string() {
             // Another file has left something in the process that this one could notice.
@@ -720,6 +812,7 @@ impl Service {
             // The kernel has rejected earlier proofs. That says nothing about the text.
             *check.report = before;
             quick["distrusted"] = answer["misfits"].clone();
+            quick["recordings"] = json!([]);
             answer = self.exchange(check, module, &quick, is_target)?;
         }
         if let Some(reason) = answer["refused"].as_str() {
@@ -733,6 +826,11 @@ impl Service {
             let reason = check.report.reason.take().unwrap_or_else(|| "a command has no result".into());
             return Err(Problem::Stopped(format!("{reason} within {limit} s (--limit SECONDS allows more)")));
         }
+        self.kept_by_worker.retain(|(known, _)| *known != name);
+        if self.kept_by_worker.len() >= OPEN_FILES {
+            self.kept_by_worker.remove(0);
+        }
+        self.kept_by_worker.push((name.clone(), seen));
         if let Some(helper) = answer["helperName"].as_str()
             && self.lacks_helpers(check, &answer)
         {

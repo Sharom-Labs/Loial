@@ -48,6 +48,7 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         "added": report.added,
         "removed": report.removed,
         "untested": report.untested,
+        "untested_names": report.untested_names,
         "importers": {
             "checked": report.importers_checked,
             "failed": report.importers_failed,
@@ -115,7 +116,10 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
             parts.push(format!("{} reused, {} anew", number(&report["reused"]), number(&report["anew"])));
             if number(&report["untested"]) > 0 {
                 let proofs = plural(number(&report["untested"]), "proof");
-                parts.push(format!("{proofs} from earlier versions, checked by the kernel (--fresh runs their texts)"));
+                let names = short_list(&report["untested_names"], style);
+                parts.push(format!(
+                    "{proofs} from earlier versions, checked by the kernel and not run (--fresh runs them): {names}"
+                ));
             }
         }
         (_, 0) => {}

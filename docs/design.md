@@ -402,11 +402,28 @@ proofs. `loial check` takes the proof of a theorem from there if the theorem's t
 same, and if everything that the text or the proof names still says the same. Names and kinds of variables count here, too,
 which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is wrong,
 although the old proof still fits. The text of the proof isn't run then. The kernel checks the
-proof in today's surroundings, and the answer says how many proofs were taken over in this way, in the file and in what it
+proof in today's surroundings, and the answer names the theorems whose proofs were taken over in this way, in the file and in what it
 imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. Helpers that the text would have
 made, such as `f.congr_simp`, can be missing then. Lean makes them in the file that names them, and `loial build` always
 makes them again. This
 needs no files of its own, and works for the first check.
+
+A file that has never been built has no last version, and such a file, for example one part of a file that was split, is where
+people begin to edit. For its first check, `loial check` takes recordings of builds: those of the file, and for theorems without
+any those of theorems with the same last part of their names, as `loial build` does. It writes none. They are used only until
+the worker has a version of the file, and again if the file's imports change, because nothing can be kept then. This differs from a
+build:
+
+- Only a theorem whose name has recordings gets Loial's marks, and only blocks with a match are replayed. Short forms of
+  single searches aren't used. Lean runs
+  everything else as if Loial weren't there, so it can go on in the middle of a proof after the next edit. A theorem that was replayed
+  runs from its start when it is edited for the first time.
+- If a theorem with a replayed block has an error, the file is checked once more without recordings. So an error message is always
+  one that Lean gives for the text.
+- The driver finds the recordings by the last part of the theorems' names, and keeps in memory which file has which names. The
+  first look at 742 files took 1.1 s and 3.1 s on a busy machine. Later ones only look which files have changed.
+- Every theorem with a replayed block counts as one whose text wasn't run, and the answer names it. A proof that Lean would no
+  longer find can pass here, as in a build. `--fresh` runs all texts.
 
 A replayed block has no info trees and gives no warnings from inside, so `.ilean` data and linter messages are
 incomplete. Builds that need them, such as releases, run without replay.

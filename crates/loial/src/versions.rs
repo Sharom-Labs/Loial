@@ -53,6 +53,13 @@ impl Version {
         Version::Compiled { key, paths, parts }
     }
 
+    pub fn key(&self) -> &str {
+        match self {
+            Version::Compiled { key, .. } => key,
+            Version::Made(made) => &made.key,
+        }
+    }
+
     /// For the worker.
     pub fn to_json(&self) -> Value {
         let (key, paths) = match self {

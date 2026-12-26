@@ -87,6 +87,12 @@ public structure Costs where
   public replayedMicroseconds : Nat := 0
   deriving ToJson
 
+/-- The part of a name after the last dot. Names in texts and those in a namespace have this in common. -/
+public def lastPart (name : Name) : String :=
+  match privateToUserName name with
+  | .str _ last => last
+  | _ => ""
+
 public structure Session where
   /-- The recordings from the request, by goal and tactic, with their numbers. -/
   private known : Std.HashMap (String × String) (List (Nat × Recording))
@@ -104,6 +110,8 @@ public structure Session where
   public declared : Std.HashMap Nat Declared := {}
   /-- What is above a command, by its start. -/
   private above : Std.HashMap Nat Above := {}
+  /-- For a check that only replays: the last parts of the names of theorems that have recordings. Nothing is recorded. -/
+  private replaysOnly? : Option (Std.HashSet String) := none
 
 public def Session.new (text : String) (importedSyntax : ImportedSyntax) (recordings : Array Recording) : Session :=
   let known := (recordings.mapIdx fun number recording => (number, recording)).foldr (init := {})
@@ -127,6 +135,16 @@ public def noteDeclaration (file : Name) (stx : Syntax) : BaseIO Unit :=
       | none => all
     | none => all
 
+/-- For a file that somebody edits: blocks with a recording are replayed, and Lean runs all others as if Loial wasn't there. -/
+public def startReplays (file : Name) (text : String) (importedSyntax : ImportedSyntax) (recordings : Array Recording) :
+    BaseIO Unit :=
+  let names := recordings.foldl (init := {}) fun names recording => names.insert (lastPart recording.declaration.toName)
+  sessions.modify (·.insert file { Session.new text importedSyntax recordings with replaysOnly? := some names })
+
+/-- Whether a theorem can have blocks to replay in a check that only does that. -/
+public def canReplay (file name : Name) : BaseIO Bool :=
+  return ((← sessions.get).find? file >>= (·.replaysOnly?)).any (·.contains (lastPart name))
+
 public def endSession (file : Name) : BaseIO Session :=
   sessions.modifyGet fun all => ((all.find? file).getD (Session.new "" {} #[]), all.erase file)
 
@@ -141,7 +159,10 @@ public def Session.recordingOf? (session : Session) (block : Block) : Option Rec
 
 /-- Whether blocks of this file are recorded and replayed. -/
 public def isRecording (file : Name) : BaseIO Bool :=
-  return (← sessions.get).contains file
+  return ((← sessions.get).find? file).any (·.replaysOnly?.isNone)
+
+/-- Theorems of which at least a part of the proof was reused in the current check of a file that somebody edits. -/
+public initialize reusedProofs : IO.Ref (Array Name) ← IO.mkRef #[]
 
 private def changeSession (change : Session → Session) : TacticM Unit := do
   let file := (← getEnv).mainModule
@@ -711,6 +732,9 @@ private def runBlock : Tactic := fun stx => do
     throwUnsupportedSyntax
   let [goal] ← getGoals | throwUnsupportedSyntax
   let options ← getOptions
+  let replaysOnly := current.replaysOnly?.isSome
+  if replaysOnly && !options.contains insideTheorem then
+    throwUnsupportedSyntax
   if !isInProof stx options || debug.skipKernelTC.get options then
     countReason "not recordable: not in the proof of a plain theorem that the kernel checks"
     throwUnsupportedSyntax
@@ -739,9 +763,14 @@ private def runBlock : Tactic := fun stx => do
       setGoals []
       let microseconds := ((← IO.monoNanosNow) - start) / 1000
       changeSession fun s => { s with replayMicroseconds := s.replayMicroseconds + microseconds }
+      if replaysOnly then
+        if let some name ← Term.getDeclName? then
+          reusedProofs.modify (·.push name)
       return
     | .error reason => countReason reason
   IO.setNumHeartbeats heartbeats
+  if replaysOnly then
+    throwUnsupportedSyntax
   let start ← IO.monoNanosNow
   let messages := (← Core.getMessageLog).toArray.size
   let traces := (← getTraceState).traces.size

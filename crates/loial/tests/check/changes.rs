@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Lake {
+pub enum Lake {
     /// Lake comes to the same result.
     Agrees,
     /// Lake accepts `sorry` and new axioms.
@@ -18,14 +18,14 @@ use Lake::{Accepts, Agrees, RejectsText};
 
 const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
 
-struct Twins {
+pub struct Twins {
     /// One for Loial, and one for Lake.
-    folders: [PathBuf; 2],
+    pub folders: [PathBuf; 2],
     settings: PathBuf,
 }
 
 impl Twins {
-    fn new(name: &str, files: &[(&str, &str)]) -> Twins {
+    pub fn new(name: &str, files: &[(&str, &str)]) -> Twins {
         let folder = std::env::temp_dir().join(format!("loial-changes-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
@@ -39,7 +39,7 @@ impl Twins {
         twins
     }
 
-    fn edit(&self, files: &[(&str, &str)]) {
+    pub fn edit(&self, files: &[(&str, &str)]) {
         for (name, text) in files {
             let name = if name.contains(['.', '-']) { name.to_string() } else { format!("P/{name}.lean") };
             for folder in &self.folders {
@@ -48,6 +48,14 @@ impl Twins {
                 std::fs::write(path, text).unwrap();
             }
         }
+    }
+
+    /// Builds with Loial, so that there are recordings.
+    pub fn record(&self) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
+        command.args(["build", "-j", "2"]).current_dir(&self.folders[0]).env("LOIAL_SETTINGS", &self.settings);
+        let (code, output) = read(command.env_remove("LOIAL_JOBS").output().unwrap());
+        assert_eq!(code, 0, "{output}");
     }
 
     fn lake(&self, folder: &Path, target: &str) -> bool {
@@ -61,14 +69,14 @@ impl Twins {
         assert!(self.lake(&self.folders[0], target), "{target}");
     }
 
-    fn check(&self, arguments: &[&str]) -> (i32, String) {
+    pub fn check(&self, arguments: &[&str]) -> (i32, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.arg("check").args(arguments).args(["-j", "2"]).current_dir(&self.folders[0]);
         command.env("LOIAL_SETTINGS", &self.settings).env_remove("LOIAL_JOBS");
         read(command.output().unwrap())
     }
 
-    fn expect(&self, file: &str, options: &[&str], code: i32, lake: Lake) -> String {
+    pub fn expect(&self, file: &str, options: &[&str], code: i32, lake: Lake) -> String {
         let path = format!("P/{file}.lean");
         let (found, output) = self.check(&[options, &[&path]].concat());
         assert_eq!(found, code, "{file} {options:?}\n{output}");

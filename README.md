@@ -124,8 +124,8 @@ works, after one of these changes:
 - A declaration that the text names has another attribute. Loial notices `reducible` and the like, and `elab_as_elim`.
 - The text uses a macro, and something that the macro's result names has changed. Loial notices a change of the macro itself.
 
-The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions, with the
-same limits.
+The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions and of
+builds, with the same limits, and names them.
 
 Proofs that move to a new file are replayed if their theorems keep their names.
 

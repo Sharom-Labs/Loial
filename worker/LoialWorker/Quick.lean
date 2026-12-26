@@ -3,6 +3,7 @@ module
 public import LoialWorker.Check
 import all LoialWorker.Check
 import LoialWorker.Facts
+import LoialWorker.Recording
 import LoialWorker.Replay
 import all Lean.Environment
 import all Lean.CompactedRegion
@@ -42,6 +43,11 @@ public structure QuickRequest where
   public fresh : Bool
   /-- Theorems whose earlier proofs don't fit anymore. -/
   public distrusted : Array String
+  /-- Proofs from builds, for a file that has no earlier version. -/
+  public recordings : Array Recording
+  /-- For these, hashes of what the modules of the project and of packages were made from. -/
+  public origins : Array (String × String)
+  public packageOrigins : Array (String × String)
   /-- For each command. -/
   public limitMilliseconds : Nat
   /-- The key that the result gets, and where its `.olean` file is written. -/
@@ -229,7 +235,9 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let options ← request.arguments.foldlM addOption worker.settings.options
   let options := options.mergeBy (fun _ _ fromProject => fromProject) request.options.toOptions
   let settings := { worker.settings with options, isModule := HeaderSyntax.isModule header }
-  let made ← (makeState settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
+  worker.modules.addOrigins (areOwn := true) request.origins
+  worker.modules.addOrigins (areOwn := false) request.packageOrigins
+  let made ← (makeState (wantsSyntax := !request.recordings.isEmpty) settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
   let (state, report) ← match made with
     | .ok (.inr made) => pure made
     | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
@@ -270,12 +278,16 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let good := last.bind (·.goodProofs) <|> compiledProofs
   reusedProofs.set #[]
   earlierVersions.set <| ((last.map (·.proofs)).toArray ++ good.toArray).map (·.without request.distrusted)
+  let replays := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
+  if replays then
+    startReplays name request.text report.importedSyntax request.recordings
   discard <| takeFilesRead name
   let commands ← Language.Lean.processCommands input startParser startState (continued.map fun file =>
     (file.input, file.commands))
   let commands := commands.get
   let old := continued.elim {} fun file => Std.HashSet.ofArray (allCommands file.commands)
   let outcome ← reportCommands input commands old (continued.elim #[] (·.untested)) start request.limitMilliseconds
+  let session ← endSession name
   let filesRead := (continued.elim #[] (·.filesRead)) ++ (← takeFilesRead name)
   let result := json% {
     "leanVersion": $(Lean.versionString),
@@ -285,7 +297,9 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "stateMilliseconds": $(stateMilliseconds),
     "steps": $(report.steps),
     "checkedMilliseconds": $(← since start),
-    "filesRead": $(filesReadToJson filesRead)
+    "filesRead": $(filesReadToJson filesRead),
+    "replayed": $(session.blocks.size),
+    "reasons": $(Json.mkObj <| session.reasons.toList.map fun (reason, count) => (reason, toJson count))
   }
   let .finished finished := outcome
     -- The last finished check stays the one to continue from.

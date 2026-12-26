@@ -37,11 +37,6 @@ private abbrev Ranges := NameMap DeclarationRanges
 private def wordsOf (text : String) : Std.HashSet String :=
   .ofList <| (text.splitToList fun c => !(isIdRest c))
 
-private def lastPart (name : Name) : String :=
-  match privateToUserName name with
-  | .str _ last => last
-  | _ => ""
-
 /-- An earlier version of the current file, with the text that it was made from. -/
 public structure Earlier where
   private constants : Std.HashMap Name ConstantInfo
@@ -99,9 +94,6 @@ public def Earlier.ofEnvironment (text : String) (env : Environment) (withMessag
 
 /-- Versions of the current file, with the best one first. -/
 public initialize earlierVersions : IO.Ref (Array Earlier) ← IO.mkRef #[]
-
-/-- Theorems whose proofs were reused in the current check. -/
-public initialize reusedProofs : IO.Ref (Array Name) ← IO.mkRef #[]
 
 private def replayKind : Name := `Loial.reusableProof
 
@@ -231,6 +223,8 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   unless value[2].getArgs.all (·.isNone) && value[3].isNone do
     return ← passOn stx
   if ← isRecording (← getEnv).mainModule then
+    return ← elabMarked stx
+  if ← canReplay (← getEnv).mainModule decl[1][0].getId then
     return ← elabMarked stx
   let some first := decl[1].getPos? | throwUnsupportedSyntax
   let some last := stx.getTailPos? | throwUnsupportedSyntax

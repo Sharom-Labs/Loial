@@ -162,6 +162,8 @@ private def runSearch : Tactic := fun stx => do
       || tactic.simp.trace.get options then
     throwUnsupportedSyntax
   let some current := (← sessions.get).find? (← getEnv).mainModule | throwUnsupportedSyntax
+  if current.replaysOnly?.isSome then
+    throwUnsupportedSyntax
   let goal :: others ← getUnsolvedGoals | throwUnsupportedSyntax
   let begin_ ← IO.monoNanosNow
   let (statement, locals, names) ← match ← goal.withContext (closedStatement goal) with
