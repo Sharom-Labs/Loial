@@ -185,6 +185,23 @@ fn wait(mut child: Child) -> (i32, String) {
 
 const LEAF_FILE: &str = "Small/Leaf.lean";
 
+/// What Lake says about the project depends on its variables, so there is one answer for each environment.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn lake_is_asked_once_for_each_environment() {
+    let project = Project::new("asked");
+    let is_asked = |cache: &str| {
+        let output = project.loial(&["check", LEAF_FILE]).env("LAKE_ARTIFACT_CACHE", cache).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap().contains("asking Lake about the project")
+    };
+    assert_eq!([is_asked("false"), is_asked("true")], [true, true]);
+    assert_eq!([is_asked("false"), is_asked("true"), is_asked("false")], [false, false, false]);
+    let text = std::fs::read_to_string(project.path("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &format!("{text}\n# changed\n"));
+    assert_eq!([is_asked("false"), is_asked("true"), is_asked("false")], [true, true, false]);
+}
+
 /// Lean declares helpers for a proof, and refuses to declare their names again. This also holds if the proof is reused.
 #[test]
 #[ignore = "needs Lean and a built worker"]

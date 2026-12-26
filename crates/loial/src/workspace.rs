@@ -195,15 +195,19 @@ impl Workspace {
         let key = key_of(root, packages.iter().map(|(_, folder)| folder.as_path()));
         let path = root.join(".lake/build/loial/project.json");
         let known: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
-        if let Some(known) = known.filter(|known| known["key"] == key)
-            && let Some(workspace) = parse(root, &key, &known["description"])
+        let mut known = known.and_then(|known| known["answers"].as_array().cloned()).unwrap_or_default();
+        if let Some(answer) = known.iter().find(|answer| answer["key"] == key)
+            && let Some(workspace) = parse(root, &key, &answer["description"])
         {
             return Ok(workspace);
         }
         say("asking Lake about the project");
         let description = ask_lake(root, settings)?;
         let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
-        let text = json!({"key": key, "description": description}).to_string();
+        known.retain(|answer| answer["key"] != key);
+        known.push(json!({"key": key, "description": description}));
+        known.drain(..known.len().saturating_sub(ANSWERS_KEPT));
+        let text = json!({"answers": known}).to_string();
         let folder = path.parent().unwrap_or(root);
         std::fs::create_dir_all(folder)
             .and_then(|()| std::fs::write(&path, text))
@@ -287,6 +291,10 @@ fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     };
     Ok(manifest["packages"].as_array().into_iter().flatten().filter_map(folder).collect())
 }
+
+/// How many of Lake's answers are kept. A build and a check of the same project are often called with other variables of
+/// Lake, in turns, and each question takes Lake seconds.
+const ANSWERS_KEPT: usize = 8;
 
 /// Says the same as long as Lake would say the same.
 fn key_of<'a>(root: &'a Path, packages: impl Iterator<Item = &'a Path>) -> Value {
