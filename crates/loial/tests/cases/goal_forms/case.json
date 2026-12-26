@@ -6,6 +6,8 @@
   "BinderKind",
   "InstanceKind",
   "StrictKind",
+  "LetInContext",
+  "LetValue",
   "HypothesisOrder",
   "HiddenHypothesis",
   "UniverseName",

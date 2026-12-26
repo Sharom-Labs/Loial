@@ -27,8 +27,7 @@ A replayed proof is an ordinary proof: the kernel checks it with the rest of the
 replayed only in the proofs of plain theorems that go to the kernel. In a definition or a statement, the proof could also
 change what is said, because it decides which section variables become arguments.
 
-Not recorded: goals that aren't propositions, goals with metavariables or `let` variables, blocks that leave
-something open, proofs that need a new inductive type or rest on an additional axiom, and blocks that do more than to
+Not recorded: goals that aren't propositions, goals with metavariables, blocks that leave something open, proofs that need a new inductive type or rest on an additional axiom, and blocks that do more than to
 prove something: changes that later declarations could notice. Warnings are recorded with the proof and printed again.
 -/
 
@@ -265,7 +264,10 @@ private def printAgain (stx : Syntax) (messages : Array BlockMessage) : CoreM Un
 private def usedModules (env : Environment) : PHashSet ExtraModUse :=
   extraModUses.getState (asyncMode := .local) env
 
-/-- The goal as a closed statement, with the variables that it binds and their names in the text. -/
+/--
+The goal as a closed statement, with the variables that it binds and their names in the text. Variables from `let` keep
+their values in it, because a proof can use them.
+-/
 private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Array Expr × Array String)) := do
   let target ← instantiateMVars (← goal.getType)
   if target.hasExprMVar then
@@ -278,11 +280,9 @@ private def closedStatement (goal : MVarId) : MetaM (Except String (Expr × Arra
     -- The theorem's own name, for recursive proofs. If the proof needs it, it can't be closed below.
     if declaration.isAuxDecl then
       continue
-    if declaration.isLet then
-      return .error "not recordable: a `let` variable in the context"
     locals := locals.push declaration.toExpr
     names := names.push (if declaration.userName.hasMacroScopes then "_" else declaration.userName.toString)
-  let statement ← instantiateMVars (← mkForallFVars locals target)
+  let statement ← instantiateMVars (← mkForallFVars locals target (usedLetOnly := false))
   if statement.hasMVar || statement.hasFVar then
     return .error "not recordable: the context isn't known completely"
   return .ok (statement, locals, names)
@@ -342,6 +342,15 @@ private def unfoldsOnlyDetails (before after : Environment) : Bool :=
   (stateOf after).all fun name status => isDetail after name || old.find? name == some status
 
 /--
+The same for theorems that hold by definition. Lean notes that about equation theorems such as `f.eq_1` when it makes them,
+also when a replay lets it make them again.
+-/
+private def tagsOnlyDetails (tag : TagAttribute) (before after : Environment) : Bool :=
+  let stateOf (env : Environment) : NameSet := tag.ext.getState (asyncMode := .local) env
+  let old := stateOf before
+  (stateOf after).all fun name => isDetail after name || old.contains name
+
+/--
 Whether the state of a scoped extension is as before. `classical`, for example, opens a scope, adds an instance, and
 closes the scope, which leaves the same parts in a new object.
 -/
@@ -367,7 +376,11 @@ private def changedExtensions (before after : Environment) : IO (Array Name) := 
       if extension.name != extraModUses.name && !extensionsOfMatches.contains extension.name then
         let isScoped := scopedExtensions.any (·.ext.name == extension.name)
         if unsafe !ptrEq old new && !(isScoped && isSameScoped old new) then
-          if extension.name != reducibilityCoreExt.name || !unfoldsOnlyDetails before after then
+          let areDetails :=
+            if extension.name == reducibilityCoreExt.name then unfoldsOnlyDetails before after
+            else [defeqAttr, backwardDefeqAttr].any fun tag =>
+              tag.ext.name == extension.name && tagsOnlyDetails tag before after
+          if !areDetails then
             changed := changed.push extension.name
   return changed
 
@@ -381,7 +394,6 @@ private def hasShortNames (stx : Syntax) : TacticM Bool := do
     return true
   (namesIn stx).anyM fun name => do
     return !name.isAtomic && ((← resolveGlobalName name).all fun (_, fields) => !fields.isEmpty)
-
 
 /--
 What the parts of a definition or an inductive type are: its value, or its constructors with the names of their arguments.
@@ -435,6 +447,15 @@ public def fingerprintKnownGoal (statement : Expr) (names : Array String) : Tact
         print := print.mix (fingerprintText name.toString) |>.mix shape
   return print
 
+/-- A closed proof for these variables. A value of `let` in it is that of the variable, since the statements are the same. -/
+private def applyClosed? (proof : Expr) (locals : Array Expr) : Option Expr := do
+  let mut body := proof
+  for _ in locals do
+    match body with
+    | .lam _ _ inner _ | .letE _ _ _ inner _ => body := inner
+    | _ => none
+  return body.instantiateRev locals
+
 private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
   let [effects, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
   let effects : Except String Effects := Json.parse effects >>= fromJson?
@@ -456,7 +477,8 @@ private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recordi
     return .error "not replayed: the proof uses an additional axiom"
   if uses.any (env.getModuleIdx? ·.module |>.isNone) then
     return .error "not replayed: a module that the proof uses isn't imported"
-  goal.assign (mkAppN proof locals).headBeta
+  let some proof := applyClosed? proof locals | return .error "not replayed: the recording is broken"
+  goal.assign proof
   for use in uses do
     modifyEnv (extraModUses.addEntry · { use with })
   printAgain stx messages
@@ -503,7 +525,7 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   if proof.hasExprMVar then
     return .error "not recorded: the proof isn't complete"
   let some proof ← withoutNewConstants before proof | return .error "not recorded: the block adds more than theorems and definitions"
-  let proof ← instantiateMVars (← mkLambdaFVars locals proof)
+  let proof ← instantiateMVars (← mkLambdaFVars locals proof (usedLetOnly := false))
   if proof.hasFVar then
     return .error "not recorded: the proof isn't closed"
   if hasAdditionalAxiom before proof then

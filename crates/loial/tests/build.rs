@@ -482,6 +482,51 @@ fn blocks_with_short_names_are_replayed() {
     project.write_module("Base", &base.replace("(b : Box) : b = b", "(c : Box) : c = c"));
     let (code, answer) = project.loial(&["Small/Middle.lean"]);
     assert_eq!((code, &answer["replayed"]), (0, &3.into()), "{answer}");
+}
+
+/// The value of a `let` variable is part of the goal: a proof can need it, and with another value, it is another goal.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_with_let_variables_are_replayed() {
+    let project = Project::new("let");
+    project.write_module("Base", "def six : Nat := 6\n");
+    let middle = |value: &str| {
+        format!(
+            "import Small.Base\ntheorem uses (n : Nat) : n + 0 < n + 7 :=\n  let k := {value}\n  let unused := n\n  \
+             have small : k < 7 := by simp [k]\n  Nat.add_lt_add_left (Nat.lt_of_le_of_lt (Nat.zero_le k) small) n\n\
+             theorem intro_let : let k := {value}; k < 7 := by\n  intro k\n  simp [k]\n"
+        )
+    };
+    project.write_module("Leaf", "import Small.Middle\n");
+    project.write_module("Middle", &middle("5"));
+    let (code, answer) = project.loial(&[]);
+    assert_eq!(code, 0, "{answer}");
+    project.write_module("Base", "def six : Nat := 6\ndef seven : Nat := 7\n");
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &2.into()), "{answer}");
+    assert!(project.loial(&[]).0 == 0 && project.lake_agrees());
+    project.write_module("Middle", &middle("4"));
+    let (code, answer) = project.loial(&["Small/Middle.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &0.into()), "{answer}");
+    project.write_module("Middle", &middle("8"));
+    assert_eq!(project.loial(&["Small/Middle.lean"]).0, 1);
+}
+
+/// Lean notes which equation theorems hold by definition. A block that makes such a theorem was once not recorded.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn blocks_that_make_equation_theorems_by_definition_are_replayed() {
+    let project = Project::new("definition");
+    let base = "public section\n\n@[expose] def pick : Nat → Nat\n  | 0 => 7\n  | _ => 1\n";
+    for (file, head) in [("Middle", ""), ("Leaf", "module\n\n")] {
+        let theorem = format!("theorem {} : pick 0 = 7 := by simp only [pick]\n", file.to_lowercase());
+        project.write_module(file, &format!("{head}import Small.Base\n\n{theorem}"));
+    }
+    project.write_module("Base", &format!("module\n\n{base}"));
+    assert_eq!(project.loial(&[]).0, 0);
+    project.write_module("Base", &format!("module\n\n{base}\ndef six : Nat := 6\n"));
+    let (code, answer) = project.loial(&["Small/Middle.lean", "Small/Leaf.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &2.into()), "{answer}");
     assert!(project.loial(&[]).0 == 0 && project.lake_agrees());
 }
 

@@ -366,8 +366,8 @@ larger part.
 | Size | small: for explicit `simp only` lists in our library 51 bytes at the median, 1,422 at most | not measured, much larger |
 
 **Finished proofs are the default**, because they replay fastest. `--recordings searches`, or `"recordings": "searches"` in
-the configuration, records replacement tactics instead. Where a finished proof isn't possible, such as with a `let`
-variable in the context, a replacement is recorded. On our 54 files, four cores, one run each, on a busy machine:
+the configuration, records replacement tactics instead. Where a finished proof isn't possible, such as for a block
+that leaves goals, a replacement is recorded. On our 54 files, four cores, one run each, on a busy machine:
 
 | | Finished proofs | Replacements |
 |---|--:|--:|
@@ -384,7 +384,8 @@ The worker takes the place of Lean's elaborator for tactic blocks (an additional
 Lean asks first and which isn't written to compiled files). For the outermost block of a proof, it computes the
 fingerprints, replays a matching recording, or lets Lean run the block and records the result. Theorems and definitions
 that the block has added on the way, such as `match_1`, become part of the recorded proof. It doesn't record goals with
-metavariables or `let` variables, or goals that aren't propositions.
+metavariables, or goals that aren't propositions. A `let` variable in the context keeps its value in the closed statement,
+so the value is part of the fingerprint.
 
 Only blocks in plain theorems are recorded: in a definition, the proof could also change what is defined. Also not
 recorded are blocks that use `sorry` or an additional axiom, that print messages, or that change an environment
