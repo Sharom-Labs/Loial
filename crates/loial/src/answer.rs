@@ -180,15 +180,21 @@ fn cut(text: &str, style: Style) -> String {
     if style.full {
         return text.into();
     }
-    let mut shown: String = text.lines().take(LINES).collect::<Vec<_>>().join("\n");
-    if let Some((end, _)) = shown.char_indices().nth(CHARACTERS) {
-        shown.truncate(end);
+    let text = text.trim_end();
+    let lines: Vec<&str> = text.lines().collect();
+    let characters = text.chars().count();
+    if lines.len() <= LINES && characters <= CHARACTERS {
+        return text.into();
     }
-    if shown.len() < text.trim_end().len() {
-        let lines = text.lines().count();
-        shown.push_str(&format!("\n[cut; the message has {lines} lines, --full shows all]"));
-    }
-    shown
+    // The beginning says what is wrong, and the end has the goal, after all that is known about it.
+    let (start, end) = if lines.len() > LINES {
+        (lines[..LINES / 2].join("\n"), lines[lines.len() - LINES / 2..].join("\n"))
+    } else {
+        (text.into(), text.into())
+    };
+    let start: String = start.chars().take(CHARACTERS / 2).collect();
+    let end: String = end.chars().skip(end.chars().count().saturating_sub(CHARACTERS / 2)).collect();
+    format!("{start}\n[cut; the message has {} lines, --full shows all]\n{end}", lines.len())
 }
 
 #[cfg(test)]
@@ -213,9 +219,15 @@ mod tests {
 
     #[test]
     fn long_messages_are_cut_with_a_note() {
-        let text = "⊢ goal\n".repeat(100);
+        let text = format!("unsolved goals\n{}⊢ goal\n", "h : True\n".repeat(98));
         let short = cut(&text, Style::default());
         assert!(short.lines().count() == LINES + 1 && short.contains("100 lines"), "{short}");
+        assert!(short.starts_with("unsolved goals\n") && short.ends_with("\n⊢ goal"), "{short}");
+        let long_line = cut(&"x".repeat(10_000), Style::default());
+        assert!(
+            long_line.contains("--full") && (CHARACTERS..CHARACTERS + 100).contains(&long_line.len()),
+            "{long_line}"
+        );
         assert_eq!(cut(&text, Style { full: true, json: false }), text);
         assert_eq!(cut("⊢ goal\n", Style::default()), "⊢ goal");
     }
