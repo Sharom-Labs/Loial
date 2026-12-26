@@ -185,7 +185,7 @@ private def reviewed : List (Name × String × String) := [
   (`Mathlib.Tactic.Bound.Attribute,
     "Mathlib.Tactic.Bound.initFn._@.Mathlib.Tactic.Bound.Attribute.2543913104._hygCtx._hyg.2", "1ed971f7a40b4829af30096a540b198b"),
   (`Mathlib.Tactic.CategoryTheory.Reassoc,
-    "Mathlib.Tactic.Reassoc.reassocImplRef", "166510ee71da4d152eb154f0d89b7b56"),
+    "Mathlib.Tactic.Reassoc.reassocImplRef", "e2844f7f21f80adf779222fed37a87b7"),
   (`Mathlib.Tactic.ClickSuggestions.FindPremises,
     "Mathlib.Tactic.ClickSuggestions.appAtRef", "57ed2c2a0f302750516964cec4186fd9"),
   (`Mathlib.Tactic.ClickSuggestions.FindPremises,
@@ -205,9 +205,9 @@ private def reviewed : List (Name × String × String) := [
   (`Mathlib.Tactic.Find,
     "Mathlib.Tactic.Find.findDeclsPerHead", "465eee4145bf742c3019ba4ba065a140"),
   (`Mathlib.Tactic.FunProp.Theorems,
-    "Mathlib.Meta.FunProp.morTheoremsExt", "33dba63655043e6b2dc1beca17a8c12b"),
+    "Mathlib.Meta.FunProp.morTheoremsExt", "64ad3ede5d835d4fb5ee102a7b6d7a7f"),
   (`Mathlib.Tactic.FunProp.Theorems,
-    "Mathlib.Meta.FunProp.transitionTheoremsExt", "8e35eef157d5d0a6a61072ddccb23746"),
+    "Mathlib.Meta.FunProp.transitionTheoremsExt", "24b93fea4669de521fab81f957cadc9c"),
   (`Mathlib.Tactic.Inclusion.Core.Extensions,
     "Inclusion.inclusionFamiliesRef", "679df428380266cbc5b14183bf79d82a"),
   (`Mathlib.Tactic.Linarith.Preprocessing,
@@ -269,21 +269,6 @@ public partial def findCalled (env : Environment) (find? : Name → IO (Option C
   let recursive := Compiler.mkUnsafeRecName function
   if (← find? recursive).isSome then
     findCalled env find? isOfLean recursive
-
-/--
-A fingerprint of the code that decides whether state is harmless: the declaration, the functions that its initializer runs,
-and what its own module does with it.
--/
-private def printOf (find? : Name → Option ConstantInfo) (own : NameMap ConstantInfo) (name : Name)
-    (called : List ConstantInfo) : String :=
-  let users := own.toList.filterMap fun (_, info) =>
-    if ((info.value? (allowOpaque := true)).any (·.getUsedConstants.contains name)) then some info else none
-  let infos := (own.find? name).toList ++ called ++ users
-  -- The order of names can depend on the version of Lean, but the order of their texts doesn't.
-  let infos := infos.toArray.qsort fun a b => a.name.toString < b.name.toString
-  let prints : FingerprintM Fingerprint := infos.foldlM (init := default) fun print info =>
-    return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
-  (prints.run' {} |>.run find?).text
 
 /-- Finds declarations with everything in them, also what importers don't see. -/
 public structure Texts where
@@ -354,6 +339,40 @@ public def Texts.find? (texts : Texts) (mod name : Name) : IO (Option ConstantIn
   | some other => return ((← texts.constantsOf other).find? name).or (texts.env.find? name)
   | none => return texts.env.find? name
 
+/--
+What a fingerprint of these declarations needs to know of others: those with names that Lean has made up, such as
+`f.match_1`, because their content counts instead of the name, and what these need in turn.
+-/
+private partial def Texts.madeUp (texts : Texts) (mod : Name) (infos : List ConstantInfo) :
+    IO (NameMap ConstantInfo) := do
+  let rec visit (info : ConstantInfo) : StateT (NameMap ConstantInfo) IO Unit := do
+    let constructors := if let .inductInfo { ctors, .. } := info then ctors.toArray else #[]
+    let value := (info.value? (allowOpaque := true)).elim #[] (·.getUsedConstants)
+    for name in info.type.getUsedConstants ++ value ++ constructors do
+      if hasMadeUpName name && !(← get).contains name then
+        if let some used ← texts.find? mod name then
+          modify (·.insert name used)
+          visit used
+  return (← (infos.forM visit).run {}).2
+
+/--
+A fingerprint of the code that decides whether state is harmless: the declaration, the functions that its initializer runs,
+and what its own module does with it.
+
+It must be the same whatever file is checked. So nothing here may come from what that file sees: an importer without `module`
+sees private helpers of all modules, and others don't.
+-/
+private def printOf (texts : Texts) (mod name : Name) (called : List ConstantInfo) : IO String := do
+  let own ← texts.constantsOf mod
+  let users := own.toList.filterMap fun (_, info) =>
+    if ((info.value? (allowOpaque := true)).any (·.getUsedConstants.contains name)) then some info else none
+  let infos := (own.find? name).toList ++ called ++ users
+  -- The order of names can depend on the version of Lean, but the order of their texts doesn't.
+  let infos := infos.toArray.qsort fun a b => a.name.toString < b.name.toString
+  let prints : FingerprintM Fingerprint := infos.foldlM (init := default) fun print info =>
+    return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
+  return (prints.run' {} |>.run (← texts.madeUp mod infos.toList).find?).text
+
 public def isLeanModule (mod : Name) : Bool :=
   [`Init, `Std, `Lean, `Lake].contains mod.getRoot
 
@@ -382,7 +401,7 @@ private def findUnknownState (env : Environment) (isNew : Name → Bool) (ownDat
         | none => some "a type that isn't visible"
       if creates.isNone && holds.isNone then
         continue
-      let print := printOf find? own name (← called.toList.filterMapM findText?)
+      let print ← printOf texts mod.module name (← called.toList.filterMapM findText?)
       let shown := privateToUserName name
       let earlier := reviewed.filterMap fun (otherModule, other, print) =>
         if otherModule == mod.module && other == shown.toString then some print else none
