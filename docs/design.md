@@ -24,7 +24,9 @@ Steps of a proof search, the finished proofs, the order of modules, and the byte
 a proof that is reused or replayed is checked by the kernel, but whether its search would still succeed today isn't
 tested. The answer counts these proofs. `--fresh` and every release run without that. This covers only what a search looks
 up by itself, such as the list of `simp` lemmas. If the goal or something that the text names has changed for a tactic, the
-text runs. `crates/loial/tests/cases` has all ways we know in which Loial once
+text runs. Two changes of that kind still get past Loial today: another attribute of a declaration that the text names,
+apart from `reducible` and the like and `elab_as_elim`, and, in `loial build`, a change of something that the text names
+only through a macro. The macro itself counts. `crates/loial/tests/cases` has all ways we know in which Loial once
 accepted what Lean rejects, or understood it in another way. A test compares both on each of them.
 
 ## Parts
