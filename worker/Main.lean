@@ -40,6 +40,7 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
   recordsProofs.set (request.recordsProofs?.getD true)
+  modules.readAhead 8
   modules.addOrigins (areOwn := false) (request.origins?.getD #[])
   return ({ settings, modules, shared := #[] }, json% {
     "leanVersion": $(Lean.versionString), "processes": $(← shareOut settings modules request.files) })

@@ -40,6 +40,8 @@ public structure ReadModule where
   /-- What importers see, what only editors need, and everything. -/
   public parts : Array (ModuleData × CompactedRegion) := #[]
   public irParts : Array (ModuleData × CompactedRegion) := #[]
+  /-- Whether any part of it has initializers, and whether it defines syntax, if somebody has looked. -/
+  public traits? : Option (Bool × Bool) := none
   deriving Inhabited
 
 /-- What a part of the work on a state took. -/
@@ -143,6 +145,13 @@ public def ReadModules.read (modules : ReadModules) (source : ModuleSource) : IO
   modules.add source.key read
   return read
 
+private def ReadModules.readFiles (modules : ReadModules) (name : Name) : IO ReadModule := do
+  if let some artifacts := modules.artifacts.find? name then
+    return {
+      parts := ← readModuleDataParts (artifacts.oleanParts (inServer := false))
+      irParts := ← readModuleDataParts artifacts.irParts }
+  return { parts := ← readModuleDataPartsOfMod name, irParts := ← readIRPartsOfMod name }
+
 /-- Reads the parts that the request or a setup names, or those next to the module's `.olean` file. -/
 private def ReadModules.get (modules : ReadModules) (name : Name) : IO ReadModule := do
   if let some source := (← modules.sources.get)[name]? then
@@ -150,11 +159,7 @@ private def ReadModules.get (modules : ReadModules) (name : Name) : IO ReadModul
   if let some known := (← modules.byName.get)[name]? then
     return known
   let key := name.toString
-  let read : ReadModule ← match modules.artifacts.find? name with
-    | some artifacts => pure {
-        parts := ← readModuleDataParts (artifacts.oleanParts (inServer := false))
-        irParts := ← readModuleDataParts artifacts.irParts }
-    | none => pure { parts := ← readModuleDataPartsOfMod name, irParts := ← readIRPartsOfMod name }
+  let read ← modules.readFiles name
   modules.add key read
   modules.byName.modify (·.insert name read)
   return read
@@ -166,6 +171,49 @@ private def syntaxExtensions : List Name := [
 
 private def hasEntriesOf (extensions : List Name) (data : ModuleData) : Bool :=
   data.entries.any fun (name, entries) => !entries.isEmpty && extensions.contains name
+
+/-- Whether a module has initializers, and whether it can change what a text means. -/
+private def traitsOf (read : ReadModule) : Bool × Bool :=
+  let all := read.parts ++ read.irParts
+  (all.any (hasInitializers ·.1), all.any (hasEntriesOf syntaxExtensions ·.1))
+
+/-- Reads modules side by side that the current request doesn't name a version of. What can't be read is left out. -/
+private def ReadModules.readSome (modules : ReadModules) (names : Array Name) (tasks : Nat) : IO (Array ReadModule) := do
+  let size := names.size / (4 * tasks) + 1
+  let mut running := #[]
+  for number in 0...4 * tasks do
+    let names := names.extract (number * size) ((number + 1) * size)
+    if !names.isEmpty then
+      running := running.push <| ← IO.asTask do
+        names.filterMapM fun name => do
+          let read := do
+            let read ← modules.readFiles name
+            -- The system reads a page when somebody first looks at it, so that is done here, too.
+            shareForever { read with traits? := some (traitsOf read) }
+          return (← read.toBaseIO).toOption.map (name, ·)
+  let read ← running.flatMapM fun task => IO.ofExcept task.get
+  modules.known.modify fun known => read.foldl (init := known) fun known (name, module) =>
+    known.insertIfNew name.toString module
+  modules.byName.modify fun known => read.foldl (init := known) fun known (name, module) => known.insertIfNew name module
+  return read.map (·.2)
+
+/--
+Reads all modules of packages of which it is known where they are, and then everything that these import, side by side.
+There are thousands of them, and opening one file after the other is most of the time that a new worker needs. What can't be
+read is left to `get`, which says why.
+-/
+public def ReadModules.readAhead (modules : ReadModules) (tasks : Nat) : IO Unit := do
+  let mut names := modules.artifacts.toArray.map (·.1)
+  let mut seen := NameSet.ofArray names
+  while !names.isEmpty do
+    let read ← modules.readSome names tasks
+    names := #[]
+    for module in read do
+      for (data, _) in module.parts ++ module.irParts do
+        for { module, .. } in data.imports do
+          if !seen.contains module then
+            seen := seen.insert module
+            names := names.push module
 
 private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO ModuleFacts := do
   let source := (← modules.sources.get)[name]?
@@ -179,10 +227,9 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
       let origin := (← modules.origins.get).getD name ""
       pure <| if (← modules.ownModules.get).contains name then s!"{name}@{origin}" else name.toString
   let read ← modules.get name
-  let initializes := (read.parts ++ read.irParts).any (hasInitializers ·.1)
+  let (initializes, definesSyntax) := read.traits?.getD (traitsOf read)
   let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size
   modules.ids.modify (·.insert (name, key) id)
-  let definesSyntax := (read.parts ++ read.irParts).any (hasEntriesOf syntaxExtensions ·.1)
   let facts := { id, key, print := fingerprintText key, initializes, definesSyntax }
   modules.facts.modify (·.insert name facts)
   return facts
@@ -918,9 +965,17 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
   let late := complete.filter fun mod => !known.contains mod.module && started.contains mod.module
   let prints := facts.map (·.print)
   let initializedPrint := printOfInitialized (← initializedWith (levelsOf modules))
+  let new ← newlyInitialized (levelsOf modules)
+  let ownData (name : Name) : IO (Option ModuleData) := return (← readModules.get name).parts.back?.map (·.1)
+  -- The review of what initializers create needs only the texts, so it runs beside the rest. The initializers of the
+  -- same modules run at that time, see `shareForever`.
+  let review : IO.Ref (Option (Task (Except IO.Error Unit))) ← IO.mkRef none
   let build : IO Environment := do
     let env ← finalizeImport (leakEnv := isPermanent) (loadExts := false) (level := settings.level) resolved imports
       settings.options settings.trustLevel
+    let env ← if new.isEmpty then pure env else shareForever env
+    if !new.isEmpty && (← review.get).isNone then
+      review.set (← findUnknownState env (new.contains ·) ownData |>.asTask)
     let env ← unsafe importExtensions env settings.options (printsOfData modules prints) initializedPrint 0
     let env ← if isPermanent then unsafe Runtime.markPersistent env else pure env
     let context := { env := unsafe unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
@@ -931,8 +986,9 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
       -- They can have registered extensions.
       env ← build
   fullyInitialized.modify fun known => complete.foldl (·.insert ·.module) known
-  noteInitialized env settings.options (levelsOf modules) fun name =>
-    return (← readModules.get name).parts.back?.map (·.1)
+  if let some review ← review.get then
+    IO.ofExcept (← IO.wait review)
+  noteInitialized env settings.options (levelsOf modules) new
   let inOrder := Array.range modules.size
   return {
     env, modules, prints, places := inOrder, sorted := inOrder

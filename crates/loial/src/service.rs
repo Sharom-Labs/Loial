@@ -787,9 +787,15 @@ impl Service {
         command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());
         let mut worker = Worker::start(command)?;
         worker.limit_threads(jobs);
+        let closure: Vec<usize> = plan.closure(module).into_iter().filter(|&number| !plan.is_own(number)).collect();
+        let artifacts = in_parallel(&closure, jobs, |&number| {
+            let paths = plan.locate(number, None, plan.record(number, None, &self.cache)?.as_ref(), &self.cache)?;
+            let (data, code) = paths.split_at(paths.len().min(3));
+            Some((plan.modules[number].name.clone(), json!([data, code])))
+        });
         let setup = json!({
             "name": "_loial", "package": null, "isModule": true, "options": {}, "plugins": [], "dynlibs": [],
-            "importArts": {},
+            "importArts": artifacts.into_iter().flatten().collect::<Map<_, _>>(),
         });
         let load = json!({"command": "load", "setup": setup, "isModule": true, "files": []});
         let answer = worker.ask(&load, LOAD_LIMIT)?;

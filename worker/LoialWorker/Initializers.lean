@@ -442,20 +442,22 @@ private def initializedWith (levels : NameMap Nat) : BaseIO (NameMap Nat) :=
   return levels.foldl (init := ← initialized.get) fun all mod level =>
     if (all.find? mod).all (· < level) then all.insert mod level else all
 
+/-- What an import would initialize here that hasn't been yet. -/
+public def newlyInitialized (levels : NameMap Nat) : BaseIO (NameMap Nat) := do
+  let before ← initialized.get
+  return levels.filter fun mod level => (before.find? mod).all (· < level)
+
 /--
-Notes what an import has initialized. `env` has the modules that `levels` names. Initializers can also change references
+Notes what an import has initialized; `new` is what `newlyInitialized` said before it. `findUnknownState` has to look at the
+same modules. `env` has the modules that `levels` names. Initializers can also change references
 of earlier modules. That isn't what `findChangedReferences` looks for: such a change belongs to the initializer, and
 files that don't run it aren't checked here anyway.
 -/
-public def noteInitialized (env : Environment) (options : Options) (levels : NameMap Nat)
-    (ownData : Name → IO (Option ModuleData)) : IO Unit := do
-  let before ← initialized.get
-  let new := levels.filter fun mod level => (before.find? mod).all (· < level)
+public def noteInitialized (env : Environment) (options : Options) (levels new : NameMap Nat) : IO Unit := do
   if new.isEmpty then
     return
   initialized.set (← initializedWith levels)
   unsafe findReferences env options new.contains
-  findUnknownState env new.contains ownData
   let now ← (← references.get).mapM fun reference => return { reference with value := ← reference.ref.get }
   references.set now
 

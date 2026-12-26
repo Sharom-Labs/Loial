@@ -621,6 +621,13 @@ The first request after the start took 8 to 13 s with this library. About 2 s of
 worker needs the rest to load Mathlib. For the two files of the first table, it took 4.7 s
 and 10.6 s, and one run of Lean over the whole file took 3.6 s and 17.1 s.
 
+**The first check of a new process** reads the compiled files of about 5,000 modules, in up to five parts each. One after the
+other, that was most of its time. Now the worker reads them side by side: first those of the packages, whose places the
+driver knows, and then what these import. While Lean runs the initializers, another thread reviews what state they create.
+In 12 pairs of runs that alternated between both versions, on a machine that was busy with other work, the first check of a
+file with 135 lines took 12.9 s before and 7.0 s after this change and the list of records above (medians). Both used the
+same processor time, 7.8 and 7.7 s.
+
 ## Building chosen files
 
 `loial build FILE` and `loial build --since COMMIT` go through the same resident process, which has a second worker for them.
