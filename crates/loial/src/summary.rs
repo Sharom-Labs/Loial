@@ -25,6 +25,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "finishedBefore": summary.finished_before,
         "built": summary.built,
         "replayed": summary.replayed,
+        "incompleteUses": summary.incomplete_uses,
         "recordingsProblem": summary.recordings_problem,
         "unfinished": unfinished.collect::<Vec<_>>(),
         "unproved": summary.unproved,
@@ -61,6 +62,14 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     }
     for (reason, count) in &summary.lean_reasons {
         lines.push(format!("slow: {count} files were checked by lean, with a process for each: {reason}"));
+    }
+    if let Some(first) = summary.incomplete_uses.first() {
+        lines.push(format!(
+            "{} files, such as {first}, were built from recordings of an earlier version. Their proofs are checked, but the \
+             compiled files don't say all modules that they use. Tools for import lists, such as `lake shake`, need that: \
+             `loial build --fresh FILE...` first",
+            summary.incomplete_uses.len()
+        ));
     }
     lines.extend(summary.recordings_problem.clone());
     let failed = summary.unfinished.len();

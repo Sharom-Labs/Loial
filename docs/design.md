@@ -425,8 +425,9 @@ build:
 - Every theorem with a replayed block counts as one whose text wasn't run, and the answer names it. A proof that Lean would no
   longer find can pass here, as in a build. `--fresh` runs all texts.
 
-A replayed block has no info trees and gives no warnings from inside, so `.ilean` data and linter messages are
-incomplete. Builds that need them, such as releases, run without replay.
+A replayed block gives no linter warnings from inside, and Lean's editor has nothing to show about its steps. Builds that need
+that, such as releases, run without replay. What the text names and which modules it uses is recorded, as "What a proof needs
+besides its proof term" says.
 
 ### Matching
 
@@ -518,7 +519,8 @@ Two things that no tactic does in a replay have to be made up for:
 
 - Theorems such as `f.eq_1` exist only after a tactic has asked for them. A replay asks Lean for those that the proof uses.
   Without that, 2,999 of about 41,000 blocks of our library were searched again although nothing had changed.
-- Linters that watch tactics say of a replayed proof that its tactics never ran. Loial drops these messages. It also has no
+- Linters that watch tactics say of a replayed proof that its tactics never ran. Loial drops these messages. At
+  first, they were still in the compiled files, where `lake lint` finds them. Loial also has no
   true ones about replayed proofs, such as "unused tactic" or "`tac1; tac2` would suffice". `--fresh` shows them.
 
 Two kinds of blocks weren't recorded at first, although they were among the most expensive ones:
@@ -528,6 +530,36 @@ Two kinds of blocks weren't recorded at first, although they were among the most
 - Blocks with a `match`. Lean makes a definition for it, and the recorded proof has its content. That is only right if
   nothing later can mean this definition. So a block may add nothing except for names that Lean has made up. If a block
   adds a definition `t.base` to a theorem `t`, a later theorem `t.u` can use it as `base`; such a block is never recorded.
+
+### What a proof needs besides its proof term
+
+Tools that write import lists, such as `lake shake`, read from the compiled files which modules a file uses. Not all of that is
+in the proof terms. In a file of a library, `simp [two_ne_zero_of_laws]` does nothing with its argument, but without the import
+of the module with this lemma, the text fails. After a replay, the compiled files didn't say that the module is used, so a check
+of the imports called 7 needed ones superfluous in 90 files. No verdict was wrong: without the import, the build fails with a
+replay, too. A small project showed three different losses:
+
+- **Names in the text.** The `.ilean` file lists the constants that the text names, and Lean gets them from the info trees, which a
+  replay doesn't have. A recording now has them, with the numbers of the words that name them, so that other spaces and
+  comments make no difference. A replay adds them to the info tree.
+- **Uses that had been noted before.** Lean notes the modules of macros and of `simp` lemmas that hold by `rfl` in
+  `extraModUses`, each only once in a branch of the file. A recording had what the block had added. If a command above had noted the module
+  first, it was missing, and if the block then moved to a file without that command, so was the entry. Now the branch
+  forgets its entries while a block runs, and afterwards gets back exactly what plain Lean would have.
+- **Helpers that only the search made.** For an argument of `simp`, Lean makes a theorem such as `foo._simp_1_1`, even if nothing uses it. A
+  replay makes none. Modules that only such helpers use are recorded and noted like the others. So a replayed file can have more
+  entries in `extraModUses` than one built from its text, but they stand for modules that the other file uses, too.
+
+Recorded short forms have the same line. A test compares the three lists of a replayed file with those after `--fresh`. We also
+compared 20 files of a library with 293 recorded blocks, in all extensions. The names and their places were the same, and no use
+was missing. What else differed is about the helpers, which a replay doesn't make, and linter warnings from inside of the blocks. The
+recordings were 0.7 % larger than before.
+
+**Recordings from before that are still replayed**, because their proofs are as good as ever. What they lack can't be computed
+without a search. So Loial notes for each file whether such a recording is in it, and `loial build` says so
+(`incompleteUses` with `--json`): for files that it has just built, and for files named in the command, also if they are finished.
+`loial build --fresh FILE...` makes them complete. The alternative was to count all old recordings as invalid, which costs
+one search of the whole library in each worktree, also where nobody reads import lists.
 
 ### Blocks inside a block
 

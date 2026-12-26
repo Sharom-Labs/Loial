@@ -188,16 +188,19 @@ private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Mess
   IO.wait (← snapshots.waitAll)
   return snapshots.getAll.flatMap (·.diagnostics.msgLog.unreported.toArray)
 
+/-- Whether a message says of tactics in a replayed block that they never ran. -/
+private def isAboutReplay (session : Session) (fileMap : FileMap) (message : Message) : Bool :=
+  isAboutTacticsThatRan message &&
+    let position := fileMap.ofPosition message.pos
+    session.blocks.any fun block => block.content matches .inl _ && block.position <= position && position < block.stop
+
 /-- The messages as `lean --json` prints them, and whether one is an error. -/
 private def showMessages (messages : Array Message) (fileMap : FileMap) (session : Session) : IO (Array Json × Bool) := do
-  let replayed := session.blocks.filter (·.content matches .inl _)
   let mut texts := #[]
   let mut hasErrors := false
   for message in messages do
-    if isAboutTacticsThatRan message then
-      let position := fileMap.ofPosition message.pos
-      if replayed.any fun block => block.position <= position && position < block.stop then
-        continue
+    if isAboutReplay session fileMap message then
+      continue
     hasErrors := hasErrors || message.severity matches .error
     texts := texts.push (← message.toJson)
   return (texts, hasErrors)
@@ -370,7 +373,9 @@ where
   -- `lean` forgets the syntax of a command when it is done, so it stores no positions for these messages.
   let isKeptByLean (stx : Syntax) := Parser.isTerminalCommand stx || stx.isOfKind ``Parser.Module.header
   let commandLints := (collectCommandLints snapshots none #[]).map fun (stx?, messages) =>
-    (stx?.filter isKeptByLean, messages)
+    -- Lean writes these into the compiled file, too.
+    let left (all : PersistentArray Message) := all.toArray.filter (!isAboutReplay recorded inputCtx.fileMap ·) |>.toPArray'
+    (stx?.filter isKeptByLean, { messages with reported := left messages.reported, unreported := left messages.unreported })
   let lintedEnv ← Linter.recordLints inputCtx.fileMap env commandLints
   writeModule (writeIR := !Compiler.compiler.postponeCompile.get finalOptions) lintedEnv request.olean
   let (references, decls) ← (Server.findModuleRefs inputCtx.fileMap trees (localVars := false)).toLspModuleRefs

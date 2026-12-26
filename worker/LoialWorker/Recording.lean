@@ -279,6 +279,11 @@ private structure Effects where
   What the text names without its full name, as in `h.foo` or `.foo`, with the fingerprint of how it can be used.
   -/
   named : Array (Json × String)
+  /--
+  The constants that the text names, each with its places, as `noteNames` reads them. Without this, the recording is of a version
+  that also left out some of `uses`.
+  -/
+  names : Option (Array Json) := none
   deriving ToJson, FromJson
 
 /-- The parts of a name. As one text, names with numbers couldn't be read again. -/
@@ -319,8 +324,33 @@ private def printAgain (stx : Syntax) (messages : Array BlockMessage) : CoreM Un
       fileName := ← getFileName, pos := place message.start, endPos := message.stop.map place
       severity := message.severity, data := .tagged message.kind (.ofFormat (.text message.text)) }
 
-private def usedModules (env : Environment) : PHashSet ExtraModUse :=
-  extraModUses.getState (asyncMode := .local) env
+/--
+Runs something, and returns all modules whose use Lean notes meanwhile. Lean notes each only once in a branch of the file, so for
+this time, the branch forgets what it had. Afterwards, everything is as without this function.
+-/
+private def collectUses (act : TacticM α) : TacticM (α × Array ExtraModUse) := do
+  let stateOf (env : Environment) : List ExtraModUse × PHashSet ExtraModUse :=
+    PersistentEnvExtension.getState (asyncMode := .local) extraModUses env
+  let (oldEntries, old) := stateOf (← getEnv)
+  modifyEnv (PersistentEnvExtension.modifyState (asyncMode := .local) extraModUses · fun _ => ([], {}))
+  let restore : TacticM (Array ExtraModUse) := modifyGetEnv fun env =>
+    let uses := (stateOf env).1.reverse
+    let (again, new) := uses.partition old.contains
+    -- What the file gets in the end is in a second state, which didn't forget anything and has these twice now.
+    let env := PersistentEnvExtension.modifyState extraModUses env fun (entries, state) => (again.foldl List.erase entries, state)
+    let state := new.foldl (fun (entries, state) use => (use :: entries, state.insert use)) (oldEntries, old)
+    (uses.toArray, PersistentEnvExtension.modifyState (asyncMode := .local) extraModUses env fun _ => state)
+  try
+    let result ← act
+    return (result, ← restore)
+  catch problem =>
+    discard restore
+    throw problem
+where
+  modifyGetEnv (change : Environment → Array ExtraModUse × Environment) : TacticM (Array ExtraModUse) := do
+    let (uses, env) := change (← getEnv)
+    setEnv env
+    return uses
 
 /--
 The goal as a closed statement, with the variables that it binds and their names in the text. Variables from `let` keep
@@ -586,10 +616,72 @@ private def applyClosed? (proof : Expr) (locals : Array Expr) : Option Expr := d
     | _ => none
   return body.instantiateRev locals
 
+/--
+Modules that only helpers of a block use, such as `foo._simp_1_1` for an argument of `simp` that led to nothing. A replay doesn't
+make them, but the text needs these modules.
+-/
+private def usesOfHelpers (before : Environment) (proof : Expr) : CoreM (Array ExtraModUse) := do
+  let env ← getEnv
+  let modulesOf (e : Expr) : NameSet := e.getUsedConstants.foldl (init := {}) fun found name =>
+    (env.getModuleIdxFor? name >>= (env.header.moduleNames[·]?)).elim found found.insert
+  let mut found : NameSet := {}
+  for name in addedNames before env do
+    unless isReservedName env name do
+      if let some info := env.find? name then
+        found := modulesOf info.type ++ (info.value? (allowOpaque := true)).elim {} modulesOf ++ found
+  let known := modulesOf proof
+  return (found.toArray.filter (!known.contains ·)).map ({ module := ·, isExported := false, isMeta := false })
+
+/-- The places of the words in a text, from the first to the last. -/
+private partial def wordsIn (found : Array (Nat × Nat)) : Syntax → Array (Nat × Nat)
+  | .node _ _ parts => parts.foldl wordsIn found
+  | .missing => found
+  | word => match word.getPos?, word.getTailPos? with
+    | some start, some stop => found.push (start.byteIdx, stop.byteIdx)
+    | _, _ => found
+
+/-- The name that Lean's `.ilean` file has for a note about a constant. -/
+private def constantOf? : Info → Option Name
+  | .ofTermInfo { expr := .const name _, .. } => some name
+  | .ofFieldInfo { projName, .. } => some projName
+  | .ofOptionInfo { declName, .. } => some declName
+  | .ofDocElabInfo { name, .. } => some name
+  | _ => none
+
+/--
+Notes for the `.ilean` file what a replayed block names. A place is the number of a word, or two numbers and distances from the
+starts of these words, for a part of a word or for several.
+-/
+private def noteNames (stx : Syntax) (names : Array Json) : TacticM Unit := do
+  let env ← getEnv
+  let words := wordsIn #[] stx
+  for entry in names do
+    let .ok entry := entry.getArr? | continue
+    let some (.ok name) := entry[0]?.map nameOfJson | continue
+    let name := ofRecordedName env name
+    for place in entry.extract 1 do
+      let place? := match place.getNat?, fromJson? (α := Nat × Nat × Nat × Nat) place with
+        | .ok number, _ => words[number]?
+        | _, .ok (first, before, last, after) => do
+          let (start, stop) := (← words[first]?, ← words[last]?)
+          return (min (start.1 + before) start.2, min (stop.1 + after) stop.2)
+        | _, _ => none
+      let some (start, stop) := place? | continue
+      let nothing : Substring.Raw := "".toRawSubstring
+      let ident := .ident (.original nothing ⟨start⟩ nothing ⟨stop⟩) nothing name []
+      -- Of all notes with a name, this one says the least besides, so that no linter takes it for more.
+      pushInfoLeaf (.ofOptionInfo { stx := ident, optionName := name, declName := name })
+
+private def addUses (uses : Array ModuleUse) : TacticM Unit := do
+  for use in uses do
+    let use := { use with }
+    if !(extraModUses.getState (asyncMode := .local) (← getEnv)).contains use then
+      modifyEnv (extraModUses.addEntry · use)
+
 private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recording : Recording) : TacticM (Except String Unit) := do
   let [effects, proof] := recording.text.splitOn "\n" | return .error "not replayed: the recording is broken"
   let effects : Except String Effects := Json.parse effects >>= fromJson?
-  let .ok { uses, messages, derived, named } := effects
+  let .ok { uses, messages, derived, named, names } := effects
     | return .error "not replayed: recorded by an earlier version"
   let .ok derived := derived.mapM nameOfJson | return .error "not replayed: the recording is broken"
   let .ok proof := proofOfText proof | return .error "not replayed: the recording is broken"
@@ -611,29 +703,62 @@ private def replay (stx : Syntax) (goal : MVarId) (locals : Array Expr) (recordi
     return .error "not replayed: a module that the proof uses isn't imported"
   let some proof := applyClosed? proof locals | return .error "not replayed: the recording is broken"
   goal.assign proof
-  for use in uses do
-    modifyEnv (extraModUses.addEntry · { use with })
+  addUses uses
+  noteNames stx (names.getD #[])
   printAgain stx messages
   return .ok ()
 
-/-- The constants at the head of all terms that Lean has noted for a text, or `none` if a part is missing. -/
-private partial def headsIn (assignment : PersistentHashMap MVarId InfoTree) (found : NameSet) : InfoTree → Option NameSet
-  | .context _ tree => headsIn assignment found tree
-  | .hole id => assignment.find? id >>= headsIn assignment found
-  | .node info trees =>
-    let found := match info with
-      | .ofTermInfo { expr, .. } => match expr.getAppFn.consumeMData with
-        | .const name _ => found.insert name
-        | _ => found
-      | _ => found
-    trees.foldlM (headsIn assignment) found
+/-- Goes through all that Lean has noted for a text. Returns `none` if a part is missing. -/
+private partial def foldNotes (assignment : PersistentHashMap MVarId InfoTree) (step : σ → Info → σ) (found : σ) :
+    InfoTree → Option σ
+  | .context _ tree => foldNotes assignment step found tree
+  | .hole id => assignment.find? id >>= foldNotes assignment step found
+  | .node info trees => trees.foldlM (foldNotes assignment step) (step found info)
+
+/-- The constants that a text names, as `noteNames` reads them. `first` is the number of notes that Lean had made before. -/
+private def namesOf (stx : Syntax) (first : Nat) : TacticM (Except String (Array Json)) := do
+  let { enabled, trees, assignment, .. } ← getInfoState
+  if !enabled then
+    return .error "not recorded: Lean doesn't note what the text names"
+  let step (found : Array (Name × Nat × Nat)) (info : Info) : Array (Name × Nat × Nat) :=
+    match constantOf? info, info.stx.getHeadInfo, info.stx.getPos?, info.stx.getTailPos? with
+    | some name, .original .., some start, some stop => found.push (name, start.byteIdx, stop.byteIdx)
+    | _, _, _, _ => found
+  let some found := (trees.toArray.extract first).foldlM (foldNotes assignment step) #[]
+    | return .error "not recorded: Lean hasn't noted all of what the text names"
+  let words := wordsIn #[] stx
+  let numbers : Std.HashMap (Nat × Nat) Nat := (words.mapIdx fun number word => (word, number)).foldl (init := {})
+    fun numbers (word, number) => numbers.insert word number
+  let env ← getEnv
+  let mut names : Array Name := #[]
+  let mut placesOf : NameMap (Array Json) := {}
+  for (name, start, stop) in found do
+    let place? : Option Json := match numbers[(start, stop)]? with
+      | some number => some number
+      | none => do
+        let first ← words.findIdx? fun word => word.1 ≤ start && start < word.2
+        let last ← words.findIdx? fun word => word.1 < stop && stop ≤ word.2
+        return toJson (first, start - words[first]!.1, last, stop - words[last]!.1)
+    let some place := place? | continue
+    let places := placesOf.find? name
+    if places.isNone then
+      names := names.push name
+    if !(places.getD #[]).contains place then
+      placesOf := placesOf.insert name ((places.getD #[]).push place)
+  return .ok <| names.map fun name =>
+    .arr (#[nameToJson (toRecordedName env name)] ++ (placesOf.find? name).getD #[])
 
 /-- What short names in the text stand for. `first` is the number of notes that Lean had made before. -/
 private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (Array (Name × String))) := do
   if !(← hasShortNames stx) then
     return .ok #[]
   let { enabled, trees, assignment, .. } ← getInfoState
-  let some heads := (trees.toArray.toSubarray first).toArray.foldlM (headsIn assignment) {}
+  let addHead (found : NameSet) (info : Info) : NameSet := match info with
+    | .ofTermInfo { expr, .. } => match expr.getAppFn.consumeMData with
+      | .const name _ => found.insert name
+      | _ => found
+    | _ => found
+  let some heads := (trees.toArray.extract first).foldlM (foldNotes assignment addHead) ({} : NameSet)
     | return .error "not recorded: Lean hasn't noted all of what the text names"
   if !enabled then
     return .error "not recorded: Lean doesn't note what the text names"
@@ -651,7 +776,7 @@ private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (
 
 /-- The text of a recording, or why there is none. -/
 private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before : Environment)
-    (messages : Array BlockMessage) (firstNote : Nat) :
+    (messages : Array BlockMessage) (uses : Array ExtraModUse) (names : Array Json) (firstNote : Nat) :
     TacticM (Except String String) := do
   let proof ← instantiateMVars (.mvar goal)
   if proof.hasExprMVar then
@@ -668,15 +793,13 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   let changed ← changedExtensions before (← getEnv)
   if !changed.isEmpty then
     return .error s!"not recorded: the block changes {changed}"
-  let old := usedModules before
-  let uses := (usedModules (← getEnv)).toList.toArray.filter (!old.contains ·)
-  let uses := uses.map fun use => { use with : ModuleUse }
+  let uses := (uses ++ (← usesOfHelpers before proof)).map fun use => { use with : ModuleUse }
   let derived := (addedNames before (← getEnv)).toArray.filter (isReservedName (← getEnv) ·)
   let named ← match ← shortNamesOf stx firstNote with
     | .ok named => pure named
     | .error reason => return .error reason
   let effects : Effects := {
-    uses, messages, derived := derived.map (nameToJson <| toRecordedName before ·)
+    uses, messages, names, derived := derived.map (nameToJson <| toRecordedName before ·)
     named := named.map fun (name, print) => (nameToJson (toRecordedName before name), print) }
   return (← proofToText (renameConstants (toRecordedName before) proof) |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
 
@@ -776,7 +899,8 @@ private def runBlock : Tactic := fun stx => do
   let traces := (← getTraceState).traces.size
   let notes := (← getInfoTrees).size
   -- With snapshots for an editor, the messages would go there, and couldn't be counted.
-  Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
+  let ((), uses) ← collectUses <|
+    Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
   let microseconds := ((← IO.monoNanosNow) - start) / 1000
   unless (← getUnsolvedGoals).isEmpty do
     countReason "not recorded: goals are left"
@@ -785,7 +909,9 @@ private def runBlock : Tactic := fun stx => do
   let messages? ← if (← getTraceState).traces.size != traces then pure none else newMessages stx messages
   let some messages := messages? | countReason "not recorded: the block has messages that can't be kept"
   let heartbeats ← IO.getNumHeartbeats
-  let recorded ← goal.withContext (record stx goal locals before messages notes)
+  let recorded ← match ← namesOf stx notes with
+    | .ok names => goal.withContext (record stx goal locals before messages uses names notes)
+    | .error reason => pure (.error reason)
   IO.setNumHeartbeats heartbeats
   match recorded with
   | .ok text =>

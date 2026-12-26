@@ -70,6 +70,14 @@ pub struct Recording {
     pub search_microseconds: u64,
 }
 
+impl Recording {
+    /// Whether it says all modules that its text uses, and all constants that the text names. Earlier versions left some out.
+    /// The first line of the worker's text shows it.
+    pub fn has_all_uses(&self) -> bool {
+        self.text.lines().next().is_some_and(|line| line.starts_with('{') && line.contains("\"names\":["))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingFile {
     pub lean_version: String,

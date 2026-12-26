@@ -64,7 +64,7 @@ private def runSimp (stx : Syntax) (isAll : Bool) : TacticM Syntax := do
     return stats.diag
   short.get
 
-/-- What a tactic suggests while it runs. Its messages and marks for the editor are removed. -/
+/-- What a tactic suggests while it runs. Its messages are removed. -/
 private def suggestionOf (act : TacticM Unit) : TacticM (Option String) := do
   let messages ← Core.getMessageLog
   let trees ← getResetInfoTrees
@@ -76,7 +76,7 @@ private def suggestionOf (act : TacticM Unit) : TacticM (Option String) := do
         | none => found
       | _ => found
   Core.setMessageLog messages
-  modifyInfoState fun state => { state with trees }
+  modifyInfoState fun state => { state with trees := trees ++ state.trees }
   return found
 
 private def textOf (stx : Syntax) : TacticM String :=
@@ -127,8 +127,21 @@ private partial def placeAt (info : SourceInfo) : Syntax → Syntax
   | .ident _ raw name resolved => .ident info raw name resolved
   | .node _ kind arguments => .node info kind (arguments.map (placeAt info))
 
+/-- The first line of a short form says what the original tactic does besides, as in a recorded proof. -/
+private def withEffects (before : Environment) (goal : MVarId) (uses : Array ExtraModUse) (names : Array Json)
+    (text : String) : TacticM String := do
+  let helpers ← usesOfHelpers before (← instantiateMVars (.mvar goal))
+  let effects : Effects := { uses := (uses ++ helpers).map ({ · with }), messages := #[], derived := #[], named := #[], names }
+  return (toJson effects).compress ++ "\n" ++ text
+
 private def runReplacement (stx : Syntax) (others : List MVarId) (text remaining : String) :
     TacticM (Except String Unit) := do
+  let (effects?, text) : Option Effects × String := match text.splitOn "\n" with
+    | first :: rest => match Json.parse first >>= fromJson? with
+      | .ok effects => (some effects, "\n".intercalate rest)
+      -- Recorded by an earlier version.
+      | .error _ => (none, text)
+    | [] => (none, text)
   let .ok parsed := Parser.runParserCategory (← getEnv) `tactic text
     | return .error "not replayed: the short form can't be read"
   let start ← Tactic.saveState
@@ -145,6 +158,9 @@ private def runReplacement (stx : Syntax) (others : List MVarId) (text remaining
   if (← fingerprintGoals (← newGoals others)) != some remaining then
     start.restore
     return .error "not replayed: the short form leaves other goals"
+  if let some { uses, names, .. } := effects? then
+    addUses uses
+    noteNames stx (names.getD #[])
   return .ok ()
 
 private def changeCosts (stx : Syntax) (change : Costs → Costs) : TacticM Unit :=
@@ -195,7 +211,7 @@ private def runSearch : Tactic := fun stx => do
   let countMessages : TacticM Nat := return (← Core.getMessageLog).toArray.size + (← getTraceState).traces.size
   let messages ← countMessages
   let notes := (← getInfoTrees).size
-  let short? ← try runAndShorten stx catch problem =>
+  let (short?, uses) ← try collectUses (runAndShorten stx) catch problem =>
     let microseconds ← microsecondsSince start
     changeCosts stx fun c =>
       { c with failed := c.failed + 1, failedMicroseconds := c.failedMicroseconds + microseconds }
@@ -207,11 +223,14 @@ private def runSearch : Tactic := fun stx => do
   if (← countMessages) != messages then
     countReason "not recorded: the tactic has messages"
     return
+  let .ok names ← namesOf stx notes
+    | countReason "not recorded: Lean hasn't noted all of what the text names"; return
   let some remaining ← fingerprintGoals (← newGoals others)
     | countReason "not recorded: the remaining goals aren't known completely"; return
   let recording := { declaration, goal := goalText, tactic := tacticText, remaining, microseconds, text := ""
                      kind := .replacement : Recording }
   if let some text := short? then
+    let text ← goal.withContext (withEffects before goal uses names text)
     let after ← Tactic.saveState
     initial.restore
     let start ← IO.monoNanosNow
@@ -230,7 +249,7 @@ private def runSearch : Tactic := fun stx => do
   if remaining != nothingLeft then
     countReason "not recorded: no short form, and goals are left"
     return
-  match ← goal.withContext (record stx goal locals before #[] notes) with
+  match ← goal.withContext (record stx goal locals before #[] uses names notes) with
   | .ok text => addBlock stx (.inr { recording with text, kind := .proof })
   | .error reason => countReason reason
 

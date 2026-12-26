@@ -21,6 +21,8 @@ pub struct Note {
     pub milliseconds: u64,
     /// How many proofs were replayed.
     pub replayed: u64,
+    /// Whether some of these recordings are of a version that didn't note all modules that a text uses.
+    pub has_incomplete_uses: bool,
     /// Other files that were read, with the hashes of their content.
     pub files_read: Vec<(PathBuf, u64)>,
 }
@@ -28,7 +30,10 @@ pub struct Note {
 fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
     let notes = notes.iter().map(|(module, note)| {
         let files: Vec<Value> = note.files_read.iter().map(|(path, hash)| json!([path, hash])).collect();
-        (module.clone(), json!([note.inputs, note.milliseconds, note.replayed, files, note.made_by]))
+        (
+            module.clone(),
+            json!([note.inputs, note.milliseconds, note.replayed, files, note.made_by, note.has_incomplete_uses]),
+        )
     });
     Value::Object(notes.collect()).to_string()
 }
@@ -42,6 +47,8 @@ fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
             made_by: note[4].as_u64().unwrap_or(0),
             milliseconds: note[1].as_u64()?,
             replayed: note[2].as_u64()?,
+            // The versions that didn't write it had only such recordings.
+            has_incomplete_uses: note[5].as_bool().unwrap_or(note[2].as_u64()? > 0),
             files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
         })
     };

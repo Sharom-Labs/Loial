@@ -71,6 +71,10 @@ already: `lake exe cache get` gets Mathlib.
 - A file with an error stops only what depends on it. The next run goes on with what isn't finished.
 - Exit code 0 means finished, 1 rejected by Lean or resting on `sorry` or an additional axiom, and 2 not checked.
 - `--fresh` replays no recorded proofs.
+- `incompleteUses` in the output of `--json` lists files that were built from recordings of an earlier version, which didn't note
+  all modules that a proof uses. Their proofs are checked, but `lake shake` and other tools for import lists can call a
+  needed import superfluous there. `loial build --fresh FILE...` corrects that. Files that are named in the command are listed also
+  if they are finished.
 
 ### Using Lake and Loial together
 

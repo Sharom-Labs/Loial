@@ -20,7 +20,7 @@ use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Event, Worker};
 use crate::workspace::{LeanArguments, Workspace};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,6 +83,9 @@ pub struct Summary {
     pub unfinished: Vec<Unfinished>,
     /// Proofs that were replayed instead of searched.
     pub replayed: u64,
+    /// Files whose compiled files don't say all modules that their text uses, because an earlier version of Loial has recorded
+    /// their proofs. Only files that were built now, or that somebody asked for by name.
+    pub incomplete_uses: Vec<String>,
     /// Why recordings of another checkout were of no use.
     pub recordings_problem: Option<String>,
     /// Finished files that rest on `sorry` or additional axioms.
@@ -219,6 +222,8 @@ struct Build<'request> {
     findings: KnownFindings,
     /// The project's modules that have an interface, in the order in which they got it.
     finished: Vec<usize>,
+    /// The files that this build has checked.
+    built: HashSet<String>,
     cache: Arc<Cache>,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
@@ -293,6 +298,9 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         summary.workers += last.workers;
         // Files that were built again have nothing replayed.
         summary.recordings_problem = last.recordings_problem;
+        summary.incomplete_uses.extend(last.incomplete_uses.into_iter().filter(|module| !exact.contains(module)));
+        summary.incomplete_uses.sort_unstable();
+        summary.incomplete_uses.dedup();
     }
     Ok(summary)
 }
@@ -350,6 +358,7 @@ fn build_with(
         notes,
         findings: KnownFindings::read(folder.join("axioms.json")),
         finished: Vec::new(),
+        built: HashSet::new(),
         cache,
         ready: Vec::new(),
         refused: HashSet::new(),
@@ -387,6 +396,7 @@ fn build_with(
     }
     build.summary.elapsed = start.elapsed();
     build.summary.recordings_problem = build.recordings_problem();
+    build.summary.incomplete_uses = build.incomplete_uses(&targets);
     let named: HashSet<&String> = build.summary.unfinished.iter().map(|file| &file.module).collect();
     let is_waiting =
         |&module: &usize| build.interfaces[module].is_none() && !named.contains(&build.plan.modules[module].name);
@@ -1205,7 +1215,8 @@ impl Build<'_> {
             }
         }
         let count = found.values().map(Vec::len).sum::<usize>();
-        for (module, recordings) in found {
+        for (module, mut recordings) in found {
+            recordings.sort_by_key(|recording| !recording.has_all_uses());
             let mut seen = HashSet::new();
             let recordings = recordings.into_iter().filter(|recording| seen.insert((recording.goal, recording.tactic)));
             let path = self.recording_path(module);
@@ -1229,6 +1240,16 @@ impl Build<'_> {
             known.extend(other.recordings.into_iter().filter(|other| !own.contains(&(other.goal, other.tactic))));
         }
         (known, Some(other.fingerprints))
+    }
+
+    fn incomplete_uses(&self, targets: &[String]) -> Vec<String> {
+        let is_named = |module: &str| {
+            !matches!(self.request.targets, Targets::Default) && targets.iter().any(|target| target == module)
+        };
+        let is_meant = |module: &&str| self.built.contains(*module) || is_named(module);
+        let has_some = |module: &&str| self.notes.get(*module).is_some_and(|note| note.has_incomplete_uses);
+        let finished = self.finished.iter().map(|&module| self.name(module)).filter(has_some).filter(is_meant);
+        finished.map(String::from).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     fn recordings_problem(&self) -> Option<String> {
@@ -1300,6 +1321,7 @@ impl Build<'_> {
         for field in ["messages", "recordings", "axioms"] {
             entry.as_object_mut().map(|entry| entry.remove(field));
         }
+        let recordings = recordings_from_answer(&details["recordings"], known)?;
         let milliseconds = sent.elapsed().as_millis() as u64;
         entry["step"] = "check".into();
         entry["module"] = self.name(module).into();
@@ -1313,6 +1335,7 @@ impl Build<'_> {
             milliseconds,
             made_by: FORMAT,
             replayed: details["replayed"].as_u64().unwrap_or(0),
+            has_incomplete_uses: !recordings.iter().all(Recording::has_all_uses),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
         };
         if details["ok"] == true {
@@ -1322,9 +1345,9 @@ impl Build<'_> {
             return Ok(());
         }
         self.summary.replayed += note.replayed;
+        self.built.insert(self.name(module).to_string());
         self.notes.insert(self.name(module).to_string(), note);
         let path = self.recording_path(module);
-        let recordings = recordings_from_answer(&details["recordings"], known)?;
         if recordings.is_empty() {
             let _ = std::fs::remove_file(&path);
             return Ok(());

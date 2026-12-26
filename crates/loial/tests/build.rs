@@ -1241,6 +1241,133 @@ fn counts(project: &Project, module: &str) -> (u64, u64) {
     (check["replayed"].as_u64().unwrap(), check["searched"].as_u64().unwrap())
 }
 
+/// The modules that a compiled file needs, as `uses.lean` finds them.
+fn uses(project: &Project, module: &str) -> [Vec<String>; 4] {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/uses.lean");
+    let file = format!(".lake/build/lib/lean/Small/{module}");
+    let output = project.run("lake", &["env", "lean", "--run", script, &file]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    ["noted", "used", "named", "linted"].map(|field| {
+        let mut entries: Vec<String> = answer[field].as_array().unwrap().iter().map(Value::to_string).collect();
+        entries.sort_unstable();
+        entries
+    })
+}
+
+/// A replayed file says that it needs what the text needs: modules of macros and of lemmas that leave no trace in a proof, and
+/// those of names that led to nothing. Tools that write import lists rely on that.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn replayed_files_need_the_same_modules() {
+    let project = Project::new("uses");
+    project.write_module("Tools", "module\n\npublic section\n\nmacro \"finish\" : tactic => `(tactic| omega)\n");
+    project.write_module("Twice", "module\n\n@[expose] public section\n\ndef twice (n : Nat) : Nat := 2 * n\n");
+    let lemma = |text: &str| format!("module\n\npublic import Small.Twice\n\n@[expose] public section\n\n{text}\n");
+    project.write_module("Rules", &lemma("@[simp] theorem twice_zero : twice 0 = 0 := rfl"));
+    project.write_module("Idle", &lemma("theorem idle (n : Nat) : twice n + 1 ≠ 0 := by omega"));
+    project.write_module("Fields", &lemma("theorem Nat.IsSmall.le {n : Nat} (h : n < 3) : n ≤ 3 := by omega"));
+    let head = "module\n\nimport Small.Tools\nimport Small.Rules\nimport Small.Idle\nimport Small.Fields\n\n";
+    // Lean notes a module once, and these come first.
+    let early = "def early : { n : Nat // twice 0 = n ∧ n < 1 } := ⟨0, by simp, by finish⟩\n\n";
+    let theorems = "theorem first : twice 0 + 0 = 0 ∧ True := by\n  simp   [idle] -- No comment.\n\n\
+        theorem second (n : Nat) (h : n < 3) : n ≤ 3 ∧ twice 0 = 0 := by\n  constructor\n  · finish\n  · simp\n\n\
+        theorem third (n : Nat) (h : n < 3) : n ≤ 3 ∧ twice 0 = 0 :=\n  ⟨by finish, by simp [idle]⟩\n\n\
+        theorem fourth (n : Nat) (h : n < 3) : n ≤ 3 := by\n  open Nat in exact IsSmall.le h\n";
+    let build = |module: &str, text: &str, options: &[&str]| {
+        project.write_module(module, text);
+        let (code, answer) = project.loial(options);
+        assert_eq!(code, 0);
+        assert_eq!(answer["incompleteUses"], serde_json::json!([]));
+        counts(&project, module)
+    };
+    // Only slow searches are recorded.
+    let parts: Vec<String> = (0..200).map(|number| format!("twice 0 + (n + {number}) = n + {number}")).collect();
+    let slow =
+        format!("theorem slow (n : Nat) : {} := by\n  constructor\n  all_goals simp [idle]\n", parts.join(" ∧ "));
+    let theorems = &format!("{theorems}\n{slow}");
+    let everything = ["--recordings", "searches"];
+    for (options, whole, part) in [(&everything[..0], "Whole", "Part"), (&everything[..], "Other", "Piece")] {
+        assert_eq!(build(whole, &format!("{head}{early}{theorems}"), options).0, 0);
+        // The proofs move to a file without the first command, and spaces and comments change.
+        let moved = theorems.replace("  simp   [idle] -- No comment.", "  -- A comment.\n  simp [ idle ]");
+        let (replayed, searched) = build(part, &format!("{head}{moved}"), options);
+        assert!(replayed > 0 && (searched == 0 || !options.is_empty()), "{replayed} {searched}");
+        let [noted, used, named, _] = uses(&project, part);
+        assert_eq!(project.loial(&[options, &["--fresh", &format!("Small/{part}.lean")]].concat()).0, 0);
+        assert_eq!(counts(&project, part).0, 0);
+        let [noted_by_lean, used_by_lean, named_by_lean, _] = uses(&project, part);
+        assert!(noted_by_lean.iter().any(|use_| use_.contains("Small.Rules")), "{noted_by_lean:?}");
+        let missing: Vec<_> = noted_by_lean.iter().filter(|use_| !noted.contains(use_)).collect();
+        // What only a helper of the search uses is noted.
+        let more = noted.iter().filter(|use_| !noted_by_lean.contains(use_));
+        let more: Vec<&str> = more.map(|use_| use_.trim_matches('"').split(' ').next().unwrap()).collect();
+        let is_used = |list: &[String], module: &str| list.iter().any(|name| name.trim_matches('"') == module);
+        assert!(more.iter().all(|module| is_used(&used_by_lean, module)), "{more:?}");
+        let lost = used_by_lean.iter().map(|name| name.trim_matches('"'));
+        let lost: Vec<&str> = lost.filter(|name| !is_used(&used, name) && !more.contains(name)).collect();
+        let unnamed: Vec<_> = named_by_lean.iter().filter(|name| !named.contains(name)).collect();
+        let nothing = missing.is_empty() && lost.is_empty() && unnamed.is_empty();
+        assert!(nothing, "not noted: {missing:?}\nnot used: {lost:?}\nnot named: {unnamed:?}");
+        assert_eq!(named, named_by_lean);
+    }
+}
+
+/// Linters that watch tactics say of a replayed proof that nothing in it ran. That must not get into the compiled file either.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn wrong_warnings_about_replays_are_not_kept() {
+    let project = Project::new("lints");
+    project.write_module(
+        "Lints",
+        "import Lean\nopen Lean Elab Command Linter\n\nregister_option linter.unusedTactic : Bool := { defValue := true }\n\n\
+         initialize addLinter { run := fun stx => do\n  if let some block := stx.find? (·.isOfKind ``Parser.Tactic.tacticSeq) then\n    \
+         logLint linter.unusedTactic block \"unused\" }\n",
+    );
+    let text = "import Small.Lints\n\ntheorem first (a b : Nat) : a + b = b + a := by omega\n";
+    let build = |text: &str| {
+        project.write_module("Linted", text);
+        let (code, answer) = project.loial(&["Small/Linted.lean"]);
+        assert_eq!(code, 0);
+        (counts(&project, "Linted"), answer["warnings"].as_u64().unwrap(), uses(&project, "Linted")[3].len())
+    };
+    assert_eq!(build(text), ((0, 1), 1, 1));
+    assert_eq!(build(&format!("{text}\ntheorem second : 1 < 2 := by decide\n")), ((1, 1), 1, 1));
+}
+
+/// Recordings of earlier versions don't say all that a text uses. They are still replayed, and each build says which files they
+/// are in.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn incomplete_uses_are_reported() {
+    let project = Project::new("incomplete-uses");
+    let path = project.folder.join(".lake/build/loial/recordings/Small/Leaf.cbor");
+    assert_eq!(project.loial(&[]).1["incompleteUses"], serde_json::json!([]));
+    let mut file = RecordingFile::read(&path).unwrap();
+    for recording in &mut file.recordings {
+        let (effects, proof) = recording.text.split_once('\n').unwrap();
+        let mut effects: Value = serde_json::from_str(effects).unwrap();
+        assert!(effects.as_object_mut().unwrap().remove("names").is_some());
+        recording.text = format!("{effects}\n{proof}");
+    }
+    file.write(&path).unwrap();
+    project.write_module("Leaf", &format!("{LEAF}\ntheorem more : 1 < 2 := by decide\n"));
+    let (none, leaf) = (serde_json::json!([]), serde_json::json!(["Small.Leaf"]));
+    let listed = |arguments: &[&str]| {
+        let (code, answer) = project.loial(arguments);
+        assert_eq!(code, 0);
+        (answer["replayed"].as_u64().unwrap(), answer["incompleteUses"].clone())
+    };
+    assert_eq!(listed(&[]), (1, leaf.clone()));
+    // Also if there is nothing to build, for files that are named.
+    assert_eq!(listed(&["Small/Leaf.lean", "Small/Base.lean"]), (0, leaf.clone()));
+    assert_eq!(listed(&[]), (0, none.clone()));
+    assert_eq!(listed(&["--fresh", "Small/Leaf.lean"]), (0, none.clone()));
+    assert_eq!(listed(&["Small/Leaf.lean"]), (0, none.clone()));
+    project.write_module("Leaf", &format!("{LEAF}\ntheorem more : 1 < 3 := by decide\n"));
+    assert_eq!(listed(&[]), (1, none.clone()));
+}
+
 /// Three parts, of which each has what it needs. The last one uses a macro of its own, and that uses another one.
 const PARTS: [&str; 3] = [
     "theorem First.adds (a b : Nat) : a + b = b + a := by omega\n\n\
