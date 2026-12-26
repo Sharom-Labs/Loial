@@ -118,12 +118,16 @@ A recording is replayed if the goal, the text of the proof, and what the text na
 kernel checks the proof again. But its text isn't run, so a replayed proof can count as checked although its text no longer
 works, after one of these changes:
 
-- What a search looks up by itself has changed, such as the `simp` lemmas or the value of a definition that is only in the goal.
+- What a search looks up by itself has changed, such as the `simp` lemmas or the value of a definition or instance that is
+  only in the goal.
+- A new import brings `simp` lemmas, instances, or rules for a macro that the text uses only through another macro.
 - A declaration that the text names has another attribute. Loial notices `reducible` and the like, and `elab_as_elim`.
 - The text uses a macro, and something that the macro's result names has changed. Loial notices a change of the macro itself.
 
 The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions, with the
 same limits.
+
+Proofs that move to a new file are replayed if their theorems keep their names.
 
 Each checkout of a project has its own recordings. `loial build --recordings-from FOLDER` also replays those of another one,
 for example in a new worktree, without changing them.

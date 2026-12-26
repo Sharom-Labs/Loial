@@ -3,16 +3,17 @@
 //! A file is a CBOR sequence of two values: a map that says how to read the rest, and an array of the recordings. Only
 //! this module knows the format; the Lean worker sends and gets text.
 
-use crate::cbor::Value;
+use crate::cbor::{Value, read_head};
 use std::fmt;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 /// Changes when the meaning or the layout of the entries changes.
 const FORMAT_VERSION: u64 = 1;
 
 /// Changes when the worker computes fingerprints in another way, so that earlier recordings fit no goal anymore. 1: without
-/// what `h.foo` stands for, among other things.
-pub const FINGERPRINTS: u64 = 2;
+/// what `h.foo` stands for, among other things. 2: all imports and all text above count, except for theorems.
+pub const FINGERPRINTS: u64 = 3;
 
 /// Two hashes with different seeds, as the worker computes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,6 +122,34 @@ impl RecordingFile {
         RecordingFile::decode(&bytes).map_err(|problem| format!("{}: {problem}", path.display()))
     }
 
+    /// The declarations with recordings, without reading their proofs, which are nearly all of the file.
+    pub fn declarations(path: &Path) -> std::io::Result<Vec<String>> {
+        // Most reads are of a few bytes between two texts that are skipped.
+        let mut input = BufReader::with_capacity(512, std::fs::File::open(path)?);
+        let skip = |input: &mut BufReader<std::fs::File>| match read_head(input)? {
+            (2 | 3, length) => input.seek_relative(i64::try_from(length).map_err(|_| std::io::ErrorKind::InvalidData)?),
+            _ => Ok(()),
+        };
+        let (_, entries) = read_head(&mut input)?;
+        for _ in 0..entries {
+            skip(&mut input)?;
+            skip(&mut input)?;
+        }
+        let (_, count) = read_head(&mut input)?;
+        let mut names = Vec::new();
+        for _ in 0..count {
+            let (_, fields) = read_head(&mut input)?;
+            let (_, length) = read_head(&mut input)?;
+            let mut name = String::new();
+            input.by_ref().take(length).read_to_string(&mut name)?;
+            names.push(name);
+            for _ in 1..fields {
+                skip(&mut input)?;
+            }
+        }
+        Ok(names)
+    }
+
     /// Writes the file under a temporary name first, so that a stopped build never leaves half a file.
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -210,6 +239,19 @@ mod tests {
     fn reads_what_it_wrote() {
         let file = example();
         assert_eq!(RecordingFile::decode(&file.encode()).unwrap(), file);
+    }
+
+    #[test]
+    fn finds_declarations_without_the_rest() {
+        let folder = crate::test_support::SourceTree::new(&[]);
+        let path = folder.root().join("Example.cbor");
+        let mut file = example();
+        file.recordings[1].text = "long ".repeat(1000);
+        file.recordings[1].declaration = "Library.other".into();
+        file.write(&path).unwrap();
+        assert_eq!(RecordingFile::declarations(&path).unwrap(), ["Library.example", "Library.other"]);
+        std::fs::write(&path, &file.encode()[..100]).unwrap();
+        assert!(RecordingFile::declarations(&path).is_err());
     }
 
     #[test]

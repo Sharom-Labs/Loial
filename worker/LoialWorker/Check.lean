@@ -59,6 +59,7 @@ private structure BuiltFile where
   commands : Language.Lean.CommandParsedSnapshot
   /-- With their recordings. -/
   blocks : Array Block
+  declared : Std.HashMap Nat Declared
 
 private initialize builtFiles : IO.Ref (Array BuiltFile) ← IO.mkRef #[]
 
@@ -263,7 +264,7 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
   if (HeaderSyntax.isModule header) != worker.settings.isModule then
     throw <| IO.userError s!"{request.source} and this worker don't both use the module system"
   worker.modules.addOrigins (areOwn := true) (request.origins?.getD #[])
-  let (state, report) ← match ← makeState (wantsSyntaxPrint := true) worker.settings worker.modules
+  let (state, report) ← match ← makeState (wantsSyntax := true) worker.settings worker.modules
       (worker.shared ++ worker.kept) imports with
     | .inl reason => return (worker, return json% { "ok": false, "refused": $(reason) })
     | .inr made => pure made
@@ -302,7 +303,9 @@ where
   let setup := request.setup
   let keeps := request.keeps?.getD false
   let options := if keeps then internal.cmdlineSnapshots.set options false else options
-  startSession setup.name inputCtx.inputString report.syntaxPrint request.recordings
+  let same := last.elim 0 fun file => (file.input.inputString.firstDiffPos inputCtx.inputString).byteIdx
+  let declared := (last.elim {} (·.declared)).filter fun _ one => one.stop.byteIdx < same
+  startSession setup.name inputCtx.inputString report.importedSyntax request.recordings declared
   let (snapshot, start, commands) ← startCommands inputCtx header parserState messages env options last
   let snapshots := Language.toSnapshotTree snapshot
   let messages ← collectMessages snapshots
@@ -315,6 +318,7 @@ where
   if keeps then
     let file := complete {
       name := setup.name, header := "", options := "", keys := #[], input := inputCtx, parserState, filesRead, start, commands
+      declared := recorded.declared
       blocks := recorded.blocks.filterMap fun block =>
         return { block with kept := some (← recorded.recordingOf? block) } }
     let old ← builtFiles.modifyGet fun files =>

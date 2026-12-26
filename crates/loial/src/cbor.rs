@@ -95,6 +95,22 @@ fn take<'input>(input: &mut &'input [u8], length: u64) -> Result<&'input [u8], S
     Ok(taken)
 }
 
+/// Reads the major type and the number at the start of a value.
+pub fn read_head(input: &mut impl std::io::Read) -> std::io::Result<(u8, u64)> {
+    let mut first = [0];
+    input.read_exact(&mut first)?;
+    let number = match first[0] & 0x1f {
+        small @ 0..=23 => u64::from(small),
+        size @ 24..=27 => {
+            let mut bytes = [0; 8];
+            input.read_exact(&mut bytes[8 - (1 << (size - 24))..])?;
+            u64::from_be_bytes(bytes)
+        }
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
+    };
+    Ok((first[0] >> 5, number))
+}
+
 fn decode_nested(input: &mut &[u8], depth: usize) -> Result<Value, String> {
     if depth > DEPTH_LIMIT {
         return Err("the data is nested too deeply".into());
@@ -139,6 +155,15 @@ fn decode_nested(input: &mut &[u8], depth: usize) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heads_read_alone_are_the_same() {
+        for number in [0, 23, 24, 255, 256, 65_535, 65_536, u64::MAX] {
+            let mut bytes = Vec::new();
+            encode_head(3, number, &mut bytes);
+            assert_eq!(read_head(&mut bytes.as_slice()).unwrap(), (3, number));
+        }
+    }
 
     fn encoded(value: &Value) -> Vec<u8> {
         let mut output = Vec::new();

@@ -73,6 +73,15 @@ private structure ModuleFacts where
   definesSyntax : Bool
   deriving Inhabited
 
+/-- What a module of the project adds to the syntax. -/
+private structure OwnSyntax where
+  print : Fingerprint
+  /-- The kinds of syntax for which this module has macros or elaborators. -/
+  kinds : Array Name := #[]
+  /-- Whether one of them comes from another module, so that a macro elsewhere can lead to it. -/
+  extendsOthers : Bool := false
+  deriving Inhabited
+
 public structure ReadModules where
   private artifacts : NameMap ImportArtifacts
   private known : IO.Ref (Std.HashMap String ReadModule)
@@ -85,8 +94,8 @@ public structure ReadModules where
   private sources : IO.Ref (Std.HashMap Name ModuleSource)
   /-- For modules that the driver knows, a hash of everything that they were made from. -/
   private origins : IO.Ref (Std.HashMap Name String)
-  /-- What `syntaxPrintOf` has found for modules of the project, with their origins. -/
-  private syntaxPrints : IO.Ref (Std.HashMap Name (String × Fingerprint))
+  /-- What `ownSyntaxOf` has found for modules of the project, with their origins. -/
+  private syntaxOfOwn : IO.Ref (Std.HashMap Name (String × OwnSyntax))
   /-- The modules of the project. The others belong to its dependencies. -/
   private ownModules : IO.Ref NameSet
 
@@ -110,7 +119,7 @@ public def ReadModules.withArtifacts (modules : ReadModules) (artifacts : NameMa
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
   return {
     artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
-    sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxPrints := ← IO.mkRef {}
+    sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxOfOwn := ← IO.mkRef {}
     ownModules := ← IO.mkRef {} }
 
 public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit := do
@@ -778,8 +787,8 @@ public structure StateReport where
   public extensionProblem : String := ""
   public resolveMilliseconds : Nat
   public buildMilliseconds : Nat
-  /-- What stands for the syntax, macros, and elaborators of the imports, if it was asked for. -/
-  public syntaxPrint : Fingerprint
+  /-- The syntax, macros, and elaborators of the imports, if it was asked for. -/
+  public importedSyntax : ImportedSyntax
 
 public def resolve (settings : ImportSettings) (modules : ReadModules) (imports : Array Import) :
     IO WantedModules := do
@@ -805,10 +814,18 @@ private def ReadModules.originOf (modules : ReadModules) (mod : Name) : IO Strin
   modules.origins.modify (·.insert mod origin)
   return origin
 
-/-- What a module adds to `syntaxExtensions`, and the declarations that this uses. -/
-private unsafe def syntaxIn (read : ReadModule) : Array String × Array Name := Id.run do
-  let mut texts := #[]
-  let mut names := #[]
+/-- What a module adds to `syntaxExtensions`. -/
+private structure SyntaxEntries where
+  texts : Array String := #[]
+  /-- The declarations that this uses. -/
+  names : Array Name := #[]
+  /-- The kinds that the module defines, and those for which it has macros or elaborators. -/
+  defined : NameSet := {}
+  kinds : NameSet := {}
+  deriving Inhabited
+
+private unsafe def syntaxIn (read : ReadModule) : SyntaxEntries := Id.run do
+  let mut found : SyntaxEntries := {}
   for (data, _) in read.parts ++ read.irParts do
     for (extension, entries) in data.entries do
       if !syntaxExtensions.contains extension then
@@ -816,19 +833,20 @@ private unsafe def syntaxIn (read : ReadModule) : Array String × Array Name := 
       for entry in entries do
         if extension == Parser.parserExtension.ext.name then
           let (place, entry) := placeOf (unsafeCast entry : ScopedEnvExtension.Entry Parser.ParserExtension.OLeanEntry)
-          match entry with
-          | .token token => texts := texts.push s!"{place} token {token}"
-          | .kind kind => texts := texts.push s!"{place} kind {kind}"
-          | .category category name behavior =>
-            texts := texts.push s!"{place} category {category} {name} {repr behavior}"
-          | .parser category name priority =>
-            texts := texts.push s!"{place} parser {category} {name} {priority}"
-            names := names.push name
+          let (text, name?) := match entry with
+            | .token token => (s!"token {token}", none)
+            | .kind kind => (s!"kind {kind}", none)
+            | .category category name behavior => (s!"category {category} {name} {repr behavior}", none)
+            | .parser category name priority => (s!"parser {category} {name} {priority}", some name)
+          found := { found with texts := found.texts.push s!"{place} {text}", names := found.names ++ name?.toArray }
+          if let .kind kind := entry then
+            found := { found with defined := found.defined.insert kind }
         else
           let (place, entry) := placeOf (unsafeCast entry : ScopedEnvExtension.Entry KeyedDeclsAttribute.OLeanEntry)
-          texts := texts.push s!"{place} {extension} {entry.key} {entry.declName}"
-          names := names.push entry.declName
-  return (texts, names)
+          found := { found with
+            texts := found.texts.push s!"{place} {extension} {entry.key} {entry.declName}"
+            names := found.names.push entry.declName, kinds := found.kinds.insert entry.key }
+  return found
 where
   /-- The namespace that has to be open. -/
   placeOf {α : Type} : ScopedEnvExtension.Entry α → String × α
@@ -840,15 +858,15 @@ Stands for the syntax, macros, and elaborators of a module of the project: what 
 functions of the project that they call. Everything that the module was made from would be too much: then a change of any
 definition at the bottom of a project would make all recordings above useless.
 -/
-private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (mod : Name) : IO Fingerprint := do
+private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (mod : Name) (entries : SyntaxEntries) :
+    IO Fingerprint := do
   let own ← modules.ownModules.get
-  let (entries, names) := unsafe syntaxIn (← modules.get mod)
   let find? := texts.find? mod
   let isOutside (name : Name) := return (← texts.moduleOf? mod name).any (!own.contains ·)
-  let (_, called, _) ← (names.forM (findCalled texts.env find? isOutside)).run ({}, none)
+  let (_, called, _) ← (entries.names.forM (findCalled texts.env find? isOutside)).run ({}, none)
   let infos ← called.toArray.filterMapM find?
   let table : NameMap ConstantInfo := infos.foldl (init := {}) fun all info => all.insert info.name info
-  let mut print := entries.foldl (init := default) fun print text => print.mix (fingerprintText text)
+  let mut print := entries.texts.foldl (init := fingerprintText mod.toString) fun print text => print.mix (fingerprintText text)
   let infos := infos.qsort fun a b => a.name.toString < b.name.toString
   let prints : FingerprintM Fingerprint := infos.foldlM (init := print) fun print info =>
     return print.mix (fingerprintText info.name.toString) |>.mix (← fingerprintConstant info)
@@ -865,34 +883,56 @@ private def ReadModules.syntaxPrintOf (modules : ReadModules) (texts : Texts) (m
   return print
 
 /--
-Stands for all syntax, macros, and elaborators that a file sees. Modules of dependencies count as a whole, because they
-rarely change.
+The syntax of the imports. For the project, that is what stands for each kind with macros or elaborators: all syntax that
+the module can see that defines them, because a macro's result can use it. Rules for a kind of another module count for every
+block, because the macros of still other modules can lead to them.
 -/
-private def ReadModules.syntaxPrint (modules : ReadModules) (wanted : WantedModules) (env : Environment) :
-    IO Fingerprint := do
-  let mut print := fingerprintText ""
-  let mut texts? : Option Texts := none
+private def ReadModules.importedSyntax (modules : ReadModules) (wanted : WantedModules) (env : Environment) :
+    IO ImportedSyntax := do
   let own ← modules.ownModules.get
+  let mut texts? : Option Texts := none
+  let mut found : Array (Name × OwnSyntax) := #[]
+  /- For each module, those in `found` that it sees, as the bits of a number. -/
+  let mut seen : Std.HashMap Name Nat := {}
+  let mut ofKinds : NameMap Nat := {}
+  let mut everywhere := 0
+  -- Imports come first.
   for mod in wanted.modules, facts in wanted.facts do
-    if !facts.definesSyntax then
+    if !own.contains mod.module || (found.isEmpty && !facts.definesSyntax) then
       continue
-    let origin ← modules.originOf mod.module
-    if !own.contains mod.module then
-      print := print.mix (fingerprintText s!"{mod.module} {origin}")
-      continue
-    let known := (← modules.syntaxPrints.get)[mod.module]?.filter (·.1 == origin)
-    let found ← match known with
-      | some (_, found) => pure found
-      | none =>
-        let texts ← match texts? with
-          | some texts => pure texts
-          | none => Texts.new env fun name => return (← modules.get name).parts.back?.map (·.1)
-        texts? := some texts
-        let found ← modules.syntaxPrintOf texts mod.module
-        modules.syntaxPrints.modify (·.insert mod.module (origin, found))
-        pure found
-    print := print.mix (fingerprintText mod.module.toString) |>.mix found
-  return print
+    let read ← modules.get mod.module
+    let mut sees := (read.parts.back?.elim #[] (·.1.imports)).foldl (init := 0) fun all imported =>
+      all ||| seen.getD imported.module 0
+    if facts.definesSyntax then
+      let origin ← modules.originOf mod.module
+      let mine ← match (← modules.syntaxOfOwn.get)[mod.module]?.filter (·.1 == origin) with
+        | some (_, mine) => pure mine
+        | none =>
+          let texts ← match texts? with
+            | some texts => pure texts
+            | none => Texts.new env fun name => return (← modules.get name).parts.back?.map (·.1)
+          texts? := some texts
+          let entries := unsafe syntaxIn read
+          let mine : OwnSyntax := {
+            print := ← modules.syntaxPrintOf texts mod.module entries, kinds := entries.kinds.toArray
+            extendsOthers := !entries.kinds.toArray.all entries.defined.contains }
+          modules.syntaxOfOwn.modify (·.insert mod.module (origin, mine))
+          pure mine
+      sees := sees ||| (1 <<< found.size)
+      found := found.push (mod.module, mine)
+      for kind in mine.kinds do
+        ofKinds := ofKinds.insert kind (sees ||| (ofKinds.find? kind).getD 0)
+      if mine.extendsOthers then
+        everywhere := everywhere ||| sees
+    seen := seen.insert mod.module sees
+  -- By name, because another import can change the order of the modules.
+  let sorted := (found.mapIdx fun number (name, mine) => (name.toString, number, mine.print)).qsort (·.1 < ·.1)
+  let together (bits : Nat) := sorted.foldl (init := fingerprintText "") fun all (_, number, print) =>
+    if bits.testBit number then all.mix print else all
+  return {
+    everywhere := together everywhere
+    ofKinds := ofKinds.foldl (init := {}) fun all kind bits => all.insert kind (together bits)
+    isOwn := own.contains, originOf := modules.originOf }
 
 /--
 The versions of the modules with initializers that this process has met first. Lean runs initializers once for each name of a
@@ -1019,7 +1059,7 @@ Makes a state that shows exactly what a file imports, from the kept state that n
 text if the file can't be checked in this process.
 -/
 public def makeState (settings : ImportSettings) (modules : ReadModules) (kept : Array KeptState)
-    (imports : Array Import) (wantsSyntaxPrint : Bool := false) : IO (String ⊕ KeptState × StateReport) := importing do
+    (imports : Array Import) (wantsSyntax : Bool := false) : IO (String ⊕ KeptState × StateReport) := importing do
   let start ← IO.monoMsNow
   let clock ← IO.mkRef (← IO.monoNanosNow)
   let lap (name : String) : IO Step := do
@@ -1062,7 +1102,7 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
     steps := steps ++ (← stepsOfState.get).2
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
-    syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted state.env else pure default
+    importedSyntax := ← if wantsSyntax then modules.importedSyntax wanted state.env else pure {}
     resolveMilliseconds := resolvedAt - start
     buildMilliseconds := (← IO.monoMsNow) - resolvedAt })
 

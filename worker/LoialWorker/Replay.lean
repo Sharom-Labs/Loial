@@ -210,6 +210,7 @@ private def passOn : Command.CommandElab := fun stx => do
 /-- Marks the proof of a plain theorem, so that `elabReusable` sees it with its goal. -/
 private def elabTheorem : Command.CommandElab := fun stx => do
   takePlace
+  noteDeclaration (← getEnv).mainModule stx
   let earlier ← earlierVersions.get
   let decl := stx[1]
   -- An example leaves nothing behind except for this warning, so it can't be switched off.

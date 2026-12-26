@@ -433,11 +433,29 @@ order in the file.
   it has explicit universes (`f.{0, 1}`), the order of the universe parameters counts as well. `h.foo`, `.foo`, and
   `open A in foo` say only after elaboration what they stand for. So a recording notes what Lean has found there and how it
   can be used, and a replay compares that. Lean's info trees have it, also if the finished proof doesn't.
-- **The syntax** that is active: a fingerprint of the syntax, macros, and elaborators of all imports, and of the text above in
-  the same file, without theorems. The same words can mean something else after a new macro. For a module of the project,
-  that is what its entries are for, their code, and the code of all functions of the project that they call. For a module
-  of a dependency, it is everything that the module was made from, because these rarely change. Comments above count, too,
-  because telling them from the content of strings would need Lean's parser.
+- **The surroundings**: what can make the same words mean something else. At first, all imports with syntax and all text above
+  except for theorems counted. Then one more import or an unrelated definition made every recording of a file useless, and so
+  did a new name for the file. Now these count:
+  - The scopes that are open, from `namespace`, `open`, and `open scoped`.
+  - The macros and elaborators for the kinds of syntax in the block. For a module of the project, that is what its entries are
+    for, their code, and the code of all functions of the project that they call, together with the same for all modules
+    of the project that it sees, since a macro's result can use their syntax. For a module of a dependency, it is everything that
+    the module was made from, because these rarely change.
+  - Macros and elaborators of the project for syntax of another module. They count for every block that imports them, because
+    the macros of still other modules can lead to them.
+  - From the text above in the same file, `attribute` commands, declarations with a `local` or `scoped` attribute or, except for
+    theorems, with an attribute that isn't known to be harmless, and every command that Loial doesn't know. `notation`, `macro`,
+    `syntax`, `elab`, and their rules count if the block has one of their symbols, or if the text of another one that
+    counts has it. A declaration counts if such a text names it.
+
+  Import lines, comments, `section`, `end`, `variable`, and `universe` don't count, and neither do other declarations. If they
+  change the statement, then the goal is another one, since the statement is always elaborated anew. New notation that reads the
+  block differently makes another tree of it. The name of local syntax contains the file and the command, so that part is left
+  out. Lean says where declarations are, and the text between them is split into commands by their form alone. A command
+  that Loial doesn't recognize counts, so a mistake there costs a search.
+  Two changes are no longer noticed. A new import can bring `simp` lemmas, instances, or rules of a dependency for syntax inside
+  a macro. And the value of a definition or instance in the same file can change if it is only in the goal, as was already the
+  case for one from another file.
   At first, modules of the project counted as a whole, too. Then one changed definition at the bottom of our library made
   nearly all recordings useless: every file above was searched again. The finer fingerprint doesn't see what an elaborator
   reads from tables, such as lists of theorems with an attribute, or how a name in a macro's result is understood.
@@ -446,6 +464,12 @@ order in the file.
   what the fingerprint misses can only leave a text that no longer proves its theorem by itself, and `--fresh` finds that.
 - Recordings of another checkout can be used, too (`--recordings-from`), because nothing in them or in the fingerprints depends
   on the folder. They are only read, and what fits is written to the project's own recordings. Its own ones come first.
+- A file that was never built and has no recordings gets those of theorems with the same last part of their names, from all
+  recordings of the project, also those of files that are gone. So proofs that move to a new file are replayed. The driver
+  doesn't know the goals, so it goes by names, and the worker compares goals and texts as always. It looks before it builds
+  anything, because the old file loses the recordings of what it no longer has, and writes what it finds at once, because the
+  new file may have errors at first. It doesn't find a theorem with another name, or one that moves to a file with recordings.
+  In a project with 742 files of recordings, this took 1.0 s for three new files. A build without new files doesn't do it.
 - A recording of the same declaration is tried first. One from another declaration can be used, too: its goal and text
   are the same, and the proof is checked in its new place.
 
@@ -477,13 +501,25 @@ Two kinds of blocks weren't recorded at first, although they were among the most
   nothing later can mean this definition. So a block may add nothing except for names that Lean has made up. If a block
   adds a definition `t.base` to a theorem `t`, a later theorem `t.u` can use it as `base`; such a block is never recorded.
 
+### Blocks inside a block
+
+After a change in a long proof, the whole block is searched again. Recording the `by` blocks inside it, too, would help less
+than expected. In 94 files of a project with long proofs, 112 blocks took 5 s or more, together 1,909 s. After a change outside
+of their inner blocks, replaying these would have saved 41 to 44 % at best, and after a change in the largest inner block 12 to
+13 %. A third of the long blocks would have saved less than 5 %. For blocks under 1 s it was 10 to 12 %. The times are
+elapsed ones on a busy machine, they assume that no inner goal changes, and in `loial check`, Lean already keeps the steps before
+the change. Many inner blocks can't be recorded, mostly because they leave goals.
+
+So this waits. If it is built, the work for it must not count as Lean's heartbeats. In that measurement, three files failed
+that pass otherwise. Their failing blocks try something hundreds of times, so the extra work probably used up the limit.
+
 ### Files
 
 - One file per Lean file, in the hidden folder `.loial/`, which mirrors the source tree. It isn't in version control.
   It is a build product that can ship with a release, and is made again by searching if it is missing.
 - CBOR, not compressed. A release packs all files together and compresses the archive with zstd.
-- The first value says how to read the rest: format version, Lean version, and compression, so that finished proofs can
-  be compressed (lz4, for example) if their size requires it.
+- The first value says how to read the rest: format version, Lean version, how fingerprints are computed, and compression, so
+  that finished proofs can be compressed (lz4, for example) if their size requires it.
 - An entry has the declaration's name, the fingerprints of the goal, of the tactic, and of the goals that remained, the
   kind, the recording, and the time that the search took. The remaining goals are needed for replacements: `simp only`
   can succeed and leave another goal than `simp` did, since it doesn't use the default `simprocs`

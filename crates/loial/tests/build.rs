@@ -1230,3 +1230,355 @@ fn folders_heartbeats_and_the_stack_are_those_of_the_project() {
     let output = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "src/Small/Deep.lean"]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
 }
+
+/// How many blocks of a module were replayed and searched when it was checked last.
+fn counts(project: &Project, module: &str) -> (u64, u64) {
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    let mut checks = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let name = format!("Small.{module}");
+    let check = checks.rfind(|entry| entry["step"] == "check" && entry["module"] == *name);
+    let check = check.unwrap_or_else(|| panic!("{module} wasn't checked"));
+    (check["replayed"].as_u64().unwrap(), check["searched"].as_u64().unwrap())
+}
+
+/// Three parts, of which each has what it needs. The last one uses a macro of its own, and that uses another one.
+const PARTS: [&str; 3] = [
+    "theorem First.adds (a b : Nat) : a + b = b + a := by omega\n\n\
+     theorem First.decides : 3 < 5 := by decide\n",
+    "section\nvariable (n : Nat)\n\n/-- A \"doc\" comment. -/\ndef Second.half : Nat := n / 2\n\n\
+     theorem Second.small : Second.half n ≤ n := by\n  unfold Second.half\n  omega\nend\n",
+    "namespace Third\nopen Nat\n\nlocal macro \"finish\" : tactic => `(tactic| omega)\n\
+     local syntax \"close\" \"it\" : tactic\nlocal macro_rules\n  | `(tactic| close it) => `(tactic| finish)\n\n\
+     set_option maxHeartbeats 1000000 in\n@[simp] theorem less (a b : Nat) (h : a < b) : a ≤ b := by close it\n\n\
+     theorem local_syntax (a : Nat) (h : a < 3) : a ≤ 7 := by\n  finish\nend Third\n",
+];
+
+/// Proofs are replayed in other surroundings: with more imports and definitions, in a file with another name, and in parts.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_are_replayed_in_other_surroundings() {
+    let project = Project::new("surroundings");
+    let whole = PARTS.join("\n");
+    // Its macros are for syntax of its own, so nobody else notices them.
+    project.write_module(
+        "Macros",
+        "macro \"other\" : tactic => `(tactic| trivial)\nmacro \"⟪\" t:term \"⟫\" : term => pure t\n",
+    );
+    project.write_module("Whole", &format!("import Small.Base\n\n{whole}"));
+    assert_eq!(project.loial(&[]).0, 0);
+    assert_eq!(counts(&project, "Whole"), (0, 5));
+    let build = |module: &str, text: &str| {
+        project.write_module(module, text);
+        assert_eq!(project.loial(&[]).0, 0);
+        counts(&project, module)
+    };
+    let imports = "import Small.Base\nimport Small.Macros\n";
+    assert_eq!(build("Whole", &format!("{imports}\n{whole}")), (5, 0), "with another import");
+    let more = "-- A comment with \"\n/-! More. -/\nnoncomputable section\nuniverse u v\nvariable {α : Type u}\n\
+                def unrelated (a : α) : α := a\ninstance : Inhabited (Fin 3) := ⟨0⟩\n\
+                @[simp] theorem unrelated_eq (a : α) : unrelated a = a := rfl\n\
+                structure Pair where\n  first : Nat\n  second : Nat\nend\nlocal notation \"⟦\" a \"⟧\" => unrelated a\n";
+    assert_eq!(build("Whole", &format!("{imports}{more}\n{whole}")), (5, 0), "with other commands above");
+    std::fs::remove_file(project.folder.join("Small/Whole.lean")).unwrap();
+    assert_eq!(build("Renamed", &format!("{imports}{more}\n{whole}")), (5, 0), "in a file with another name");
+    // The old file is gone long before its parts are built.
+    std::fs::remove_file(project.folder.join("Small/Renamed.lean")).unwrap();
+    std::fs::remove_file(project.folder.join(".lake/build/loial/recordings/Small/Whole.cbor")).unwrap();
+    assert_eq!(project.loial(&[]).0, 0);
+    project.write_module("First", &format!("{}\ntheorem wrong : 1 = 2 := by decide\n", PARTS[0]));
+    assert_eq!(project.loial(&[]).0, 1);
+    project.write_module("First", PARTS[0]);
+    project.write_module("Second", PARTS[1]);
+    project.write_module("Third", &format!("import Small.Second\n{}", PARTS[2]));
+    assert_eq!(project.loial(&[]).0, 0);
+    let all = ["First", "Second", "Third"].map(|part| counts(&project, part));
+    assert_eq!(all, [(2, 0), (1, 0), (2, 0)], "in parts");
+    // The old file stays, with less in it, and nothing says that its parts come first.
+    project
+        .write_module("Fourth", &whole.replace("Third", "Fourth").replace("Second", "Sixth").replace("First", "Fifth"));
+    assert_eq!(project.loial(&[]).0, 0);
+    let rename = |part: &str| part.replace("Third", "Fourth").replace("Second", "Sixth").replace("First", "Fifth");
+    project.write_module("Fourth", &rename(PARTS[2]));
+    project.write_module("Sixth", &rename(PARTS[1]));
+    assert_eq!(project.loial(&[]).0, 0);
+    assert_eq!([counts(&project, "Fourth"), counts(&project, "Sixth")], [(2, 0), (1, 0)]);
+    assert!(project.lake_agrees());
+}
+
+/// A process that stays doesn't run the commands above a change again. What they are still counts for the blocks below.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn commands_that_stay_count_for_new_blocks() {
+    let project = Project::new("staying");
+    let text = |last: &str| {
+        format!("import Small.Base\n\n{}\ntheorem last (a : Nat) (h : a < 3) : a ≤ 7 := by {last}\n", PARTS.join("\n"))
+    };
+    let file = ["Small/Whole.lean"];
+    let build = |text: &str| {
+        project.write_module("Whole", text);
+        assert_eq!(project.loial(&file).0, 0);
+        counts(&project, "Whole")
+    };
+    build(&text("omega"));
+    build(&text("exact Nat.le_trans (Nat.le_of_lt h) (by decide)"));
+    let whole = text("exact Nat.le_trans (Nat.le_of_lt h) (by decide)");
+    assert_eq!(build(&whole.replacen("import", "import Small.Leaf\nimport", 1)), (6, 0));
+}
+
+/// Most macros of a file are only for some of its proofs. The others are replayed without them, or after a change of them.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn local_macros_count_only_for_proofs_that_use_them() {
+    let project = Project::new("local-macros");
+    let part = |name: &str, tactic: &str| {
+        format!(
+            "local syntax \"{name}_it\" (term)? : tactic\nlocal macro_rules\n  | `(tactic| {name}_it) => `(tactic| {tactic})\n  \
+             | `(tactic| {name}_it $h) => `(tactic| first | exact $h | {tactic})\n\n\
+             theorem {name} : 2 + 2 = 4 := by {name}_it\n\n"
+        )
+    };
+    let infix = |value: &str| {
+        format!(
+            "local syntax:65 term:65 \" ⊕⊕ \" term:66 : term\nlocal macro_rules | `($a ⊕⊕ $b) => `({value})\n\n\
+             theorem sum : 2 + 2 = 4 := by\n  have := 1 ⊕⊕ 2\n  decide\n\n"
+        )
+    };
+    let build = |module: &str, text: &str| {
+        project.write_module(module, text);
+        assert_eq!(project.loial(&[]).0, 0);
+        counts(&project, module)
+    };
+    let (first, second, third) = (part("first", "decide"), part("second", "decide"), infix("$a + $b"));
+    build("Whole", &format!("{first}{second}{third}"));
+    assert_eq!(build("Whole", &format!("{first}{}{third}", part("second", "omega"))), (2, 1));
+    assert_eq!(build("Whole", &format!("{first}{}{}", part("second", "omega"), infix("$a * $b"))), (2, 1));
+    assert_eq!(build("First", &first), (1, 0));
+    assert_eq!(build("Third", &infix("$a * $b")), (1, 0));
+    // One rule for other syntax is enough to count for all proofs below, and `first` is above.
+    let mixed = format!(
+        "{first}local macro_rules\n  | `(tactic| first_it) => `(tactic| rfl)\n  | `(tactic| trivial) => `(tactic| rfl)\n\n"
+    );
+    assert_eq!(build("Whole", &format!("{mixed}{}", part("second", "omega"))), (1, 1));
+}
+
+/// A macro counts with the macros of other files that its result uses. New rules for syntax that was there before count, too.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn macros_of_several_files_count_together() {
+    let project = Project::new("several-macros");
+    let inner = |tactic: &str| format!("macro \"inner\" : tactic => `(tactic| {tactic})\n");
+    project.write_module("Inner", &inner("decide"));
+    project.write_module("Outer", "import Small.Inner\nmacro \"outer\" : tactic => `(tactic| inner)\n");
+    project.write_module("Rules", "macro_rules | `(tactic| trivial) => `(tactic| omega)\n");
+    let user = |imports: &str| {
+        format!("{imports}theorem first : 2 + 2 = 4 := by outer\n\ntheorem second : 2 + 3 = 5 := by decide\n")
+    };
+    project.write_module("User", &user("import Small.Outer\n"));
+    let build = || {
+        assert_eq!(project.loial(&[]).0, 0);
+        counts(&project, "User")
+    };
+    assert_eq!(build(), (0, 2));
+    project.write_module("Inner", &inner("omega"));
+    assert_eq!(build(), (1, 1));
+    // The order of the imports doesn't matter, and neither do macros of others.
+    project.write_module("Zero", "macro \"zero\" : tactic => `(tactic| rfl)\n");
+    project.write_module("User", &user("import Small.Zero\nimport Small.Outer\n"));
+    assert_eq!(build(), (2, 0));
+    // Any macro could lead to these rules.
+    project.write_module("User", &user("import Small.Outer\nimport Small.Rules\n"));
+    assert_eq!(build(), (0, 2));
+}
+
+/// Each case is a file before and after a change. Afterwards, none of its proofs may be replayed, although the words and the
+/// goals of the blocks are the same.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn changes_of_what_a_block_means_are_noticed() {
+    let project = Project::new("meanings");
+    project.write_module(
+        "Scoped",
+        "def Red.one : Nat := 1\ndef Blue.one : Nat := 2\nnamespace Quick\nscoped macro \"go\" : tactic => `(tactic| omega)\nend Quick\n\
+         namespace Slow\nscoped macro \"go\" : tactic => `(tactic| decide)\nend Slow\n\
+         @[simp] def g (n : Nat) : Nat := n\n",
+    );
+    let simple = "theorem t : (2 : Nat) + 2 = 4 := by";
+    let cases: [(&str, String, String); 12] = [
+        (
+            "Open",
+            format!("open Red\n{simple}\n  have := one\n  decide\n"),
+            format!("open Blue\n{simple}\n  have := one\n  decide\n"),
+        ),
+        ("OpenScoped", format!("open scoped Quick\n{simple} go\n"), format!("open scoped Slow\n{simple} go\n")),
+        ("Namespace", format!("namespace Quick\n{simple} go\n"), format!("namespace Slow\n{simple} go\n")),
+        ("Option", format!("{simple} decide\n"), format!("set_option maxRecDepth 700\n{simple} decide\n")),
+        (
+            "OptionIn",
+            format!("set_option maxRecDepth 600 in\n{simple} decide\n"),
+            format!("set_option maxRecDepth 700 in\n{simple} decide\n"),
+        ),
+        (
+            "Attribute",
+            "theorem h (n : Nat) : g n = n := rfl\nattribute [local simp] h\ntheorem t : g 2 = 2 := by simp\n".into(),
+            "theorem h (n : Nat) : g n = n := rfl\ntheorem t : g 2 = 2 := by simp\n".into(),
+        ),
+        (
+            "AttributeOfTheorem",
+            "@[local simp] theorem h (n : Nat) : g n = n := rfl\ntheorem t : g 2 = 2 := by simp\n".into(),
+            "theorem h (n : Nat) : g n = n := rfl\ntheorem t : g 2 = 2 := by simp\n".into(),
+        ),
+        (
+            "Notation",
+            format!("local notation \"two\" => (2 : Nat)\n{simple}\n  have := two\n  decide\n"),
+            format!("local notation \"two\" => (3 : Nat)\n{simple}\n  have := two\n  decide\n"),
+        ),
+        (
+            "Macro",
+            format!(
+                "local macro \"inner\" : tactic => `(tactic| decide)\nlocal macro \"outer\" : tactic => `(tactic| inner)\n{simple} outer\n"
+            ),
+            format!(
+                "local macro \"inner\" : tactic => `(tactic| omega)\nlocal macro \"outer\" : tactic => `(tactic| inner)\n{simple} outer\n"
+            ),
+        ),
+        (
+            "Rules",
+            format!(
+                "local syntax \"mine\" : tactic\nlocal macro_rules | `(tactic| mine) => `(tactic| decide)\n{simple} mine\n"
+            ),
+            format!(
+                "local syntax \"mine\" : tactic\nlocal macro_rules | `(tactic| mine) => `(tactic| omega)\n{simple} mine\n"
+            ),
+        ),
+        (
+            "RulesOfOthers",
+            format!("{simple} trivial\n"),
+            format!("local macro_rules | `(tactic| trivial) => `(tactic| omega)\n{simple} trivial\n"),
+        ),
+        (
+            "Helper",
+            format!(
+                "theorem helper : 4 = 4 := rfl\nlocal macro \"use_it\" : tactic => `(tactic| exact helper)\n{simple} use_it\n"
+            ),
+            format!(
+                "theorem helper : 2 + 2 = 4 := rfl\nlocal macro \"use_it\" : tactic => `(tactic| exact helper)\n{simple} use_it\n"
+            ),
+        ),
+    ];
+    let write = |second: bool| {
+        for (name, before, after) in &cases {
+            let text = if second { after } else { before };
+            // Their names must not meet.
+            project.write_module(
+                name,
+                &format!("import Small.Scoped\n{}", text.replace("theorem t ", &format!("theorem t{name} "))),
+            );
+        }
+    };
+    write(false);
+    assert_eq!(project.loial(&[]).0, 0);
+    // Another import makes a file be checked again, and shows that the blocks would be replayed.
+    project.write_module(
+        "Scoped",
+        &(std::fs::read_to_string(project.folder.join("Small/Scoped.lean")).unwrap() + "def more : Nat := 1\n"),
+    );
+    assert_eq!(project.loial(&[]).0, 0);
+    for (name, ..) in &cases {
+        assert_eq!(counts(&project, name), (1, 0), "{name} before");
+    }
+    write(true);
+    project.loial(&[]);
+    for (name, ..) in &cases {
+        assert_eq!(counts(&project, name).0, 0, "{name} after");
+    }
+}
+
+/// What no longer counts for a recording can still make its theorem false. Lean elaborates the statement anew, and then the
+/// goal is another one, or the kernel refuses the proof.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_theorem_that_becomes_false_is_never_replayed() {
+    let project = Project::new("false");
+    project.write_module("Two", "def number : Nat := 2\ninstance : Inhabited (Fin 3) := ⟨2⟩\n");
+    project.write_module("Three", "def number : Nat := 3\ninstance : Inhabited (Fin 3) := ⟨1⟩\n");
+    let cases = [
+        ("Import", "import Small.Two\ntheorem t : number = 2 := by decide\n", "Small.Two", "Small.Three"),
+        (
+            "ImportedInstance",
+            "import Small.Two\ntheorem t : (default : Fin 3) = 2 := by decide\n",
+            "Small.Two",
+            "Small.Three",
+        ),
+        ("Definition", "def f : Nat := 2\ntheorem t : f = 2 := by decide\n", ":= 2\n", ":= 3\n"),
+        (
+            "Below",
+            "def f : Nat := 2\ndef g : Nat := f\ntheorem t : g = 2 := by decide\n",
+            "f : Nat := 2",
+            "f : Nat := 3",
+        ),
+        (
+            "Instance",
+            "structure A where\n  n : Nat\n  deriving DecidableEq\ninstance : Add A := ⟨fun a _ => a⟩\n\
+             theorem t : (A.mk 1 + A.mk 2) = A.mk 1 := by decide\n",
+            "fun a _ => a",
+            "fun _ a => a",
+        ),
+        (
+            "Structure",
+            "structure A where\n  n : Nat := 2\ntheorem t : ({} : A).n = 2 := by decide\n",
+            "Nat := 2\n",
+            "Nat := 3\n",
+        ),
+        (
+            "Theorem",
+            "theorem h (n : Nat) (_ : n < 2) : n * n < 3 := by\n  have : n = 0 ∨ n = 1 := by omega\n  rcases this with rfl | rfl <;> decide\n\
+             theorem t (n : Nat) (_ : n < 2) : n * n < 3 := by\n  apply h\n  assumption\n",
+            "n < 2) : n * n < 3 := by\n  have",
+            "n < 1) : n * n < 3 := by\n  have",
+        ),
+        ("Variable", "variable (n : Nat) (h : n = 2)\ninclude h\ntheorem t : n < 3 := by omega\n", "n = 2", "n = 3"),
+        ("BinderType", "variable (n : Fin 3)\ntheorem t : n.val < 3 := by omega\n", "Fin 3", "Fin 4"),
+        (
+            "Section",
+            "section\nvariable (n : Fin 3)\ntheorem t : n.val < 3 := by omega\nend\n",
+            "(n : Fin 3)\n",
+            "(n : Fin 3)\nend\nsection\nvariable (n : Fin 4)\n",
+        ),
+        (
+            "Universe",
+            "universe u\nvariable (a : Type u)\ntheorem t (x : a) : x = x := by exact rfl\n",
+            "universe u\n",
+            "universe v\n",
+        ),
+        ("Comment", "def f : Nat := 2 -- + 1\ntheorem t : f = 2 := by decide\n", "-- + 1", "+ 1"),
+        (
+            "Namespace",
+            "namespace A\ndef f : Nat := 2\nend A\nnamespace B\ndef f : Nat := 3\nend B\nopen A\ntheorem t : f = 2 := by decide\n",
+            "open A",
+            "open B",
+        ),
+        (
+            "Notation",
+            "local notation \"two\" => (2 : Nat)\ntheorem t : two = 2 := by decide\n",
+            "(2 : Nat)",
+            "(3 : Nat)",
+        ),
+    ];
+    let text = |name: &str, text: &str| text.replace("theorem t ", &format!("theorem t{name} "));
+    for (name, before, ..) in cases {
+        project.write_module(name, &text(name, before));
+    }
+    assert_eq!(project.loial(&[]).0, 0);
+    for (name, before, old, new) in cases {
+        assert!(before.contains(old), "{name}");
+        project.write_module(name, &text(name, &before.replacen(old, new, 1)));
+    }
+    let expected: Vec<String> = cases.iter().map(|case| format!("Small.{}", case.0)).collect();
+    let mut expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, names(&answer["unfinished"])), (1, expected.clone()));
+    // Lean says the same of each.
+    let (code, answer) = project.loial(&["--fresh"]);
+    assert_eq!((code, names(&answer["unfinished"])), (1, expected));
+}

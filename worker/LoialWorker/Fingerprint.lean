@@ -40,12 +40,27 @@ public def Fingerprint.text (hash : Fingerprint) : String :=
 
 public instance : ToString Fingerprint := ⟨Fingerprint.text⟩
 
-/-- The fingerprint of a tactic: its words and symbols, without spaces and comments. -/
+/--
+The fingerprint of a tactic: its words and symbols, without spaces and comments. The names of local syntax have a part that
+says in which file and command it is, and that doesn't count.
+-/
 public partial def fingerprintSyntax : Syntax → Fingerprint
   | .missing => seeded 40
   | .atom _ value => (seeded 41).mix (fingerprintText value)
   | .ident _ _ name _ => (seeded 42).mix (fingerprintText name.eraseMacroScopes.toString)
-  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (fingerprintText kind.toString))
+  | .node _ kind arguments => arguments.foldl (·.mix <| fingerprintSyntax ·) ((seeded 43).mix (fingerprintText (privateToUserName kind.eraseMacroScopes).toString))
+
+/-- The syntax, macros, and elaborators that a file imports. -/
+public structure ImportedSyntax where
+  /-- What matters for every block. -/
+  public everywhere : Fingerprint := fingerprintText ""
+  /-- What matters for blocks with syntax of a kind, from modules of the project. -/
+  public ofKinds : Std.HashMap Name Fingerprint := {}
+  /-- Whether a module belongs to the project. -/
+  public isOwn : Name → Bool := fun _ => false
+  /-- What a module of a dependency was made from. -/
+  public originOf : Name → IO String := fun _ => pure ""
+  deriving Inhabited
 
 public structure State where
   /-- By address, so that shared parts are visited once. -/

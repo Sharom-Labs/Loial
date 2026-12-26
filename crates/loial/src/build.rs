@@ -242,6 +242,33 @@ struct Build<'request> {
     stopped: Option<String>,
 }
 
+/// The last parts of the names of a file's theorems. It doesn't matter if some of them aren't names, because a recording is
+/// only used for the same goal and text.
+fn theorem_names(text: &str) -> HashSet<String> {
+    let mut words = text.split_whitespace();
+    let mut names = HashSet::new();
+    while let Some(word) = words.next() {
+        if word == "theorem" || word == "lemma" {
+            let name = words.clone().next().unwrap_or_default();
+            let name = name.split([':', '(', '{', '[', '⦃']).next().unwrap_or_default().trim_end_matches('.');
+            names.extend(name.rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string));
+        }
+    }
+    names
+}
+
+/// All files with recordings in a folder and below it, also those of files that are gone.
+fn find_recordings(folder: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            find_recordings(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "cbor") {
+            files.push(path);
+        }
+    }
+}
+
 fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
     result.map_err(|problem| format!("{}: {problem}", path.display()))
 }
@@ -342,6 +369,7 @@ fn build_with(
     build.write_log(&json!({"step": "plan", "milliseconds": build.start.elapsed().as_millis() as u64}))?;
     build.find_finished()?;
     build.write_log(&json!({"step": "find finished files"}))?;
+    build.find_moved_recordings()?;
     let result = build.run();
     write_notes(&request.root, &build.notes)?;
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
@@ -1117,6 +1145,62 @@ impl Build<'_> {
 
     fn recording_path(&self, module: usize) -> PathBuf {
         recordings_folder(&self.request.root).join(relative_module_path(self.name(module), "cbor"))
+    }
+
+    /// Gives files that were never built the recordings of theorems with the same names, whichever files these were in. So
+    /// proofs that move to a new file are replayed. This happens before anything is built, because the old file loses the
+    /// recordings of what it no longer has. What is found is written at once, for the case that the new file has errors at first.
+    fn find_moved_recordings(&mut self) -> Result<(), String> {
+        let is_new = |&module: &usize| {
+            self.interfaces[module].is_none()
+                && self.plan.is_own(module)
+                && !self.is_fresh(module)
+                && !self.notes.contains_key(self.name(module))
+                && !self.recording_path(module).exists()
+        };
+        let mut new: Vec<(usize, HashSet<String>)> = Vec::new();
+        for module in (0..self.interfaces.len()).filter(is_new) {
+            let names =
+                std::fs::read_to_string(&self.plan.modules[module].source.path).map(|text| theorem_names(&text));
+            new.extend(names.ok().filter(|names| !names.is_empty()).map(|names| (module, names)));
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let last_part = |name: &str| name.rsplit('.').next().unwrap_or_default().to_string();
+        let mut files = Vec::new();
+        find_recordings(&recordings_folder(&self.request.root), &mut files);
+        files.sort();
+        let mut found: HashMap<usize, Vec<Recording>> = HashMap::new();
+        for path in &files {
+            let Ok(declarations) = RecordingFile::declarations(path) else { continue };
+            let declarations: HashSet<String> = declarations.iter().map(|name| last_part(name)).collect();
+            if new.iter().all(|(_, names)| names.is_disjoint(&declarations)) {
+                continue;
+            }
+            let Some(file) = RecordingFile::read(path).ok().filter(|file| file.fingerprints == FINGERPRINTS) else {
+                continue;
+            };
+            for recording in file.recordings {
+                let name = last_part(&recording.declaration);
+                for (module, _) in new.iter().filter(|(_, names)| names.contains(&name)) {
+                    found.entry(*module).or_default().push(recording.clone());
+                }
+            }
+        }
+        let count = found.values().map(Vec::len).sum::<usize>();
+        for (module, recordings) in found {
+            let mut seen = HashSet::new();
+            let recordings = recordings.into_iter().filter(|recording| seen.insert((recording.goal, recording.tactic)));
+            let path = self.recording_path(module);
+            let file = RecordingFile::new(self.plan.workspace.lean_version.clone(), recordings.collect());
+            at(file.write(&path), &path)?;
+        }
+        self.write_log(&json!({
+            "step": "find moved recordings", "files": files.len(), "found": count,
+            "milliseconds": start.elapsed().as_millis() as u64
+        }))
     }
 
     /// The recordings of a file, and what another checkout has besides. A file that can't be read has none.

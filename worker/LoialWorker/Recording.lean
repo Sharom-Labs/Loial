@@ -2,6 +2,8 @@ module
 
 public import Lean.Elab.Tactic.Basic
 public import LoialWorker.Fingerprint
+public import LoialWorker.Above
+import LoialWorker.Initializers
 import LoialWorker.Places
 import LoialWorker.ProofText
 import Lean.ExtraModUses
@@ -97,26 +99,36 @@ public structure Session where
   /-- What all replays took together, without the kernel's check. -/
   public replayMicroseconds : Nat := 0
   private text : String
-  /-- What stands for the syntax, macros, and elaborators of the imports. -/
-  private syntaxPrint : Fingerprint
-  /-- The fingerprint of the text above a command, by the start of the command. -/
-  private above : Std.HashMap Nat Fingerprint := {}
+  private importedSyntax : ImportedSyntax
+  /-- The declarations of the file so far, by their starts. -/
+  public declared : Std.HashMap Nat Declared := {}
+  /-- What is above a command, by its start. -/
+  private above : Std.HashMap Nat Above := {}
 
-public def Session.new (text : String) (syntaxPrint : Fingerprint) (recordings : Array Recording) : Session :=
+public def Session.new (text : String) (importedSyntax : ImportedSyntax) (recordings : Array Recording) : Session :=
   let known := (recordings.mapIdx fun number recording => (number, recording)).foldr (init := {})
     fun (number, recording) known => known.alter (recording.goal, recording.tactic) fun others =>
       some ((number, recording) :: others.getD [])
-  { known, text, syntaxPrint }
+  { known, text, importedSyntax }
 
 /-- One for each file that is being checked. Its proofs run in parallel, so changes must be single steps. -/
 private initialize sessions : IO.Ref (NameMap Session) ← IO.mkRef {}
 
-public def startSession (file : Name) (text : String) (syntaxPrint : Fingerprint) (recordings : Array Recording) :
-    BaseIO Unit :=
-  sessions.modify (·.insert file (Session.new text syntaxPrint recordings))
+/-- `declared` are the declarations in commands that needn't run again. -/
+public def startSession (file : Name) (text : String) (importedSyntax : ImportedSyntax) (recordings : Array Recording)
+    (declared : Std.HashMap Nat Declared) : BaseIO Unit :=
+  sessions.modify (·.insert file { Session.new text importedSyntax recordings with declared })
+
+/-- Notes where a declaration of a file is, before it is elaborated. -/
+public def noteDeclaration (file : Name) (stx : Syntax) : BaseIO Unit :=
+  sessions.modify fun all => match all.find? file with
+    | some session => match declaredBy? session.text stx with
+      | some one => all.insert file { session with declared := session.declared.insert one.start.byteIdx one }
+      | none => all
+    | none => all
 
 public def endSession (file : Name) : BaseIO Session :=
-  sessions.modifyGet fun all => ((all.find? file).getD (Session.new "" default #[]), all.erase file)
+  sessions.modifyGet fun all => ((all.find? file).getD (Session.new "" {} #[]), all.erase file)
 
 public def Session.withBlocks (session : Session) (blocks : Array Block) : Session :=
   { session with blocks }
@@ -168,26 +180,51 @@ public def textWithout (text : String) (parts : Array (String.Pos.Raw × String.
       last := next
   return left.push (String.Pos.Raw.extract text last before)
 
+private partial def addKindsAndSymbols (found : NameSet × Std.HashSet String) : Syntax → NameSet × Std.HashSet String
+  | .atom _ symbol => (found.1, found.2.insert symbol)
+  | .node _ kind parts => parts.foldl addKindsAndSymbols (found.1.insert kind, found.2)
+  | _ => found
+
 /--
-The fingerprint of everything above the current command, except for other theorems. The same words in a block can mean something else
-after a new notation, macro, `open`, or option.
+What can make the words of a block mean something else: the open scopes, the macros and elaborators for its syntax, and what
+is above it in the file. New notation can only read the words in another way, and then the syntax is another one.
 -/
-private def fingerprintAbove : TacticM Fingerprint := do
+private def fingerprintSurroundings (stx : Syntax) : TacticM Fingerprint := do
   let env ← getEnv
   let some session := (← sessions.get).find? env.mainModule | return default
-  let some (start : Nat) := (← getOptions).get? commandStart | return default
-  if let some known := session.above[start]? then
-    return known
-  let fileMap := session.text.toFileMap
-  let mut theorems := #[]
-  for (name, range) in declRangeExt.getState (asyncMode := .local) env do
-    if (env.findAsync? name).any (·.kind matches .thm) && isTheoremCommand session.text fileMap range then
-      theorems := theorems.push (fileMap.ofPosition range.range.pos, fileMap.ofPosition range.range.endPos)
-  let left := textWithout session.text theorems ⟨start⟩
-  let words := left.toList.flatMap fun part => (part.splitToList Char.isWhitespace).filter (!·.isEmpty)
-  let print := session.syntaxPrint.mix (fingerprintText (" ".intercalate words))
-  changeSession fun session => { session with above := session.above.insert start print }
-  return print
+  let imported := session.importedSyntax
+  let (kinds, symbols) := addKindsAndSymbols ({}, {}) stx
+  let mut print := (fingerprintText Lean.versionString).mix imported.everywhere
+  -- All extensions with scopes have the same ones open.
+  let scopes := match (Parser.parserExtension.ext.getState (asyncMode := .local) env).stateStack with
+    | top :: _ => top.activeScopes
+    | [] => {}
+  for scope in (scopes.toArray.map (·.toString)).qsort (· < ·) do
+    print := print.mix (fingerprintText s!"in {scope}")
+  let mut entries := #[]
+  for kind in kinds do
+    if let some own := imported.ofKinds[kind]? then
+      entries := entries.push (kind.toString, own)
+    let names := (Elab.macroAttribute.getEntries env kind).map (·.declName) ++
+      (Elab.Term.termElabAttribute.getEntries env kind).map (·.declName) ++ (tacticElabAttribute.getEntries env kind).map (·.declName)
+    for name in names do
+      let some number := env.getModuleIdxFor? name
+        -- Those of this file count with its text, and those in the program with Lean's version.
+        | continue
+      let some module := env.header.moduleNames[number]? | continue
+      if isLeanModule module || imported.isOwn module then
+        continue
+      entries := entries.push (s!"{kind} {name}", fingerprintText (← imported.originOf module))
+  for (text, entry) in entries.qsort (·.1 < ·.1) do
+    print := print.mix (fingerprintText text) |>.mix entry
+  let some (start : Nat) := (← getOptions).get? commandStart | return print
+  let above ← match session.above[start]? with
+    | some above => pure above
+    | none =>
+      let above := Above.new session.text (session.declared.toArray.map (·.2)) ⟨start⟩
+      changeSession fun session => { session with above := session.above.insert start above }
+      pure above
+  return (above.mattersFor symbols).foldl (init := print) fun print text => print.mix (fingerprintText text)
 
 /-- Set while the outermost block runs, because its proof contains those of the blocks inside. -/
 private def insideBlock : Name := `loial.insideBlock
@@ -546,11 +583,11 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   return (← proofToText proof |> pure).map ((toJson effects).compress ++ "\n" ++ ·)
 
 /--
-The fingerprint of a block: its text, what is above it, what the names in it stand for, and the options. If the text would mean something
+The fingerprint of a block: its text, what gives it its meaning, what the names in it stand for, and the options. If the text would mean something
 else today, or if a name is gone, it is another block.
 -/
 private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
-  let mut print := (← fingerprintAbove).mix (fingerprintSyntax stx)
+  let mut print := (← fingerprintSurroundings stx).mix (fingerprintSyntax stx)
   let levels ← Term.getLevelNames
   let namesUniverses := (stx.find? (·.isOfKind ``Parser.Term.explicitUniv)).isSome
   for name in namesIn stx do
