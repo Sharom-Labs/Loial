@@ -351,6 +351,29 @@ fn files_with_ordinary_initializers_share_a_process() {
     assert_same_as_lake(&project);
 }
 
+/// Files without `module` see all of what they import. Once, the shared state left such imports out, so each file that didn't
+/// fit an earlier one's state read all of them again.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_without_module_start_from_a_shared_state() {
+    let project = Project::new("without-module");
+    for name in ["Base", "Middle", "Leaf", "Old"] {
+        std::fs::remove_file(project.folder.join(format!("Small/{name}.lean"))).unwrap();
+    }
+    for (file, imports) in [("One", "Lean"), ("Two", "Lean"), ("Three", "Small.One"), ("Four", "Small.Two")] {
+        let theorem = file.to_lowercase();
+        project.write_module(file, &format!("import {imports}\n\ntheorem {theorem} : 1 + 1 = 2 := rfl\n"));
+    }
+    let (code, answer) = project.loial(&[]);
+    assert_eq!((code, &answer["built"]), (0, &4.into()), "{answer}");
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    let steps = log.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    let checks: Vec<Value> = steps.filter(|step| step["step"] == "check").collect();
+    assert_eq!(checks.len(), 4);
+    assert!(checks.iter().all(|check| check["addedModules"].as_u64().unwrap() < 10), "{log}");
+    assert_same_as_lake(&project);
+}
+
 /// A worker refuses a file with unknown state only after it has made the state after the imports, which takes seconds with a
 /// large package. So the others that see the same don't try.
 #[test]

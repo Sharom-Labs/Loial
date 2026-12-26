@@ -1075,14 +1075,20 @@ private structure Counts where
   runtime : Nat := 0
   comptime : Nat := 0
   irParts : Nat := 0
+  all : Nat := 0
 
-/-- Modules that a file sees with `import all` aren't counted: such files are few. -/
-private def countModules (files : Array WantedModules) : Std.HashMap Name Counts := Id.run do
+/--
+Whether a module can be in a shared state. Files with `import all` are few in projects that use the module system. A file
+without `module` sees everything that way.
+-/
+private def canShare (settings : ImportSettings) (mod : ImportedModule) : Bool := !settings.isModule || !mod.importAll
+
+private def countModules (settings : ImportSettings) (files : Array WantedModules) : Std.HashMap Name Counts := Id.run do
   let one (condition : Bool) := if condition then 1 else 0
   let mut counts : Std.HashMap Name Counts := {}
   for file in files do
     for mod in file.modules do
-      if !mod.importAll then
+      if canShare settings mod then
         let count := counts.getD mod.module {}
         counts := counts.insert mod.module {
           seen := count.seen + 1
@@ -1091,7 +1097,8 @@ private def countModules (files : Array WantedModules) : Std.HashMap Name Counts
           code := count.code + one mod.needsIRTrans
           runtime := count.runtime + one (mod.irPhases != .comptime)
           comptime := count.comptime + one (mod.irPhases != .runtime)
-          irParts := count.irParts + one (!mod.irParts.isEmpty) }
+          irParts := count.irParts + one (!mod.irParts.isEmpty)
+          all := count.all + one mod.importAll }
   return counts
 
 /--
@@ -1102,20 +1109,20 @@ of a module only what all files see of it for which the state is meant, because 
 public def sharedStates (settings : ImportSettings) (modules : ReadModules) (files : Array (Array Import)) :
     IO (Array KeptState) := importing do
   let files ← files.mapM (resolve settings modules)
-  let counts := countModules files
+  let counts := countModules settings files
   let mut states := #[]
   let half := (files.size + 1) / 2
   for enough in if half == files.size then [half] else [files.size, half] do
     let isChosen (name : Name) := counts[name]?.any (·.seen ≥ enough)
     let size := counts.fold (init := 0) fun size name _ => if isChosen name then size + 1 else size
     let fitting := files.filter fun file =>
-      (file.modules.filter fun mod => !mod.importAll && isChosen mod.module).size == size
+      (file.modules.filter fun mod => canShare settings mod && isChosen mod.module).size == size
     let some first := fitting[0]? | continue
-    let counts := countModules fitting
+    let counts := countModules settings fitting
     let mut chosen := #[]
     let mut chosenFacts := #[]
     for mod in first.modules, facts in first.facts do
-      if mod.importAll || !isChosen mod.module then
+      if !canShare settings mod || !isChosen mod.module then
         continue
       let count := counts.getD mod.module {}
       let read ← modules.get mod.module
@@ -1123,10 +1130,11 @@ public def sharedStates (settings : ImportSettings) (modules : ReadModules) (fil
       let irPhases :=
         if count.runtime == count.seen && count.comptime == count.seen then .all
         else if count.comptime == count.seen then .comptime else .runtime
+      let importAll := count.all == count.seen
       chosen := chosen.push {
-        module := mod.module, importAll := false, isExported := count.exported == count.seen, isMeta := false
+        module := mod.module, importAll, isExported := count.exported == count.seen, isMeta := false
         irPhases, hasData, needsIRTrans := count.code == count.seen
-        parts := if hasData then read.parts else #[]
+        parts := if importAll then mod.parts else if hasData then read.parts else #[]
         irParts := if count.irParts == count.seen then read.irParts else #[] }
       chosenFacts := chosenFacts.push facts
     states := states.push (← stateOf true settings modules #[{ module := `Init }] chosen chosenFacts)
