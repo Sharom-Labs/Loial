@@ -351,6 +351,24 @@ fn files_with_ordinary_initializers_share_a_process() {
     assert_same_as_lake(&project);
 }
 
+/// At first, only one file of a new project can be checked. The worker has to plan for those that come after it, too, or it
+/// would be replaced as soon as they are ready.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_new_project_needs_one_worker_of_each_kind() {
+    let project = Project::new("one-worker");
+    project.write_module("First", "module\n\npublic theorem first : 1 + 1 = 2 := by decide\n");
+    for number in 0..20 {
+        let text = format!("module\n\nimport Small.First\n\ntheorem next{number} : 1 + 1 = 2 := first\n");
+        project.write_module(&format!("Next{number}"), &text);
+    }
+    let (code, answer) = project.loial(&["-j", "2"]);
+    assert_eq!(code, 0, "{answer}");
+    let log = std::fs::read_to_string(project.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+    // `Small.Old` has no `module`, so it needs a worker of its own kind.
+    assert_eq!(log.matches("\"step\":\"worker\"").count(), 2, "{log}");
+}
+
 /// An importer that needs `Registers` only for its compiled code doesn't know the module of names in `Hidden` that aren't
 /// compiled, such as projections. That is no reason to think that the initializer may do anything.
 #[test]

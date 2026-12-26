@@ -559,15 +559,18 @@ impl Build<'_> {
     }
 
     /// The files that a new worker has to plan for: none, if the plan has all that are ready. If only a few are, these are
-    /// often the only ones: a changed proof usually changes nothing for importers. Else, all that are left.
+    /// often the only ones: a changed proof usually changes nothing for importers. Else, all that are left, and also if many
+    /// of those have never been built: a worker that didn't plan for them would soon be replaced.
     fn files_to_plan(&self, kind: &Kind) -> Vec<usize> {
         let ready: Vec<usize> = self.ready.iter().copied().filter(|&module| self.kind(module) == *kind).collect();
         if ready.iter().all(|&module| self.turn(module).is_some()) {
             Vec::new()
-        } else if self.summary.workers == 0 && ready.len() <= 2 * self.request.settings.jobs.count() {
-            ready
         } else {
-            self.open_files(kind)
+            let few = 2 * self.request.settings.jobs.count();
+            let open = self.open_files(kind);
+            let is_new = |&&module: &&usize| self.plan.record(module, None, &self.cache).is_none();
+            let are_few = ready.len() <= few && open.iter().filter(is_new).take(few + 1).count() <= few;
+            if self.summary.workers == 0 && are_few { ready } else { open }
         }
     }
 
