@@ -27,8 +27,10 @@ pub struct Made {
     pub interface: Interface,
     /// Declarations that are new or gone, or that say something else than in the last build.
     pub changed: BTreeSet<String>,
-    /// Theorems whose proofs were taken from an earlier version. The kernel has checked them, but their text wasn't run.
+    /// Theorems whose proofs were taken from an earlier version. Their text wasn't run.
     pub untested: Vec<String>,
+    /// Those of them that the kernel had accepted in an earlier check. It wasn't asked again.
+    pub skipped: Vec<String>,
     pub findings: Findings,
     pub answer: Value,
 }

@@ -108,7 +108,9 @@ A line for a project's `AGENTS.md`:
 
 An answer covers the file and everything that it imports. Files that import it are counted if they see a change, and
 `--importers` checks them. If the answer says that proofs were taken from an earlier version, the kernel has checked them
-for today's statements, but their text wasn't run. `--fresh` runs it.
+for today's statements, but their text wasn't run. If the kernel has accepted a proof in an earlier check and nothing that it
+could notice has changed since, it isn't asked again, and the answer counts such proofs separately. `--fresh` runs all texts, and
+the kernel checks everything. So does `loial build`, except that it replays recordings.
 
 `sorry` is always rejected, and so are additional axioms, wherever they are among the imports. A project can allow axioms in
 its `loial.json`: `{"axioms": ["Project.trusted", "Project.native.*"]}`.

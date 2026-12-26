@@ -2,6 +2,7 @@ module
 
 public import Lean.Elab.Command
 public import LoialWorker.Fingerprint
+import LoialWorker.Passed
 import LoialWorker.Places
 import LoialWorker.Recording
 import all Lean.DeclarationRange
@@ -24,7 +25,7 @@ the text could notice:
 - everything that the proof uses says the same.
 
 Whether a search would still succeed isn't tested, so the answer says which proofs were reused. The kernel checks them
-again.
+again, unless it has accepted them before and would see nothing new (`Passed.lean`).
 -/
 
 namespace Loial
@@ -155,9 +156,10 @@ private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : Strin
         return false
   return true
 
-/-- `position` is that of the theorem's name in the current text. -/
-private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.Raw) (expected : Expr) :
-    TermElabM (Option Expr) := do
+/-- `position` is that of the theorem's name in the current text. `canHold` says whether the proof can be in a theorem of its
+own while the command runs. -/
+private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.Raw) (expected : Expr)
+    (canHold : Bool) : TermElabM (Option Expr) := do
   let some name ← Term.getDeclName? | return none
   let some (.thmInfo info) := earlier.constants[name]? | return none
   if earlier.texts.find? name != some text || earlier.withMessages.contains name ||
@@ -179,12 +181,15 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   if !(earlier.stillHolds (← getEnv) proof && earlier.stillHolds (← getEnv) statement) then
     return none
   reusedProofs.modify (·.push name)
+  if canHold then
+    if let some holder ← addReusedProof info.levelParams name statement proof then
+      return some (mkAppN holder locals)
   return some (proof.beta locals)
 
 private def elabReusable : Term.TermElab := fun stx expected? => do
   if let some expected := (if debug.skipKernelTC.get (← getOptions) then none else expected?) then
     for earlier in ← earlierVersions.get do
-      if let some proof ← proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected then
+      if let some proof ← proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected !stx[2].isMissing then
         return proof
   Term.elabTerm stx[1] expected?
 
@@ -232,8 +237,12 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   -- Without the same text there is nothing to reuse, and Lean's own way can continue a changed proof in its middle.
   unless earlier.any (·.allTexts.contains text) do
     throwUnsupportedSyntax
-  let marked := mkNode replayKind #[.atom (.synthetic first last) text, value[1]]
+  -- Attributes and new kinds of comments can run code of the user that looks at the proof before the command ends.
+  let canHold := stx[0][1].isNone && !doc.verso.get (← getOptions)
+  let marked := mkNode replayKind #[.atom (.synthetic first last) text, value[1], if canHold then mkNullNode else .missing]
+  let before ← getEnv
   elabMarked (stx.setArg 1 (decl.setArg 3 (value.setArg 1 marked)))
+  modifyEnv (withoutHolders before)
 
 /-- Lean adds the task of a proof first, and then that of its check by the kernel. -/
 private def elabInTurn : Command.CommandElab := fun stx => do

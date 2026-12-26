@@ -49,6 +49,8 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         "removed": report.removed,
         "untested": report.untested,
         "untested_names": report.untested_names,
+        "skipped": report.skipped,
+        "skipped_names": report.skipped_names,
         "importers": {
             "checked": report.importers_checked,
             "failed": report.importers_failed,
@@ -117,9 +119,13 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
             if number(&report["untested"]) > 0 {
                 let proofs = plural(number(&report["untested"]), "proof");
                 let names = short_list(&report["untested_names"], style);
-                parts.push(format!(
-                    "{proofs} from earlier versions, checked by the kernel and not run (--fresh runs them): {names}"
-                ));
+                parts.push(format!("{proofs} from earlier versions, not run (--fresh runs them): {names}"));
+                let skipped = number(&report["skipped"]);
+                parts.push(match number(&report["untested"]).saturating_sub(skipped) {
+                    _ if skipped == 0 => "the kernel has checked them now".into(),
+                    0 => "the kernel has checked them in an earlier check, and not again now".into(),
+                    now => format!("the kernel has checked {now} of them now, and {skipped} only in an earlier check"),
+                });
             }
         }
         (_, 0) => {}

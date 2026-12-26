@@ -3,6 +3,7 @@ module
 public import LoialWorker.Check
 import all LoialWorker.Check
 import LoialWorker.Facts
+import LoialWorker.Passed
 import LoialWorker.Recording
 import LoialWorker.Replay
 import all Lean.Environment
@@ -85,6 +86,8 @@ private structure Finished where
   /-- Theorems whose proofs were taken from an earlier version, and those of them that have errors now. -/
   untested : Array String := #[]
   misfits : Array String := #[]
+  /-- Reused proofs that the kernel wasn't asked about, because it had accepted them before. -/
+  skipped : Array String := #[]
   /-- Lines of commands without a name, such as examples, that rest on `sorry`. -/
   unproved : Array Nat := #[]
 
@@ -109,7 +112,7 @@ Lean gives no message for a command that is stopped. So once a command has run o
 and its results aren't used.
 -/
 private def reportCommands (input : Parser.InputContext) (first : Language.Lean.CommandParsedSnapshot)
-    (old : Std.HashSet USize) (untested : Array String) (start limit : Nat) : IO Outcome := do
+    (old : Std.HashSet USize) (untested skipped : Array String) (session : PassingSession) (start limit : Nat) : IO Outcome := do
   let since (time : Nat) : IO Nat := return ((← IO.monoNanosNow) - time) / 1000000
   let mut result : Finished := { last := first }
   let mut command := first
@@ -157,6 +160,11 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
       result := { result with untested := result.untested ++ name.toArray }
       if commandErrors > 0 then
         result := { result with misfits := result.misfits ++ name.toArray }
+    -- For a command that didn't run again, the kernel wasn't asked either, so what was left out there is still left out.
+    let isSkipped ← if isOld then pure (name.any skipped.contains) else
+      pure <| isReused && (← session.skippedTheorems).any fun known => name.any (·.toName.isSuffixOf known)
+    if isSkipped then
+      result := { result with skipped := result.skipped ++ name.toArray }
     if name.isSome || !messages.isEmpty then
       send (json% {
         "event": "command",
@@ -272,22 +280,24 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let compiled ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.back?.map (·.1)
   let compiled := compiled.join
   let changed := request.changed.foldl (init := ({} : NameSet)) fun names name => names.insert name.toName
+  let session ← startPassing request.text startState.env (last.map (·.passed))
   let compiledProofs := do
     guard !request.fresh
     return Earlier.ofCompiled (← request.compiledText) (← compiled) changed
   let good := last.bind (·.goodProofs) <|> compiledProofs
   reusedProofs.set #[]
   earlierVersions.set <| ((last.map (·.proofs)).toArray ++ good.toArray).map (·.without request.distrusted)
-  let replays := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
-  if replays then
+  let canReplay := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
+  if canReplay then
     startReplays name request.text report.importedSyntax request.recordings
   discard <| takeFilesRead name
   let commands ← Language.Lean.processCommands input startParser startState (continued.map fun file =>
     (file.input, file.commands))
   let commands := commands.get
   let old := continued.elim {} fun file => Std.HashSet.ofArray (allCommands file.commands)
-  let outcome ← reportCommands input commands old (continued.elim #[] (·.untested)) start request.limitMilliseconds
-  let session ← endSession name
+  let outcome ← reportCommands input commands old (continued.elim #[] (·.untested)) (continued.elim #[] (·.skipped))
+    session start request.limitMilliseconds
+  let replays ← endSession name
   let filesRead := (continued.elim #[] (·.filesRead)) ++ (← takeFilesRead name)
   let result := json% {
     "leanVersion": $(Lean.versionString),
@@ -298,8 +308,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "steps": $(report.steps),
     "checkedMilliseconds": $(← since start),
     "filesRead": $(filesReadToJson filesRead),
-    "replayed": $(session.blocks.size),
-    "reasons": $(Json.mkObj <| session.reasons.toList.map fun (reason, count) => (reason, toJson count))
+    "replayed": $(replays.blocks.size),
+    "reasons": $(Json.mkObj <| replays.reasons.toList.map fun (reason, count) => (reason, toJson count))
   }
   let .finished finished := outcome
     -- The last finished check stays the one to continue from.
@@ -310,14 +320,17 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let hadMessages := declRangeExt.getState (asyncMode := .sync) env |>.foldl (init := ({} : NameSet)) fun names name _ =>
     if finished.withMessages.any (·.toName.isSuffixOf (privateToUserName name)) then names.insert name else names
   let proofs := Earlier.ofEnvironment request.text env hadMessages
+  let passed ← session.finish env
   let file : OpenFile := {
-    name, header := headerText, options := optionsText, keys := state.keys, filesRead, untested := finished.untested
-    input, parserState := startParser, start := startState, commands, proofs
-    goodProofs := if finished.errors == 0 then none else good }
+    name, header := headerText, options := optionsText, keys := state.keys, filesRead, untested := finished.untested, skipped := finished.skipped
+    input, parserState := startParser, start := startState, commands, proofs, passed
+    hasErrors := finished.errors != 0
+    goodProofs := if finished.errors == 0 then none else good <|> last.bind fun last =>
+      if last.hasErrors then none else some last.proofs }
   let opened := (worker.opened.filter (·.name != name)).push file
   worker := { worker with opened := opened.extract (opened.size - openFilesLimit) }
   let result := result.mergeObj (json% {
-    "ok": $(finished.errors == 0), "helperName": $(helperName.map toString), "errors": $(finished.errors), "untested": $(finished.untested),
+    "ok": $(finished.errors == 0), "helperName": $(helperName.map toString), "errors": $(finished.errors), "untested": $(finished.untested), "skipped": $(finished.skipped),
     "misfits": $(finished.misfits), "unproved": $(finished.unproved) })
   if finished.errors != 0 then
     return (worker, result)

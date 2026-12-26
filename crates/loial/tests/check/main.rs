@@ -6,6 +6,7 @@
 mod changes;
 #[path = "../common/mod.rs"]
 mod common;
+mod passed;
 mod replays;
 
 use common::{worker_folder, worker_path};

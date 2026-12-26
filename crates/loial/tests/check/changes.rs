@@ -21,7 +21,7 @@ const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\
 pub struct Twins {
     /// One for Loial, and one for Lake.
     pub folders: [PathBuf; 2],
-    settings: PathBuf,
+    pub settings: PathBuf,
 }
 
 impl Twins {
@@ -70,8 +70,12 @@ impl Twins {
     }
 
     pub fn check(&self, arguments: &[&str]) -> (i32, String) {
+        self.run(&[&["check"], arguments, &["-j", "2"]].concat())
+    }
+
+    pub fn run(&self, arguments: &[&str]) -> (i32, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-        command.arg("check").args(arguments).args(["-j", "2"]).current_dir(&self.folders[0]);
+        command.args(arguments).current_dir(&self.folders[0]);
         command.env("LOIAL_SETTINGS", &self.settings).env_remove("LOIAL_JOBS");
         read(command.output().unwrap())
     }

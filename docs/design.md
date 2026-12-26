@@ -21,13 +21,14 @@ The question is "Did we prove what we wanted to prove?" So a result counts as eq
 Steps of a proof search, the finished proofs, the order of modules, and the bytes of compiled files may differ.
 
 **Loial never calls something checked that Lean would reject.** There is one exception, and Loial says when it applies:
-a proof that is reused or replayed is checked by the kernel, but whether its search would still succeed today isn't
-tested. The answer counts these proofs. `--fresh` and every release run without that. This covers only what a search looks
-up by itself, such as the list of `simp` lemmas. If the goal or something that the text names has changed for a tactic, the
-text runs. Two changes of that kind still get past Loial today: another attribute of a declaration that the text names,
-apart from `reducible` and the like and `elab_as_elim`, and, in `loial build`, a change of something that the text names
-only through a macro. The macro itself counts. `crates/loial/tests/cases` has all ways we know in which Loial once
-accepted what Lean rejects, or understood it in another way. A test compares both on each of them.
+a proof that is reused or replayed is checked by the kernel, now or earlier on the same content, but whether its search
+would still succeed today isn't tested. The answer counts these proofs. `--fresh` and every release run without that.
+This covers only what a search looks up by itself, such as the list of `simp` lemmas. If the goal or something that the
+text names has changed for a tactic, the text runs. Two changes of that kind still get past Loial today: another
+attribute of a declaration that the text names, apart from `reducible` and the like and `elab_as_elim`, and, in `loial
+build`, a change of something that the text names only through a macro. The macro itself counts.
+`crates/loial/tests/cases` has all ways we know in which Loial once accepted what Lean rejects, or understood it in
+another way. A test compares both on each of them.
 
 ## Parts
 
@@ -399,14 +400,53 @@ a command that a macro makes runs normally.
 
 **The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
 proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
-same, and if everything that the text or the proof names still says the same. Names and kinds of variables count here, too,
-which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is wrong,
-although the old proof still fits. The text of the proof isn't run then. The kernel checks the
-proof in today's surroundings, and the answer names the theorems whose proofs were taken over in this way, in the file and in what it
-imports. `--fresh` runs all texts. If the kernel refuses a proof, that says nothing about the text, so Loial runs it. Helpers that the text would have
-made, such as `f.congr_simp`, can be missing then. Lean makes them in the file that names them, and `loial build` always
-makes them again. This
-needs no files of its own, and works for the first check.
+same, and if everything that the text or the proof names still says the same. Names and kinds of variables count here,
+too, which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is
+wrong, although the old proof still fits. The text of the proof isn't run then. The kernel checks the proof in today's
+surroundings, unless it has done exactly that before (see below), and the answer names the theorems whose proofs were
+taken over in this way, in the file and in what it imports. `--fresh` runs all texts. If the kernel refuses a proof,
+that says nothing about the text, so Loial runs it. Helpers that the text would have made, such as `f.congr_simp`, can
+be missing then. Lean makes them in the file that names them, and `loial build` always makes them again. This needs no
+files of its own, and works for the first check.
+
+**In `loial check`, the kernel isn't asked twice about the same proof.** Someone who edits a file checks it again and
+again. The commands before the edit don't run again, but all below do, and for reused proofs most of that time was the
+kernel's. A worker remembers which reused proofs the kernel has accepted, and leaves a check out if the kernel would see
+nothing new. That holds only if all of these are the same as at the time when it accepted the proof:
+
+- the name, the universe parameters, the statement, and the proof itself,
+- every constant of the file that these name, with its kind, statement, and value, and in turn everything that those
+  name. This includes constructors, recursors, axioms, safety, and hints for unfolding. Proofs of other theorems count,
+  too: the kernel can unfold a theorem, and there are proofs that it accepts only because of how another theorem is
+  proved,
+- the constants from imports. They have to be the same table in memory, so after any change in an import, in the options
+  of the project, or in the header, the kernel checks everything again,
+- the kernel's limits, `maxHeartbeats` and `maxRecDepth`.
+
+Everything is compared in full, constant by constant, and not by hashes. The names and kinds of bound variables are the
+only thing that is left out, because the kernel doesn't look at them. Files that don't import `Init` always go to the
+kernel, which knows constants such as `Nat.add` by their names. In the versions of Lean that Loial supports, the kernel
+runs no compiled code. If a version had `Lean.reduceBool`, Loial would leave out nothing.
+
+What the record is trusted for: that this process has given exactly this theorem to Lean's kernel, with these constants,
+and that the kernel has returned without an error. The entry is made after that, and it counts for later checks only
+once the whole check has ended. A stopped check leaves nothing. A theorem that was added while `debug.skipKernelTC` was
+on is never in the record. Nothing else can make an entry: neither a build, a compiled file, a recording, nor a file on
+the disk. The record is only in the memory of the worker, together with the last version of each open file. So there is
+no file that could be damaged, edited, copied from another project, or written by half, and another worker, version of
+Lean, or set of packages, which all mean a new process, starts with nothing. The price is that the first check of a file
+after a start asks the kernel about everything. A record on the disk would have to replace the comparison by hashes of
+everything below a proof, and would make the disk a part of what has to be trusted.
+
+`loial build` and `--fresh` ask the kernel about everything, and use nothing that a check has left out: results of
+checks are in a folder of their own, which no build reads, and `--fresh` takes none of them that has a reused proof. The
+answer counts these proofs separately (`skipped` and `skipped_names` in `--json`), also those in imports.
+
+Lean's own way of adding a theorem can't leave the kernel out for a single one. The option for it would hold for
+everything in the command, and the text could see it. So while the command runs, the reused proof is in a theorem
+`foo._loialProof`, which Loial adds itself, and `foo` only names it. This `foo` always goes to the kernel. Then `foo`
+gets the proof itself, for the elaborator and for the kernel, and the other theorem is gone. A theorem with attributes
+takes the usual way, because their code could look at the proof in between.
 
 A file that has never been built has no last version, and such a file, for example one part of a file that was split, is where
 people begin to edit. For its first check, `loial check` takes recordings of builds: those of the file, and for theorems without
@@ -699,7 +739,8 @@ changes nothing for importers. Planning for the whole library took 12 s of the 1
 
 ## Trust
 
-- The kernel checks every proof, also with recordings.
+- The kernel checks every proof, also with recordings. Only `loial check` leaves out a check that the same process has
+  seen it do before, on the same content.
 - A standard build must accept the project. A comparison mode builds it both ways and reports every difference.
 - If a worker fails, `lean` checks the files that it had.
 

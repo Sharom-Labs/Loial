@@ -83,6 +83,9 @@ pub struct Report {
     pub untested: u64,
     /// Their names, with those of the file itself first.
     pub untested_names: Vec<String>,
+    /// Those of them that the kernel had accepted in an earlier check, so that it wasn't asked again.
+    pub skipped: u64,
+    pub skipped_names: Vec<String>,
     pub importers_checked: u64,
     pub importers_failed: Vec<String>,
     /// Files that import this one, directly or not, and that see a change. They weren't checked.
@@ -107,6 +110,8 @@ impl Report {
             removed: Vec::new(),
             untested: 0,
             untested_names: Vec::new(),
+            skipped: 0,
+            skipped_names: Vec::new(),
             importers_checked: 0,
             importers_failed: Vec::new(),
             importers_open: 0,
@@ -451,12 +456,17 @@ impl Service {
         check.seen.set(target, Version::Made(Box::new(made.clone())), made.interface.clone());
         let others = check.seen.versions.iter().enumerate().filter(|&(number, _)| number != target);
         let versions = std::iter::once(&check.seen.versions[target]).chain(others.map(|(_, version)| version));
-        let names = versions.flatten().filter_map(|version| match version {
-            Version::Made(made) => Some(made.untested.iter().cloned()),
+        let made = versions.flatten().filter_map(|version| match version {
+            Version::Made(made) => Some(made),
             Version::Compiled { .. } => None,
         });
-        check.report.untested_names = names.flatten().collect();
-        check.report.untested = check.report.untested_names.len() as u64;
+        let (mut untested, mut skipped) = (Vec::new(), Vec::new());
+        for made in made {
+            untested.extend(made.untested.iter().cloned());
+            skipped.extend(made.skipped.iter().cloned());
+        }
+        (check.report.untested, check.report.skipped) = (untested.len() as u64, skipped.len() as u64);
+        (check.report.untested_names, check.report.skipped_names) = (untested, skipped);
         // In every answer, also if nothing is checked anew.
         self.look_for_axioms(check, target)?;
         self.laps.end("axioms");
@@ -542,7 +552,7 @@ impl Service {
             }
         }
         let made = self.made_version(check, module, inputs);
-        let made = made.filter(|made| !check.is_fresh() || made.untested.is_empty());
+        let made = made.filter(|made| !check.is_fresh() || made.untested.is_empty() && made.skipped.is_empty());
         Ok(made.map(|made| {
             let parts = made.interface.parts.clone();
             (Version::Made(Box::new(made)), parts)
@@ -870,6 +880,7 @@ impl Service {
             interface: inputs.interface(parts),
             changed,
             untested: texts_in(&answer["untested"]),
+            skipped: texts_in(&answer["skipped"]),
             findings,
             answer,
         };

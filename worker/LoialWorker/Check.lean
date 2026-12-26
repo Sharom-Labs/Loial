@@ -5,6 +5,7 @@ import all Lean.Elab.Frontend
 public import LoialWorker.Imports
 import LoialWorker.Versions
 public import LoialWorker.Recording
+public import LoialWorker.Passed
 public import LoialWorker.Replay
 public import LoialWorker.ShortForm
 import LoialWorker.Facts
@@ -81,9 +82,13 @@ public structure OpenFile where
   public filesRead : Array (System.FilePath × UInt64)
   /-- Theorems whose proofs were taken from an earlier version, so that their text wasn't tested. -/
   public untested : Array String
+  /-- Those of them that the kernel had accepted before, and wasn't asked about again. -/
+  public skipped : Array String
   public start : Command.State
   public commands : Language.Lean.CommandParsedSnapshot
   public proofs : Earlier
+  public passed : PassedProofs
+  public hasErrors : Bool
   /-- The last version without errors, if that isn't this one. -/
   public goodProofs : Option Earlier
 
