@@ -567,6 +567,16 @@ private def printsOfData (modules : Array ImportedModule) (prints : Array Finger
 private def printOfInitialized (levels : NameMap Nat) : Fingerprint :=
   fingerprintText (toString levels.toList)
 
+/-- What the work on the last state from the start took. -/
+private initialize stepsOfState : IO.Ref (Nat × Array Step) ← IO.mkRef (0, #[])
+
+/-- Notes the end of a step. The short ones aren't noted. -/
+private def noteStep (name : String) (isExtension : Bool := false) : BaseIO Unit := do
+  let now ← IO.monoNanosNow
+  stepsOfState.modify fun (last, steps) =>
+    let microseconds := (now - last) / 1000
+    if microseconds < 3000 then (last, steps) else (now, steps.push { name, microseconds, isExtension })
+
 /--
 Computes the states of all extensions after an import. This is Lean's `finalizePersistentExtensions`, except that scoped
 extensions leave checkpoints. The number of extensions can grow on the way, when initializers run.
@@ -585,8 +595,10 @@ private unsafe def importExtensions (env : Environment) (options : Options) (pri
     | none => description.addImportedFn state.importedEntries context
   let mut env := description.toEnvExtension.setState (asyncMode := .sync) (log := .unlogged) env
     { state with state := newState }
+  noteStep description.name.toString (isExtension := true)
   if description.name == regularInitAttr.ext.name then
     runInitAttrs env options
+    noteStep "initializers of modules"
   env ← Lean.ensureExtensionsArraySize env
   if (← persistentEnvExtensionsRef.get).size > descriptions.size || (← getNumBuiltinAttributes) > attributes then
     let extensions ← setImportedEntries env.base.private.extensions env.header.moduleData descriptions.size
@@ -965,6 +977,7 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
   let late := complete.filter fun mod => !known.contains mod.module && started.contains mod.module
   let prints := facts.map (·.print)
   let initializedPrint := printOfInitialized (← initializedWith (levelsOf modules))
+  stepsOfState.set (← IO.monoNanosNow, #[])
   let new ← newlyInitialized (levelsOf modules)
   let ownData (name : Name) : IO (Option ModuleData) := return (← readModules.get name).parts.back?.map (·.1)
   -- The review of what initializers create needs only the texts, so it runs beside the rest. The initializers of the
@@ -973,11 +986,13 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
   let build : IO Environment := do
     let env ← finalizeImport (leakEnv := isPermanent) (loadExts := false) (level := settings.level) resolved imports
       settings.options settings.trustLevel
+    noteStep "constants"
     let env ← if new.isEmpty then pure env else shareForever env
     if !new.isEmpty && (← review.get).isNone then
       review.set (← findUnknownState env (new.contains ·) ownData |>.asTask)
     let env ← unsafe importExtensions env settings.options (printsOfData modules prints) initializedPrint 0
     let env ← if isPermanent then unsafe Runtime.markPersistent env else pure env
+    noteStep "permanent"
     let context := { env := unsafe unsafeCast env, opts := settings.options, realizeMapRef := ← IO.mkRef {} }
     return { env with importRealizationCtx? := some context }
   let mut env ← build
@@ -989,6 +1004,7 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
   if let some review ← review.get then
     IO.ofExcept (← IO.wait review)
   noteInitialized env settings.options (levelsOf modules) new
+  noteStep "unknown state"
   let inOrder := Array.range modules.size
   return {
     env, modules, prints, places := inOrder, sorted := inOrder
@@ -1043,6 +1059,8 @@ public def makeState (settings : ImportSettings) (modules : ReadModules) (kept :
   let (state, addedModules, widenedModules) ← match made with
     | some result => pure result
     | none => pure (← stateOf false settings modules imports wanted.modules wanted.facts, wanted.modules.size, 0)
+  if made.isNone then
+    steps := steps ++ (← stepsOfState.get).2
   return .inr (state, {
     addedModules, widenedModules, steps, extensionProblem := problem
     syntaxPrint := ← if wantsSyntaxPrint then modules.syntaxPrint wanted state.env else pure default

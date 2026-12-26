@@ -279,6 +279,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "addedModules": $(report.addedModules),
     "extensionProblem": $(report.extensionProblem),
     "stateMilliseconds": $(stateMilliseconds),
+    "steps": $(report.steps),
     "checkedMilliseconds": $(← since start),
     "filesRead": $(filesReadToJson filesRead)
   }

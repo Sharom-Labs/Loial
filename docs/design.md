@@ -626,7 +626,7 @@ other, that was most of its time. Now the worker reads them side by side: first 
 driver knows, and then what these import. While Lean runs the initializers, another thread reviews what state they create.
 In 12 pairs of runs that alternated between both versions, on a machine that was busy with other work, the first check of a
 file with 135 lines took 12.9 s before and 7.0 s after this change and the list of records above (medians). Both used the
-same processor time, 7.8 and 7.7 s.
+same processor time, 7.8 and 7.7 s. `.lake/build/loial/checks.jsonl` has the parts of every check.
 
 ## Building chosen files
 

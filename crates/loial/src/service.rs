@@ -16,6 +16,8 @@ use crate::worker::{Event, Worker};
 use crate::workspace::Workspace;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -145,7 +147,31 @@ pub struct Service {
     /// Numbers these versions.
     count: u64,
     findings: Option<KnownFindings>,
+    /// What the current check has spent its time on, for the log.
+    laps: Laps,
 }
+
+/// The parts of a check, one after the other, in milliseconds.
+#[derive(Default)]
+struct Laps {
+    last: u64,
+    parts: Vec<Value>,
+}
+
+impl Laps {
+    fn start(&mut self, now: u64) {
+        *self = Laps { last: now, parts: Vec::new() };
+    }
+
+    fn end(&mut self, part: &str) {
+        let now = milliseconds_since_1970();
+        self.parts.push(json!([part, now.saturating_sub(self.last)]));
+        self.last = now;
+    }
+}
+
+/// When the log of checks has this size, it starts anew.
+const LOG_BYTES: u64 = 4_000_000;
 
 /// Why a file has no result.
 enum Problem {
@@ -193,6 +219,7 @@ impl Service {
             made: BTreeMap::new(),
             count: 0,
             findings: None,
+            laps: Laps::default(),
         }
     }
 
@@ -212,6 +239,8 @@ impl Service {
         let mut started = request.started;
         for file in &request.files {
             let mut report = Report::new(file);
+            self.laps.start(started);
+            self.laps.end("start");
             report.verdict = match self.check_file(file, request, asker, &mut report) {
                 Ok(()) => Verdict::Passed,
                 Err(Problem::Failed(reason)) => {
@@ -226,6 +255,8 @@ impl Service {
             let now = milliseconds_since_1970();
             report.milliseconds = now.saturating_sub(started);
             started = now;
+            self.laps.end("end");
+            self.write_log(file, &report);
             reports.push(report);
         }
         let used = self.worker_usage().unwrap_or_default().private_bytes / 1_000_000;
@@ -235,6 +266,18 @@ impl Service {
             asker.say(&format!("the worker had {used} MB, so the next check starts a new one"));
         }
         reports
+    }
+
+    /// Notes what a check has spent its time on. It is only for whoever works on Loial, so problems don't matter.
+    fn write_log(&mut self, file: &Path, report: &Report) {
+        let path = self.root.join(".lake/build/loial/checks.jsonl");
+        let is_full = path.metadata().is_ok_and(|data| data.len() > LOG_BYTES);
+        let log = File::options().create(true).append(!is_full).write(true).truncate(is_full).open(path);
+        let entry = json!({
+            "file": file, "milliseconds": report.milliseconds, "leanMilliseconds": report.own_milliseconds,
+            "parts": std::mem::take(&mut self.laps.parts),
+        });
+        let _ = log.map(|mut log| writeln!(log, "{entry}"));
     }
 
     fn check_file(
@@ -248,6 +291,7 @@ impl Service {
             let asker = std::cell::RefCell::new(&mut *asker);
             Arc::new(Workspace::read(&self.root, &request.settings, &|line| asker.borrow_mut().say(line))?)
         };
+        self.laps.end("project");
         let Some(target) = workspace.module_of(file) else {
             return Err(Problem::Stopped("it belongs to no library of the project".into()));
         };
@@ -255,6 +299,7 @@ impl Service {
         // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
         let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);
         let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
+        self.laps.end("imports of all files");
         let mut check = Check { seen: Seen::new(plan), request, asker, report };
         let number = check.seen.plan.find(&target).ok_or_else(|| format!("{target} isn't in the plan"))?;
         let result = self.check_target(&mut check, number);
@@ -268,8 +313,11 @@ impl Service {
             let is_imported = |module: &str| plan.find(module).is_some();
             check.report.hints = hints(&workspace, &check.report.messages, jobs, is_imported);
         }
+        self.laps.end("changes meanwhile, hints");
         result?;
-        self.check_importers(&mut check, &target)
+        let result = self.check_importers(&mut check, &target);
+        self.laps.end("importers");
+        result
     }
 
     /// Looks at all files again that went into the answer.
@@ -298,6 +346,7 @@ impl Service {
                 self.resolve(check, module)?;
             }
         }
+        self.laps.end("compiled files");
         let inputs = check.inputs(target)?;
         let known = self.made_version(check, target, &inputs).filter(|_| !check.request.fresh);
         let made = match known {
@@ -319,6 +368,7 @@ impl Service {
         check.report.untested = untested.sum();
         // In every answer, also if nothing is checked anew.
         self.look_for_axioms(check, target)?;
+        self.laps.end("axioms");
         match self.refusals(check).into_iter().next() {
             None => Ok(()),
             Some((number, reason)) if number == target => Err(Problem::Failed(Some(reason))),
@@ -605,9 +655,14 @@ impl Service {
             "key": key,
             "olean": folder.join("M.olean"),
         });
+        self.laps.end("texts");
         self.start_worker(check, module)?;
+        self.laps.end("worker");
         let before = check.report.clone();
         let mut answer = self.exchange(check, module, &quick, is_target)?;
+        self.laps.end("check");
+        let details = ["stateMilliseconds", "checkedMilliseconds", "totalMilliseconds", "steps", "refused"];
+        self.laps.parts.push(details.iter().map(|name| (name.to_string(), answer[name].clone())).collect());
         if answer["refused"].is_string() {
             // Another file has left something in the process that this one could notice.
             self.stop_worker();
