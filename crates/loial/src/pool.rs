@@ -3,11 +3,12 @@
 //! What a worker keeps is known by its content, or by the worktree that it belongs to. So the next check can come from another
 //! worktree, and the modules of packages, with all states made from them, are in memory once.
 
+use crate::cores::Cores;
 use crate::usage::Usage;
 use crate::worker::Worker;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How many files a worker keeps open for the next edit. The worker has the same number.
@@ -46,7 +47,8 @@ impl Running {
     }
 
     /// Has to be called before the worker is used for a worktree.
-    pub fn serve(&mut self, folder: &Path) {
+    pub fn serve(&mut self, folder: &Path, cores: &Arc<Cores>) {
+        self.worker.use_cores(cores.clone());
         self.folders.insert(folder.into());
         self.last_folder = folder.into();
         self.is_resting = false;
@@ -168,18 +170,15 @@ impl Pool {
         state.lent = state.lent.saturating_sub(1);
         if let Some(mut running) = running {
             running.last_use = Instant::now();
+            // It has nothing to do, and the cores of the check are given back.
+            running.worker.limit_threads(1);
             state.idle.push(running);
         }
     }
 
     /// Finds another worker for someone who has the right to one, but whose worker doesn't fit. That one stays for the other
     /// worktrees if it is of use to them and there is room. If the answer is `None`, there is room for a new one.
-    pub fn exchange(
-        &self,
-        unfit: Option<Running>,
-        folder: &Path,
-        fits: impl Fn(&Running) -> bool,
-    ) -> Option<Running> {
+    pub fn exchange(&self, unfit: Option<Running>, folder: &Path, fits: impl Fn(&Running) -> bool) -> Option<Running> {
         let mut state = self.state();
         let found = state.idle.iter().position(fits).map(|place| state.idle.swap_remove(place));
         let unfit = unfit.filter(|unfit| !unfit.is_only_for(folder));
@@ -187,6 +186,7 @@ impl Pool {
         let left = match unfit {
             Some(mut unfit) if has_room => {
                 unfit.last_use = Instant::now();
+                unfit.worker.limit_threads(1);
                 state.idle.push(unfit);
                 None
             }
@@ -251,5 +251,33 @@ impl Pool {
     /// What the idle workers use.
     pub fn usage(&self) -> Vec<Usage> {
         self.state().idle.iter().map(|running| running.worker.usage()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_checks_come_first_and_then_who_has_waited_longest() {
+        let pool = Pool::new(2);
+        let [one, two, three] = ["one", "two", "three"].map(Path::new);
+        let tickets = [pool.wait(one, false), pool.wait(two, true), pool.wait(three, true)];
+        assert!(pool.lend(&tickets[0]).is_none());
+        assert!(pool.has_short());
+        assert!(pool.lend(&tickets[1]).is_some());
+        assert!(pool.lend(&tickets[2]).is_some());
+        assert!(!pool.has_short());
+        // Both workers are lent.
+        assert!(pool.lend(&tickets[0]).is_none());
+        pool.give_back(None);
+        let again = pool.wait(two, false);
+        assert!(pool.lend(&again).is_none());
+        assert!(pool.lend(&tickets[0]).is_some());
+        pool.give_back(None);
+        // Its turn was before that of the other one, although it asks later.
+        let later = [pool.wait(one, true), pool.wait(two, true)];
+        assert!(pool.lend(&later[0]).is_none());
+        assert!(pool.lend(&later[1]).is_some());
     }
 }

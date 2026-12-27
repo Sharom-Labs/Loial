@@ -5,7 +5,9 @@
 
 use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
+use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
+use crate::jobs::all_cores;
 use crate::pool::Pool;
 use crate::project::Cache;
 use crate::service::{Asker, CheckRequest, Service};
@@ -23,7 +25,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const IDLE_LIMIT: Duration = Duration::from_secs(600);
@@ -72,10 +74,9 @@ impl Place {
         let (project, version) = match root {
             Some(root) => (hash(&|hasher| root.hash(hasher)), hash(&|hasher| (&stamp, environment()).hash(hasher))),
             // One with other variables is for somebody else, for example for a test.
-            None => (
-                format!("{SERVER}{}", hash(&|hasher| environment().hash(hasher))),
-                hash(&|hasher| stamp.hash(hasher)),
-            ),
+            None => {
+                (format!("{SERVER}{}", hash(&|hasher| environment().hash(hasher))), hash(&|hasher| stamp.hash(hasher)))
+            }
         };
         Ok(Place { folder, name: format!("{project}-{version}"), project })
     }
@@ -291,6 +292,21 @@ fn connect(settings: &Settings, root: &Path) -> Result<UnixStream, String> {
     }
 }
 
+/// Lets a check or a build take part in the common limit, if there is a server. Without one, it has only its own.
+pub fn join_cores(settings: &Settings, rank: Rank) -> SharedCores {
+    let most = settings.jobs.count();
+    let place = settings.has_server.then(|| Place::of(None).ok()).flatten();
+    let Some(place) = place else { return SharedCores::alone(most) };
+    // Everything else runs in a server already.
+    if rank == Rank::Build
+        && let Err(problem) = connect(settings, &place.folder)
+    {
+        eprintln!("loial: this build has only its own limit on cores: {problem}");
+        return SharedCores::alone(most);
+    }
+    Cores::join(socket_in(&place.folder), rank, most)
+}
+
 /// What the next process wants to know about files that are still the same.
 fn stamps_path(root: &Path) -> PathBuf {
     root.join(".lake/build/loial/stamps.json")
@@ -393,11 +409,15 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     };
     shared.place.replace_others();
     let mut last_use = Instant::now();
-    let mut last_care = Instant::now();
+    // The first time comes at once.
+    let mut last_care = Instant::now().checked_sub(2 * CARE_INTERVAL).unwrap_or_else(Instant::now);
     let is_caring = AtomicBool::new(false);
     let settings_root = root.unwrap_or(&shared.place.folder);
-    let rest = Settings::read(settings_root, None).map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds);
-    let rest = Duration::from_secs(rest);
+    let settings = Settings::read(settings_root, None);
+    let rest = Duration::from_secs(settings.as_ref().map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
+    let cores = settings.map_or_else(|_| all_cores(), |settings| settings.cores);
+    // One server keeps the account of cores for all, also if there are several versions or environments.
+    let keeper = OnceLock::new();
     std::thread::scope(|scope| {
         loop {
             if let Ok((stream, _)) = listener.accept() {
@@ -410,11 +430,18 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                 });
                 continue;
             }
-            if shared.connections.load(Ordering::SeqCst) > 0 {
+            if shared.connections.load(Ordering::SeqCst) > 0 || keeper.get().is_some_and(Keeper::has_members) {
                 last_use = Instant::now();
             }
             if last_care.elapsed() > CARE_INTERVAL && !is_caring.swap(true, Ordering::SeqCst) {
                 last_care = Instant::now();
+                if root.is_none()
+                    && keeper.get().is_none()
+                    && let Some(new) = Keeper::new(&shared.place.folder, cores)
+                {
+                    let (keeper, shared) = (keeper.get_or_init(|| new), &shared);
+                    scope.spawn(move || keeper.run(&|| shared.stopping.load(Ordering::SeqCst)));
+                }
                 let (shared, is_caring) = (&shared, &is_caring);
                 scope.spawn(move || {
                     shared.pool.rest(rest, IDLE_LIMIT);

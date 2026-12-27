@@ -4,6 +4,7 @@
 //! request. They come through a pipe of their own: on its standard output, a worker passes on whatever code in the files
 //! prints, and that could look like an answer.
 
+use crate::cores::Cores;
 use crate::places::keep_to_limit;
 use crate::usage::{Usage, usage_of, wait_with_usage};
 use serde_json::{Value, json};
@@ -107,6 +108,8 @@ fn open_both(path: &Path) -> std::io::Result<(File, File)> {
 pub struct Worker {
     process: Child,
     input: Arc<Mutex<ChildStdin>>,
+    /// What its threads keep to, if that was ever said.
+    cores: Option<Arc<Mutex<Arc<Cores>>>>,
     has_ended: Arc<AtomicBool>,
     /// Only for threads that share a reference to the worker without using it.
     lines: Mutex<Receiver<Line>>,
@@ -143,13 +146,45 @@ impl Worker {
             let _ = sender.send(Line::End);
         });
         let input = Arc::new(Mutex::new(input));
-        Ok(Worker { process, input, has_ended: Arc::default(), lines: Mutex::new(lines), is_collected: false })
+        Ok(Worker {
+            process,
+            input,
+            cores: None,
+            has_ended: Arc::default(),
+            lines: Mutex::new(lines),
+            is_collected: false,
+        })
     }
 
     /// From now on, no more threads than this are busy for longer than a moment.
-    pub fn limit_threads(&self, limit: usize) {
-        let (process, input, has_ended) = (self.process.id(), self.input.clone(), self.has_ended.clone());
+    pub fn limit_threads(&mut self, limit: usize) {
+        self.use_cores(Cores::alone(limit));
+    }
+
+    /// The same with a limit that changes, and that other processes share.
+    pub fn use_cores(&mut self, cores: Arc<Cores>) {
+        let process = self.process.id();
+        self.leave_cores();
+        cores.add(process);
+        if let Some(own) = &self.cores {
+            *own.lock().unwrap_or_else(|failed| failed.into_inner()) = cores;
+            return;
+        }
+        let own = Arc::new(Mutex::new(cores));
+        self.cores = Some(own.clone());
+        let (input, has_ended) = (self.input.clone(), self.has_ended.clone());
+        let limit = move || {
+            let cores = own.lock().unwrap_or_else(|failed| failed.into_inner()).clone();
+            cores.left_for(process)
+        };
         std::thread::spawn(move || keep_to_limit(process, limit, input, has_ended));
+    }
+
+    /// Its number can belong to another process later.
+    fn leave_cores(&self) {
+        if let Some(cores) = &self.cores {
+            cores.lock().unwrap_or_else(|failed| failed.into_inner()).remove(self.process.id());
+        }
     }
 
     /// Sends a request, and doesn't wait. After an error here or in `receive`, the worker can't be used anymore.
@@ -224,6 +259,7 @@ impl Worker {
     /// Ends the worker and returns what it used. It keeps nothing that is worth saving, so it needn't end by itself.
     pub fn stop(mut self) -> Usage {
         self.has_ended.store(true, Ordering::Release);
+        self.leave_cores();
         let _ = self.process.kill();
         let usage = wait_with_usage(&mut self.process);
         self.is_collected = usage.is_ok();
@@ -234,6 +270,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.has_ended.store(true, Ordering::Release);
+        self.leave_cores();
         // Once the process is collected, its number can belong to another process.
         if !self.is_collected {
             let _ = self.process.kill();

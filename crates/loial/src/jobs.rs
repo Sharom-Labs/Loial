@@ -23,7 +23,7 @@ impl Jobs {
             let number = setting.as_u64().and_then(|number| Jobs::parse(&number.to_string()));
             return number.ok_or_else(|| problem("\"jobs\" in the configuration", &setting.to_string()));
         }
-        Ok(Jobs(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)))
+        Ok(Jobs(NonZeroUsize::new(all_cores()).unwrap_or(NonZeroUsize::MIN)))
     }
 
     fn parse(text: &str) -> Option<Jobs> {
@@ -34,6 +34,11 @@ impl Jobs {
     pub fn count(self) -> usize {
         self.0.get()
     }
+}
+
+/// How many cores this machine has for the process.
+pub fn all_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
 fn problem(place: &str, text: &str) -> String {

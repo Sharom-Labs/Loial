@@ -3,6 +3,7 @@
 //! A module is finished if Lake would say so: its record names a hash of the source, of what its imports show, of the
 //! options, and of the Lean version, and that hash is still the same. Times don't matter.
 
+use crate::cores::Cores;
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
 use crate::module_graph::relative_module_path;
 use crate::notes::read_faulty;
@@ -12,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Module {
@@ -36,15 +38,26 @@ pub struct Plan {
 
 /// Applies `work` to all items on several threads, and returns the results in order.
 pub fn in_parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_parallel_on(items, &Cores::alone(threads), work)
+}
+
+/// The same with a number of threads that can change meanwhile.
+pub fn in_parallel_on<T: Sync, R: Send>(items: &[T], cores: &Cores, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let work = &work;
     let next = AtomicUsize::new(0);
     let done = Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|scope| {
-        for _ in 0..threads.min(items.len()) {
-            scope.spawn(|| {
+        for thread in 0..cores.most().min(items.len()) {
+            let (next, done) = (&next, &done);
+            scope.spawn(move || {
                 let mut own = Vec::new();
-                while let Some((number, item)) =
-                    Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|n| Some((n, items.get(n)?)))
-                {
+                loop {
+                    // The first one never waits.
+                    while thread >= cores.now() && next.load(Ordering::Relaxed) < items.len() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(number) else { break };
                     own.push((number, work(item)));
                 }
                 if let Ok(mut done) = done.lock() {

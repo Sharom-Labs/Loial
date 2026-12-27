@@ -1,7 +1,7 @@
 //! What a project and a machine set for `loial check`.
 
 use crate::install::{EarlierWorkers, cache_folder, worker_for, worker_version};
-use crate::jobs::{Jobs, VARIABLE};
+use crate::jobs::{Jobs, VARIABLE, all_cores};
 use crate::project::stamp;
 use crate::setup::read_setup;
 use crate::share::half_of_memory;
@@ -61,6 +61,8 @@ pub struct Settings {
     pub busy_workers: u64,
     /// Whether one process serves all worktrees of this user, and not one for each of them.
     pub has_server: bool,
+    /// With a server, everything that Loial runs for this user together keeps to this number.
+    pub cores: usize,
     /// What builds do with the files that all worktrees share.
     pub store: StoreMode,
     pub store_folder: Option<PathBuf>,
@@ -129,6 +131,12 @@ impl Settings {
             still_seconds: number(&machine, "still_seconds", DEFAULT_STILL_SECONDS)?,
             rest_seconds: number(&machine, "rest_seconds", DEFAULT_REST_SECONDS)?,
             has_server,
+            cores: match machine.get("cores") {
+                None => all_cores().saturating_sub(1).max(1),
+                Some(value) => (value.as_u64().filter(|cores| *cores > 0))
+                    .ok_or_else(|| format!("\"cores\" is {value}, but it has to be a number of cores, at least 1"))?
+                    as usize,
+            },
             busy_workers: number(&machine, "busy_workers", 0)?,
         })
     }

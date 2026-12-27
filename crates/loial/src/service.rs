@@ -5,16 +5,18 @@
 
 use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
 use crate::build::{find_recordings, last_part, recordings_folder, theorem_names};
+use crate::cores::{Rank, SharedCores};
 use crate::experiment::recording_to_json;
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
 use crate::module_graph::relative_module_path;
 use crate::notes::read_notes;
-use crate::plan::{Plan, Plans, in_parallel};
+use crate::plan::{Plan, Plans, in_parallel_on};
 use crate::pool::{Pool, Running};
 use crate::project::{Cache, Stamp, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
+use crate::resident::join_cores;
 use crate::settings::Settings;
 use crate::versions::{Made, Seen, Version};
 use crate::worker::{Event, Worker};
@@ -160,6 +162,8 @@ pub struct Service {
     pool: Arc<Pool>,
     /// During a check, whether it has the right to use a worker, and the worker.
     has_turn: bool,
+    /// What the check may use at the moment.
+    cores: SharedCores,
     running: Option<Running>,
     /// For each module, the last version that a worker has made.
     made: BTreeMap<String, Made>,
@@ -290,6 +294,7 @@ impl Service {
             plans: Plans::default(),
             pool,
             has_turn: false,
+            cores: SharedCores::alone(1),
             running: None,
             made: BTreeMap::new(),
             findings: None,
@@ -301,7 +306,7 @@ impl Service {
 
     /// Waits until it is this request's turn and a worker is free, or until there is a reason not to go on. `is_short` says
     /// whether one file was asked for.
-    fn take_turn(&mut self, is_short: bool, asker: &mut dyn Asker) -> Result<(), String> {
+    fn take_turn(&mut self, is_short: bool, settings: &Settings, asker: &mut dyn Asker) -> Result<(), String> {
         if self.has_turn {
             return Ok(());
         }
@@ -317,11 +322,12 @@ impl Service {
             asker.stop_reason().map_or(Ok(()), Err)?;
             std::thread::sleep(WAIT_INTERVAL);
         };
+        self.has_turn = true;
+        self.cores = join_cores(settings, Rank::Check);
         if let Some(running) = &mut running {
-            running.serve(&self.root);
+            running.serve(&self.root, self.cores.get());
         }
         self.running = running;
-        self.has_turn = true;
         Ok(())
     }
 
@@ -329,6 +335,7 @@ impl Service {
     fn end_turn(&mut self) {
         if std::mem::replace(&mut self.has_turn, false) {
             self.pool.give_back(self.running.take());
+            self.cores = SharedCores::alone(1);
         }
     }
 
@@ -344,7 +351,7 @@ impl Service {
         if !is_short && self.pool.has_short() {
             self.end_turn();
         }
-        self.take_turn(is_short, check.asker)
+        self.take_turn(is_short, &check.request.settings, check.asker)
     }
 
     fn stop_worker(&mut self) {
@@ -355,7 +362,7 @@ impl Service {
 
     /// Answers for each file of the request.
     pub fn check(&mut self, request: &CheckRequest, asker: &mut dyn Asker) -> Result<Vec<Report>, String> {
-        self.take_turn(request.is_short(), asker)?;
+        self.take_turn(request.is_short(), &request.settings, asker)?;
         let mut reports = Vec::new();
         let mut started = request.started;
         for file in &request.files {
@@ -433,7 +440,7 @@ impl Service {
             return Err(Problem::Stopped("it belongs to no library of the project".into()));
         };
         let workspace = Arc::new(workspace);
-        let jobs = request.settings.jobs.count();
+        let jobs = self.cores.now();
         // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
         let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);
         let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
@@ -475,7 +482,7 @@ impl Service {
             // A new process has read none of these small files, and there are thousands of them.
             let (plan, cache) = (&check.seen.plan, &self.cache);
             let modules: Vec<usize> = (0..plan.modules.len()).collect();
-            in_parallel(&modules, check.request.settings.jobs.count(), |&module| {
+            in_parallel_on(&modules, &self.cores, |&module| {
                 plan.record(module, None, cache).and_then(|record| plan.locate(module, None, &record, cache)).is_some()
             });
         }
@@ -644,7 +651,7 @@ impl Service {
         }
         self.start_worker(check, target)?;
         let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
-        let request = request_for(&files, check.request.settings.jobs.count());
+        let request = request_for(&files, self.cores.now());
         let Some(running) = &mut self.running else { return Err("there is no worker".to_string().into()) };
         let answer = running.worker.ask(&request, LOAD_LIMIT)?;
         let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
@@ -664,7 +671,7 @@ impl Service {
     /// checked, and otherwise only counted.
     fn check_importers(&mut self, check: &mut Check, target: &str) -> Result<(), Problem> {
         let workspace = check.seen.plan.workspace.clone();
-        let jobs = check.request.settings.jobs.count();
+        let jobs = self.cores.now();
         let importers = Plan::read_own(&workspace, &self.cache, jobs)?.with_importers(vec![target.into()]);
         if importers.len() < 2 {
             return Ok(());
@@ -1021,7 +1028,8 @@ impl Service {
         let settings = &check.request.settings;
         let plan = &check.seen.plan;
         let workspace = plan.workspace.clone();
-        let jobs = settings.jobs.count();
+        // A shared worker has threads for every check, and each check has its own limit.
+        let jobs = if settings.has_server { settings.cores } else { settings.jobs.count() };
         let worker = {
             let asker = std::cell::RefCell::new(&mut *check.asker);
             settings.worker(&self.root, &|line| asker.borrow_mut().say(line))?
@@ -1054,7 +1062,7 @@ impl Service {
         }
         self.running = self.pool.exchange(self.running.take(), &self.root, fits);
         if let Some(running) = &mut self.running {
-            running.serve(&self.root);
+            running.serve(&self.root, self.cores.get());
             running.packages.extend(seen);
             return Ok(());
         }
@@ -1065,9 +1073,9 @@ impl Service {
         command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());
         of_lake.set_stack(&mut command);
         let mut worker = Worker::start(command)?;
-        worker.limit_threads(jobs);
+        worker.use_cores(self.cores.get().clone());
         let closure: Vec<usize> = plan.closure(module).into_iter().filter(|&number| !plan.is_own(number)).collect();
-        let artifacts = in_parallel(&closure, jobs, |&number| {
+        let artifacts = in_parallel_on(&closure, &self.cores, |&number| {
             let paths = plan.locate(number, None, plan.record(number, None, &self.cache)?.as_ref(), &self.cache)?;
             let (data, code) = paths.split_at(paths.len().min(3));
             Some((plan.modules[number].name.clone(), json!([data, code])))
@@ -1085,7 +1093,7 @@ impl Service {
             return Err(Problem::Stopped(text));
         }
         let mut running = Running::new(worker, key, seen.into_iter().collect());
-        running.serve(&self.root);
+        running.serve(&self.root, self.cores.get());
         self.running = Some(running);
         Ok(())
     }

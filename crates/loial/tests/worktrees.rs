@@ -195,7 +195,9 @@ fn another_simp_set() {
         ("B", "import P.A\ntheorem b : f 1 = 0 := key 1\n"),
         ("C", "import P.B\ntheorem c (a : Nat) : f (a + 1) = 0 := by simp\n"),
     ];
-    let a = |start: &str| format!("opaque f : Nat → Nat\naxiom key0 : ∀ n, f n = 0\n{start}theorem key (n : Nat) : f n = 0 := key0 n\n");
+    let a = |start: &str| {
+        format!("opaque f : Nat → Nat\naxiom key0 : ∀ n, f n = 0\n{start}theorem key (n : Nat) : f n = 0 := key0 n\n")
+    };
     let settings = ("loial.json", r#"{"axioms": ["key0"]}"#);
     differ_in_one_worker("simp", &common, &[("A", &a("@[simp] ")), settings], &[("A", &a("")), settings]);
 }
@@ -203,10 +205,8 @@ fn another_simp_set() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn another_notation() {
-    let common = [
-        ("B", "import P.A\ndef b : Nat := 1 ⊞ 1\n"),
-        ("C", "import P.B\ntheorem c : 2 ⊞ 3 = 5 := by decide\n"),
-    ];
+    let common =
+        [("B", "import P.A\ndef b : Nat := 1 ⊞ 1\n"), ("C", "import P.B\ntheorem c : 2 ⊞ 3 = 5 := by decide\n")];
     let a = |meaning: &str| format!("infixl:65 \" ⊞ \" => {meaning}\n");
     differ_in_one_worker("notation", &common, &[("A", &a("Nat.add"))], &[("A", &a("Nat.mul"))]);
 }

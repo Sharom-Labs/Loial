@@ -5,6 +5,7 @@
 //! records, so a build can be stopped at any time, and Lake or the next build goes on from there.
 
 use crate::axioms::{KnownFindings, refusal, request_for};
+use crate::cores::{Cores, Rank, SharedCores};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
 use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
@@ -12,9 +13,10 @@ use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
 use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::places::Processes;
-use crate::plan::{Plan, Plans, in_parallel};
+use crate::plan::{Plan, Plans, in_parallel, in_parallel_on};
 use crate::project::{Cache, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
+use crate::resident::join_cores;
 use crate::settings::Settings;
 use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
@@ -161,6 +163,8 @@ pub struct Kept {
     cache: Arc<Cache>,
     plans: Plans,
     worker: Option<KeptWorker>,
+    /// While a build runs, what it may use.
+    cores: Option<SharedCores>,
 }
 
 impl Kept {
@@ -275,6 +279,7 @@ struct Build<'request> {
     /// Files that have to be among them. The next round builds them.
     more_exact: HashSet<String>,
     plan: Arc<Plan>,
+    cores: Arc<Cores>,
     /// Whether the next build can use the same worker.
     keeps: bool,
     kept_worker: &'request mut Option<KeptWorker>,
@@ -356,6 +361,15 @@ pub fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
 }
 
 pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<Summary, String> {
+    let result = build_in_rounds(request, kept, asker);
+    if let Some(kept) = &mut kept.worker {
+        kept.worker.limit_threads(1);
+    }
+    kept.cores = None;
+    result
+}
+
+fn build_in_rounds(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<Summary, String> {
     let mut exact = HashSet::new();
     let (mut summary, mut more) = build_with(request, &exact, kept, asker)?;
     while !more.is_empty() {
@@ -402,11 +416,23 @@ fn build_with(
     }
     let workspace = Arc::new(Workspace::read(&request.root, &request.settings, say)?);
     let cache = kept.cache.clone();
+    let cores = match &kept.cores {
+        Some(cores) => cores.get().clone(),
+        None => {
+            let rank = if matches!(request.targets, Targets::Default) { Rank::Build } else { Rank::Files };
+            let cores = join_cores(&request.settings, rank);
+            if request.settings.has_server && !kept.stays {
+                // This process is here only for the build. Of a server, only the keeper knows which work is for whom.
+                cores.add(std::process::id());
+            }
+            kept.cores.insert(cores).get().clone()
+        }
+    };
     let targets = find_targets(&workspace, request, &cache)?;
     if targets.is_empty() {
         return Ok((Summary { elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
-    let plan = kept.plans.read(&workspace, &targets, &cache, request.settings.jobs.count())?;
+    let plan = kept.plans.read(&workspace, &targets, &cache, cores.now())?;
     let log_path = folder.join("log.jsonl");
     let log = at(File::create(&log_path), &log_path)?;
     let count = plan.modules.len();
@@ -453,6 +479,7 @@ fn build_with(
         start,
         stopped: None,
         plan,
+        cores,
         keeps: kept.stays,
         kept_worker: &mut kept.worker,
     };
@@ -547,9 +574,8 @@ impl Build<'_> {
     /// Reads all records, and finds out what is left to do.
     fn find_finished(&mut self) -> Result<(), String> {
         let modules: Vec<usize> = (0..self.plan.modules.len()).collect();
-        let jobs = self.request.settings.jobs.count();
         // This reads the records, and later steps find them in memory.
-        let records = in_parallel(&modules, jobs, |&module| self.find_record(module));
+        let records = in_parallel_on(&modules, &self.cores, |&module| self.find_record(module));
         let (mut missing, mut stale) = (Vec::new(), Vec::new());
         for (module, record) in records.into_iter().enumerate() {
             let is_own = self.plan.is_own(module);
@@ -760,8 +786,7 @@ impl Build<'_> {
     /// looked at. After a large merge, that is thousands of files from the store, so several threads clone and hash them.
     fn look_at(&mut self, mut modules: Vec<usize>) -> Result<(), String> {
         while !modules.is_empty() {
-            let jobs = self.request.settings.jobs.count();
-            let states = in_parallel(&modules, jobs, |&module| self.state(module));
+            let states = in_parallel_on(&modules, &self.cores, |&module| self.state(module));
             let mut problem = Ok(());
             let mut next = Vec::new();
             // All that is in place now has to be noted, also if there was a problem with another file.
@@ -934,7 +959,7 @@ impl Build<'_> {
 
     /// Where the compiled files of some modules of packages are. Those of the project itself are found by their names.
     fn artifacts(&self, modules: &[usize]) -> Value {
-        let files = in_parallel(modules, self.request.settings.jobs.count(), |&module| {
+        let files = in_parallel_on(modules, &self.cores, |&module| {
             let paths =
                 self.plan.locate(module, None, self.plan.record(module, None, &self.cache)?.as_ref(), &self.cache)?;
             let (data, code) = paths.split_at(paths.len().min(3));
@@ -1011,6 +1036,7 @@ impl Build<'_> {
             kept.packages.extend(packages);
         }
         self.turns.extend(ready.into_iter().map(|module| (module, (0, 0))));
+        kept.worker.use_cores(self.cores.clone());
         Ok(Some(kept))
     }
 
@@ -1030,7 +1056,7 @@ impl Build<'_> {
         let printed = at(File::options().create(true).append(true).open(&printed_path), &printed_path)?;
         command.stderr(printed);
         let mut worker = Worker::start(command)?;
-        worker.limit_threads(jobs);
+        worker.use_cores(self.cores.clone());
         // By what they import from packages.
         let mut same: HashMap<Vec<Import>, Vec<usize>> = HashMap::new();
         for module in self.files_to_plan(kind) {
@@ -1685,11 +1711,12 @@ impl Build<'_> {
         }
     }
 
-    fn start_empty_worker(&self, jobs: usize) -> Result<Worker, String> {
+    fn start_empty_worker(&self) -> Result<Worker, String> {
         let settings = &self.request.settings;
         let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
-        self.set_environment(&mut command, jobs);
+        self.set_environment(&mut command, self.request.settings.jobs.count());
         let mut worker = Worker::start(command)?;
+        worker.use_cores(self.cores.clone());
         let kind = Kind { is_module: true, options: "{}".into(), arguments: Vec::new() };
         let setup = self.setup(&kind, None, json!({}));
         worker.ask(&json!({"command": "load", "setup": setup, "isModule": true, "files": []}), LOAD_LIMIT)?;
@@ -1750,14 +1777,13 @@ impl Build<'_> {
         if open.is_empty() {
             return Ok(());
         }
-        let jobs = self.request.settings.jobs.count();
         // Any worker can do this.
         let mut kept = self.kept_worker.take();
-        let mut started = if kept.is_none() { Some(self.start_empty_worker(jobs)?) } else { None };
+        let mut started = if kept.is_none() { Some(self.start_empty_worker()?) } else { None };
         let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
         for open in open.chunks(SAMPLE) {
             let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
-            let answer = worker.ask(&request_for(&files, jobs), LOAD_LIMIT)?;
+            let answer = worker.ask(&request_for(&files, self.cores.now()), LOAD_LIMIT)?;
             let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
             if found.len() != open.len() {
                 return Err("the worker's answer about axioms is incomplete".into());
@@ -1784,7 +1810,7 @@ impl Build<'_> {
         let packages: Vec<usize> = (0..self.plan.modules.len()).filter(|&m| !self.plan.is_own(m)).collect();
         let artifacts = self.artifacts(&packages);
         let jobs = self.request.settings.jobs.count();
-        let processes = Processes::new(jobs);
+        let processes = Processes::new(self.cores.clone());
         self.claim_share();
         let most = usize::try_from(self.memory_limit(0) / MEMORY_OF_LEAN).unwrap_or(jobs).clamp(1, jobs);
         let at_once = most.min(modules.len());

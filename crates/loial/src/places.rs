@@ -1,5 +1,6 @@
 //! Keeps everything that Loial has started together below the number of cores that it may use.
 
+use crate::cores::Cores;
 use crate::usage::{busy_threads, usage_of};
 use serde_json::json;
 use std::io::Write;
@@ -11,11 +12,18 @@ use std::time::{Duration, Instant};
 const INTERVAL: Duration = Duration::from_millis(10);
 /// For a worker with nothing to do.
 const IDLE_INTERVAL: Duration = Duration::from_millis(100);
-/// After this time, a worker is told that it has places even if none of its threads should be waiting.
+/// After this time, a worker is told how things are even if none of its threads should be waiting. Threads that hear nothing for
+/// long go on.
 const REMINDER: Duration = Duration::from_millis(200);
 
-/// Tells a worker how many of its threads are busy, whenever some have to wait or may go on. Ends with the worker.
-pub fn keep_to_limit(process: u32, limit: usize, input: Arc<Mutex<ChildStdin>>, has_ended: Arc<AtomicBool>) {
+/// Tells a worker how many of its threads are busy, whenever some have to wait or may go on. Ends with the worker. The limit
+/// can be another one each time.
+pub fn keep_to_limit(
+    process: u32,
+    limit: impl Fn() -> usize,
+    input: Arc<Mutex<ChildStdin>>,
+    has_ended: Arc<AtomicBool>,
+) {
     let mut earlier = 0;
     // At most as many as were told to wait. The worker can have more that wait: if one is slow to go on, the same place is
     // seen, and counted here, twice. So nothing may depend on this number except how soon the worker hears of a place.
@@ -23,15 +31,16 @@ pub fn keep_to_limit(process: u32, limit: usize, input: Arc<Mutex<ChildStdin>>, 
     let mut last_line = Instant::now();
     while !has_ended.load(Ordering::Acquire) {
         let Ok(busy) = busy_threads(process) else { return };
+        let limit = limit();
         // When one thread wakes another and then waits itself, both count for a moment.
         let surplus = busy.min(earlier).saturating_sub(limit);
         let places = limit.saturating_sub(busy);
         earlier = busy;
-        if surplus > 0 || (places > 0 && (waiting > 0 || last_line.elapsed() >= REMINDER)) {
+        if surplus > 0 || (places > 0 && waiting > 0) || last_line.elapsed() >= REMINDER {
             last_line = Instant::now();
             waiting = if surplus > 0 { waiting + surplus } else { waiting.saturating_sub(places) };
-            let line =
-                json!({"command": "busy", "busy": if surplus > 0 { limit + surplus } else { busy }, "limit": limit});
+            let busy = if surplus > 0 { limit + surplus } else { busy.min(limit) };
+            let line = json!({"command": "busy", "busy": busy, "limit": limit});
             let Ok(mut input) = input.lock() else { return };
             if writeln!(input, "{line}").and_then(|()| input.flush()).is_err() {
                 return;
@@ -44,7 +53,7 @@ pub fn keep_to_limit(process: u32, limit: usize, input: Arc<Mutex<ChildStdin>>, 
 /// `lean` processes that run side by side. What happens inside can't be changed, and each uses more than one core at
 /// times, so the next one starts only if the others leave a core free.
 pub struct Processes {
-    limit: usize,
+    cores: Arc<Cores>,
     running: Mutex<Vec<u32>>,
 }
 
@@ -53,8 +62,8 @@ const WINDOW: Duration = Duration::from_secs(1);
 const CORES_OF_A_NEW_ONE: f64 = 1.5;
 
 impl Processes {
-    pub fn new(limit: usize) -> Processes {
-        Processes { limit, running: Mutex::default() }
+    pub fn new(cores: Arc<Cores>) -> Processes {
+        Processes { cores, running: Mutex::default() }
     }
 
     /// Starts a process when there is a place. `start` returns its number.
@@ -72,9 +81,10 @@ impl Processes {
                 Some(used.saturating_sub(before).as_secs_f64() / time.elapsed().as_secs_f64())
             };
             let used: f64 = now.iter().map(|&(process, used)| cores(process, used).unwrap_or(CORES_OF_A_NEW_ONE)).sum();
-            if running.is_empty() || used + 1.0 <= self.limit as f64 {
+            if running.is_empty() || used + 1.0 <= self.cores.now() as f64 {
                 let (process, result) = start()?;
                 running.push(process);
+                self.cores.add(process);
                 return Ok(result);
             }
             drop(running);
@@ -84,6 +94,7 @@ impl Processes {
     }
 
     pub fn end(&self, process: u32) {
+        self.cores.remove(process);
         if let Ok(mut running) = self.running.lock() {
             running.retain(|other| *other != process);
         }

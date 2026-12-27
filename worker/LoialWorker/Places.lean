@@ -30,8 +30,12 @@ open Lean
 /-- How many threads should wait here, and how many do. -/
 private initialize waiting : IO.Ref (Nat × Nat) ← IO.mkRef (0, 0)
 
+/-- When the driver has last said something. -/
+private initialize lastLine : IO.Ref Nat ← IO.mkRef 0
+
 /-- Takes what the driver has counted. Threads that wait here aren't busy. -/
-public def setBusy (busy limit : Nat) : BaseIO Unit :=
+public def setBusy (busy limit : Nat) : BaseIO Unit := do
+  lastLine.set (← IO.monoMsNow)
   waiting.modify fun (_, now) => (now + busy - limit, now)
 
 /-- Lets all threads go on. -/
@@ -43,7 +47,7 @@ private def longestWait : Nat := 20000
 
 private partial def waitForPlace (start : Nat) : BaseIO Unit := do
   IO.sleep 2
-  if (← IO.monoMsNow) ≥ start + longestWait then
+  if (← IO.monoMsNow) ≥ max start (← lastLine.get) + longestWait then
     waiting.modify fun (_, now) => (0, now)
   let hasPlace ← waiting.modifyGet fun (wanted, now) =>
     if wanted < now then (true, (wanted, now - 1)) else (false, (wanted, now))
