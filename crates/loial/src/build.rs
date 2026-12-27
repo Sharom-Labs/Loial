@@ -573,7 +573,7 @@ impl Build<'_> {
         let note = self.notes.get(self.name(module)).filter(|note| note.inputs == record.inputs);
         let is_known = match note {
             Some(note) => are_current(&note.files_read) && !(self.is_fresh(module) && note.replayed > 0),
-            None => self.plan.is_open(module),
+            None => self.plan.is_open(module) && self.notes.get(self.name(module)).is_none_or(|note| note.inputs != 0),
         };
         inputs.hash == record.inputs && is_known
     }
@@ -1582,8 +1582,12 @@ impl Build<'_> {
             let inputs = self.inputs(module)?;
             let name = self.name(module).to_string();
             let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);
-            let note = Note { inputs: inputs.hash, made_by: FORMAT, milliseconds, ..Note::default() };
-            // The store doesn't get these, because nobody knows which other files `lean` has read.
+            // `lean` doesn't say which other files it has read. So the store doesn't get the file, and if this one or an import
+            // could have read some, the next build checks it again: the note is for no inputs then.
+            let could_read = |&m: &usize| self.plan.is_own(m) && self.plan.modules[m].source.hides_something;
+            let is_known = !self.plan.closure(module).iter().any(could_read);
+            let hash = if is_known { inputs.hash } else { 0 };
+            let note = Note { inputs: hash, made_by: FORMAT, milliseconds, ..Note::default() };
             if self.take_files(module, &inputs, is_accepted, messages)?.is_some() {
                 self.notes.insert(name, note);
             }

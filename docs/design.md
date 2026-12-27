@@ -260,6 +260,8 @@ What this rests on, and what we do about it:
   can also have other state, which somebody has to review (`all_state_of_mathlib_was_reviewed` finds it).
 - *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
   result, and are read again. Files that other elaborators open are invisible to both.
+  If `lean` has checked a file in place of the worker, nobody knows what it has read. Such a file is built again each time if
+  its text, or that of an import in the project, has `include_str`.
 - *Something may be hidden by the text itself.* If a text has `include_str`, or could have switched off the warning for
   `sorry`, a compiled file from Lake isn't used for `loial check`.
 
@@ -802,8 +804,8 @@ first. This counts whole files, so what is really taken is less. Nothing is adde
 surplus entries runs at most once an hour, except after builds that wrote a tenth of the limit.
 
 **Measured:** In a copy of a worktree that had merged main, 200 files were built, with two threads on a busy laptop. Without the
-store, that took 493 s, with 592 s of processor time, although most proofs were replayed. With the store, it took 14.6 s and
-no worker: 11 s for reading the project's sources for the first time, and 3 s for the 200 files. Another worktree had built
+store, that took 493 s, with 592 s of processor time, although most proofs were replayed. With the store, it took 14.6 s, and
+no file was checked: 11 s for reading the project's sources for the first time, and 3 s for the 200 files. Another worktree had built
 them before.
 
 **Not done yet:** Two worktrees that check the same file at the same time both do it, and the first one's entry stays.

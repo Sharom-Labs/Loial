@@ -1161,6 +1161,39 @@ fn other_files_and_replayed_proofs_count() {
     assert_eq!(project.loial(&["--fresh"]).1["built"], 0);
 }
 
+/// `lean` doesn't say which other files it has read.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn other_files_count_also_when_lean_has_checked() {
+    let project = Project::new("read-by-lean");
+    std::fs::create_dir_all(project.folder.join("Mathlib/Tactic/Linter")).unwrap();
+    project.write("Mathlib/Tactic/Linter/Header.lean", "");
+    let lakefile = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
+    project.write("lakefile.toml", &format!("{lakefile}\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n"));
+    let build = |module: &str| {
+        let file = format!("Small/{module}.lean");
+        let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json", &file]);
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), answer["checkedByLean"].as_u64().unwrap())
+    };
+    let head = "import Mathlib.Tactic.Linter.Header\n\nset_option warningAsError true\n\n";
+    let same = |content: &str| format!("theorem same : {content} = \"1\" := by decide\n");
+    project.write_module("Reads", &format!("{head}{}", same("(include_str \"x.txt\")")));
+    // The text of this one doesn't show it.
+    project.write_module("Macro", "import Lean\n\nmacro \"content\" : term => `(include_str \"x.txt\")\n");
+    project.write_module("Hidden", &format!("import Small.Macro\n{head}{}", same("content")));
+    for module in ["Reads", "Hidden"] {
+        project.write("Small/x.txt", "1");
+        assert_eq!(build(module), (0, 1), "{module}");
+        project.write("Small/x.txt", "2");
+        assert_eq!(build(module), (1, 1), "{module}");
+    }
+    // Others stay finished.
+    project.write_module("Plain", &format!("{head}theorem plain : True := trivial\n"));
+    assert_eq!(build("Plain"), (0, 1));
+    assert_eq!(build("Plain"), (0, 0));
+}
+
 /// Whatever the reason is, a build ends.
 #[test]
 #[ignore = "needs Lean and a built worker"]
