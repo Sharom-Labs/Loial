@@ -991,6 +991,17 @@ more than 1.2 GB. So with too many builds, the limit is exceeded: each has one w
 that is being checked isn't stopped either, however much it takes. The limit doesn't count `loial check` and idle workers, which
 have `megabytes`.
 
+Measured with two builds side by side, each with one thread and the same 60 changed files of our library, one run for each limit
+on a busy laptop. The second run had less competition, so the times don't show that a limit makes a build faster:
+
+| | most memory of both | on average | time |
+|---|--:|--:|--:|
+| a limit that is never reached | 3.4 GB | 2.6 GB | 465 s |
+| 2 GB for both | 2.5 GB | 2.0 GB | 394 s |
+
+Each build with the limit let its worker rest six times, and none was replaced. The limit is exceeded because it is only
+looked at between files.
+
 **Many files.** A kept worker is used only if few files are left. For more, a new one with a plan for all of them is better.
 
 One changed proof in our library, with the same single file asked from both tools, on a busy laptop. Loial had 3 threads.
