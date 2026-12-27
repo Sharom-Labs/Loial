@@ -1911,4 +1911,16 @@ fn a_replay_derives_the_same_equations() {
         assert_ne!(answer["replayed"], 0);
         assert!(std::fs::read(compiled(&format!("{name}.olean"))).unwrap() == searched, "{name} differs");
     }
+    // This one finds them in an import, and then no longer. The proof itself doesn't use them.
+    let text = "theorem last : ∃ n, n = 1 := by\n  have : 1 = 1 := by simp [total]\n  exact ⟨1, this⟩\n";
+    let last = |import: &str| format!("module\n\npublic import Small.{import}\n\npublic section\n\n{text}");
+    project.write_module("Last", &last("Middle"));
+    assert_eq!(project.loial(&["Small/Last.lean"]).0, 0);
+    project.write_module("Last", &last("Base"));
+    let (code, answer) = project.loial(&["Small/Last.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &Value::from(1)));
+    let replayed = std::fs::read(compiled("Last.olean")).unwrap();
+    let (code, answer) = project.loial(&["--fresh", "Small/Last.lean"]);
+    assert_eq!((code, &answer["replayed"]), (0, &Value::from(0)));
+    assert!(std::fs::read(compiled("Last.olean")).unwrap() == replayed);
 }

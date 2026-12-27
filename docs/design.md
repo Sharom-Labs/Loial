@@ -603,8 +603,10 @@ replay, too. A small project showed three different losses:
   makes them private where the file imports `f` without passing it on. If another import already had the public `f.eq_1`, a
   replay took that one, and the private ones were missing, also in the public part of the compiled file. So two worktrees
   could have different public parts from the same sources, in 176 of 5,551 files that both had built, and then everything
-  above was built again. Now a replay derives what this file would have. 30 of those files gave the same public part, byte
-  for byte, after a replay as after a search.
+  above was built again. Now a replay derives what this file would have. 30 of 157 such files, those that take the least time, then gave
+  the same public part, byte for byte, after a replay as after a search. A second cause was rarer, 2 of 200 files: when the
+  proof was recorded, an import had the theorems, so they weren't noted, and later the file didn't have that import anymore.
+  Now they are noted, too. Recordings from before that can still leave them out.
 
 Recorded short forms have the same line. A test compares the three lists of a replayed file with those after `--fresh`. We also
 compared 20 files of a library with 293 recorded blocks, in all extensions. The names and their places were the same, and no use
@@ -799,9 +801,15 @@ would fill the disk. When the entries together pass the limit, 40 GB if nothing 
 first. This counts whole files, so what is really taken is less. Nothing is added with less than 10 GB free. The search for
 surplus entries runs at most once an hour, except after builds that wrote a tenth of the limit.
 
+**Measured:** In a copy of a worktree that had merged main, 200 files were built, with two threads on a busy laptop. Without the
+store, that took 493 s, with 592 s of processor time, although most proofs were replayed. With the store, it took 14.6 s and
+no worker: 11 s for reading the project's sources for the first time, and 3 s for the 200 files. Another worktree had built
+them before.
+
 **Not done yet:** Two worktrees that check the same file at the same time both do it, and the first one's entry stays.
-A landing can't use the store without trusting it. For that, it would have to read the statements from the source and give the
-stored proofs to the kernel again.
+A landing could take the recordings of an entry, and nothing else. Then every statement still comes from today's source, and the
+kernel checks every proof, so the store wouldn't have to be trusted. That is what `--recordings-from` does with another
+folder.
 
 ## Trust
 

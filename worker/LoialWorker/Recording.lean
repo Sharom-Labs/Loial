@@ -14,6 +14,7 @@ import all Lean.ExtraModUses
 import all Lean.Environment
 import all Lean.Namespace
 import all Lean.ReducibilityAttrs
+import all Lean.Meta.Eqns
 import Lean.Elab.App
 import Lean.Elab.Tactic.BuiltinTactic
 import all Lean.DeclarationRange
@@ -272,7 +273,7 @@ private structure Effects where
   messages : Array BlockMessage
   /--
   Theorems such as `f.eq_1` that Lean has derived because a tactic asked for them. Importers see them, also if the proof
-  doesn't need them, so a replay has to derive them, too.
+  doesn't need them, so a replay has to derive them, too. Also those that were in an import then.
   -/
   derived : Array Json
   /--
@@ -778,6 +779,17 @@ private def shortNamesOf (stx : Syntax) (first : Nat) : TacticM (Except String (
         named := named.push (name, toString print)
   return .ok named
 
+/--
+The equation theorems that Lean has looked up for the block and found in an import. A later version of the file may not have
+that import, and then a search would derive them.
+-/
+private def equationsFromImports (before after : Environment) : Array Name :=
+  let stateOf (env : Environment) : PHashMap Name Name := (Lean.Meta.eqnsExt.getState env).mapInv
+  let old := stateOf before
+  let found := (stateOf after).foldl (init := #[]) fun found name _ =>
+    if !old.contains name && (after.getModuleIdxFor? name).isSome then found.push name else found
+  found.qsort Name.quickLt
+
 /-- The text of a recording, or why there is none. -/
 private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before : Environment)
     (messages : Array BlockMessage) (uses : Array ExtraModUse) (names : Array Json) (firstNote : Nat) :
@@ -798,7 +810,8 @@ private def record (stx : Syntax) (goal : MVarId) (locals : Array Expr) (before 
   if !changed.isEmpty then
     return .error s!"not recorded: the block changes {changed}"
   let uses := (uses ++ (← usesOfHelpers before proof)).map fun use => { use with : ModuleUse }
-  let derived := (addedNames before (← getEnv)).toArray.filter (isReservedName (← getEnv) ·)
+  let derived := (addedNames before (← getEnv)).toArray.filter (isReservedName (← getEnv) ·) ++
+    equationsFromImports before (← getEnv)
   let named ← match ← shortNamesOf stx firstNote with
     | .ok named => pure named
     | .error reason => return .error reason
