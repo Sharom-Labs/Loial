@@ -105,6 +105,9 @@ public def ReadModules.addOrigins (modules : ReadModules) (origins : Array (Stri
     modules.ownModules.modify fun known => origins.foldl (init := known) (·.insert ·.1.toName)
     -- What was read from another version doesn't count anymore.
     let before ← modules.origins.get
+    if origins.any fun (name, origin) => before[name.toName]?.any (· != origin) then
+      -- What stands for the syntax of a module includes functions of other modules that it calls.
+      modules.syntaxOfOwn.set {}
     for (name, origin) in origins do
       if before[name.toName]?.any (· != origin) then
         modules.byName.modify (·.erase name.toName)
@@ -121,6 +124,18 @@ public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModule
     artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
     sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxOfOwn := ← IO.mkRef {}
     ownModules := ← IO.mkRef {} }
+
+/--
+The same for another worktree, where the same names can stand for other modules. Everything that is known by the name of a
+module of the project starts anew, in places of its own, so that nothing that still runs can write there. What is known by
+content stays, and so do the modules of packages: all worktrees that a worker serves have the same ones.
+-/
+public def ReadModules.forAnotherFolder (modules : ReadModules) : BaseIO ReadModules := do
+  let own ← modules.ownModules.get
+  let byName := (← modules.byName.get).filter fun name _ => !own.contains name
+  return { modules with
+    byName := ← IO.mkRef byName, facts := ← IO.mkRef {}, sources := ← IO.mkRef {}, origins := ← IO.mkRef {}
+    syntaxOfOwn := ← IO.mkRef {}, ownModules := ← IO.mkRef {} }
 
 public def ReadModules.setSources (modules : ReadModules) (sources : Std.HashMap Name ModuleSource) : BaseIO Unit := do
   -- A module can have another key now, or none.
@@ -240,7 +255,7 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
   let (initializes, definesSyntax) := read.traits?.getD (traitsOf read)
   let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size
   modules.ids.modify (·.insert (name, key) id)
-  let facts := { id, key, print := fingerprintText key, initializes, definesSyntax }
+  let facts := { id, key, print := fingerprintText s!"{name} {key}", initializes, definesSyntax }
   modules.facts.modify (·.insert name facts)
   return facts
 

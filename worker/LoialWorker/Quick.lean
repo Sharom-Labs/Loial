@@ -25,6 +25,8 @@ namespace Loial
 open Lean Elab
 
 public structure QuickRequest where
+  /-- The worktree. -/
+  public folder : System.FilePath
   public name : String
   public file : String
   public text : String
@@ -281,6 +283,16 @@ public def Worker.rest (worker : Worker) : BaseIO Worker := do
   return { worker with kept := #[], opened := #[] }
 
 /--
+Turns to another worktree. The working directory belongs to the process, so a worker serves one worktree at a time. States and
+open files stay: they say themselves what they were made from.
+-/
+private def Worker.moveTo (worker : Worker) (folder : System.FilePath) : IO Worker := do
+  if worker.folder == folder then
+    return worker
+  IO.Process.setCurrentDir folder
+  return { worker with folder, modules := ← worker.modules.forAnotherFolder }
+
+/--
 Checks a version of a file. Everything that can go wrong with the file itself, such as an import that doesn't exist, is
 in the answer.
 -/
@@ -288,6 +300,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let start ← IO.monoNanosNow
   let since (time : Nat) : IO Nat := return ((← IO.monoNanosNow) - time) / 1000000
   let name := request.name.toName
+  let isThis (file : OpenFile) := file.folder == request.folder && file.name == name
+  let worker ← worker.moveTo request.folder
   let input := Parser.mkInputContext request.text request.file
   let (header, parserState, messages) ← Parser.parseHeader input
   if messages.hasErrors then
@@ -314,7 +328,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let headerText := String.Pos.Raw.extract request.text 0 parserState.pos
   let optionsText := toString options
   let last := worker.opened.find? fun file =>
-    file.name == name && file.header == headerText && file.keys == state.keys && file.options == optionsText
+    isThis file && file.header == headerText && file.keys == state.keys && file.options == optionsText
   let isUnchanged (path : System.FilePath) (content : UInt64) : IO Bool :=
     return (← (hash <$> IO.FS.readBinFile path).toBaseIO).toOption == some content
   let last ← match last with
@@ -378,15 +392,15 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let proofs := Earlier.ofEnvironment request.text env hadMessages
   let passed ← session.finish env
   let file : OpenFile := {
-    name, header := headerText, options := optionsText, keys := state.keys, filesRead, untested := finished.untested, skipped := finished.skipped
+    folder := request.folder, name, header := headerText, options := optionsText, keys := state.keys, filesRead, untested := finished.untested, skipped := finished.skipped
     input, parserState := startParser, start := startState, commands, proofs, passed
     hasErrors := finished.errors != 0
     goodProofs := if finished.errors == 0 then none else good <|> last.bind fun last =>
       if last.hasErrors then none else some last.proofs }
-  let opened := (worker.opened.filter (·.name != name)).push file
+  let opened := (worker.opened.filter (!isThis ·)).push file
   let opened := opened.extract (opened.size - openFilesLimit)
   for old in worker.opened do
-    unless opened.any (·.name == old.name) && old.name != name do
+    unless opened.any (fun kept => kept.folder == old.folder && kept.name == old.name) && !isThis old do
       old.release opened
   worker := { worker with opened }
   let result := result.mergeObj (json% {

@@ -12,10 +12,10 @@ use crate::lake::{Trace, hash_of_bytes, source_hash};
 use crate::module_graph::relative_module_path;
 use crate::notes::read_notes;
 use crate::plan::{Plan, Plans, in_parallel};
+use crate::pool::{Pool, Running};
 use crate::project::{Cache, Stamp, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
-use crate::usage::Usage;
 use crate::versions::{Made, Seen, Version};
 use crate::worker::{Event, Worker};
 use crate::workspace::Workspace;
@@ -26,6 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a worker may take after a request to stop, before it is ended.
@@ -34,6 +35,7 @@ const STOP_LIMIT: Duration = Duration::from_secs(3);
 const LOAD_LIMIT: Duration = Duration::from_secs(300);
 /// How often a running check looks whether it is still wanted.
 const LOOK_INTERVAL: Duration = Duration::from_millis(50);
+const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -132,6 +134,13 @@ pub struct CheckRequest {
     pub started: u64,
 }
 
+impl CheckRequest {
+    /// Whether it is about one file, and somebody waits for the answer to go on with that.
+    fn is_short(&self) -> bool {
+        self.files.len() < 2 && !self.importers
+    }
+}
+
 /// The one who asked.
 pub trait Asker {
     /// Says what is going on. This isn't part of the answer.
@@ -142,37 +151,28 @@ pub trait Asker {
     fn is_ending(&self) -> bool;
 }
 
-struct Running {
-    worker: Worker,
-    /// Everything that is fixed when a worker starts.
-    key: String,
-    /// The modules of packages that it can have in memory, with the hashes of what they were made from.
-    packages: HashMap<String, u64>,
-}
-
 pub struct Service {
     root: PathBuf,
     /// For files that the worker writes.
     scratch: PathBuf,
     cache: Arc<Cache>,
     plans: Plans,
+    pool: Arc<Pool>,
+    /// During a check, whether it has the right to use a worker, and the worker.
+    has_turn: bool,
     running: Option<Running>,
     /// For each module, the last version that a worker has made.
     made: BTreeMap<String, Made>,
-    /// Numbers these versions.
-    count: u64,
     findings: Option<KnownFindings>,
     /// Modules with compiled files in which proofs were replayed. This is read only if a check depends on it.
     replayed: BTreeSet<String>,
     recordings: RecordingIndex,
-    /// Files whose last version the worker still has, with what they saw. The newest is the last.
-    kept_by_worker: Vec<(String, String)>,
     /// What the current check has spent its time on, for the log.
     laps: Laps,
 }
 
-/// As in the worker.
-const OPEN_FILES: usize = 4;
+/// Numbers the versions that workers have made. A worker knows them by these numbers, whichever worktree they are from.
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// Which file has recordings of which theorems. Files that are still the same aren't read again.
 #[derive(Default)]
@@ -282,50 +282,80 @@ impl Check<'_> {
 }
 
 impl Service {
-    pub fn new(root: &Path, scratch: &Path, cache: Arc<Cache>) -> Service {
+    pub fn new(root: &Path, scratch: &Path, cache: Arc<Cache>, pool: Arc<Pool>) -> Service {
         Service {
             root: root.into(),
             scratch: scratch.into(),
             cache,
             plans: Plans::default(),
+            pool,
+            has_turn: false,
             running: None,
             made: BTreeMap::new(),
-            count: 0,
             findings: None,
             replayed: BTreeSet::new(),
             recordings: RecordingIndex::default(),
-            kept_by_worker: Vec::new(),
             laps: Laps::default(),
         }
     }
 
-    pub fn worker_usage(&self) -> Option<Usage> {
-        self.running.as_ref().map(|running| running.worker.usage())
+    /// Waits until it is this request's turn and a worker is free, or until there is a reason not to go on. `is_short` says
+    /// whether one file was asked for.
+    fn take_turn(&mut self, is_short: bool, asker: &mut dyn Asker) -> Result<(), String> {
+        if self.has_turn {
+            return Ok(());
+        }
+        let ticket = self.pool.wait(&self.root, is_short);
+        let mut has_waited = false;
+        let mut running = loop {
+            if let Some(running) = self.pool.lend(&ticket) {
+                break running;
+            }
+            if !std::mem::replace(&mut has_waited, true) {
+                asker.say("waiting: checks of other worktrees are running");
+            }
+            asker.stop_reason().map_or(Ok(()), Err)?;
+            std::thread::sleep(WAIT_INTERVAL);
+        };
+        if let Some(running) = &mut running {
+            running.serve(&self.root);
+        }
+        self.running = running;
+        self.has_turn = true;
+        Ok(())
     }
 
-    /// For the time in which nobody checks anything.
-    pub fn rest(&mut self) {
-        self.kept_by_worker.clear();
-        if self.running.as_mut().is_some_and(|running| running.worker.rest().is_err()) {
-            self.stop_worker();
+    /// Gives the worker back.
+    fn end_turn(&mut self) {
+        if std::mem::replace(&mut self.has_turn, false) {
+            self.pool.give_back(self.running.take());
         }
     }
 
-    pub fn return_memory(&mut self) {
-        if self.running.as_mut().is_some_and(|running| running.worker.return_memory().is_err()) {
-            self.stop_worker();
-        }
+    /// For the end, also after a failure. Then a worker that is still here can be in any state, so nobody gets it.
+    pub fn end(&mut self) {
+        self.stop_worker();
+        self.end_turn();
     }
 
-    pub fn stop_worker(&mut self) {
-        self.kept_by_worker.clear();
+    /// A check of many files lets one of a single file pass before each of its files.
+    fn let_others_pass(&mut self, check: &mut Check) -> Result<(), String> {
+        let is_short = check.request.is_short();
+        if !is_short && self.pool.has_short() {
+            self.end_turn();
+        }
+        self.take_turn(is_short, check.asker)
+    }
+
+    fn stop_worker(&mut self) {
         if let Some(running) = self.running.take() {
             running.worker.stop();
         }
     }
 
     /// Answers for each file of the request.
-    pub fn check(&mut self, request: &CheckRequest, asker: &mut dyn Asker) -> Vec<Report> {
+    pub fn check(&mut self, request: &CheckRequest, asker: &mut dyn Asker) -> Result<Vec<Report>, String> {
+        self.take_turn(request.is_short(), asker)?;
         let mut reports = Vec::new();
         let mut started = request.started;
         for file in &request.files {
@@ -362,13 +392,14 @@ impl Service {
             self.write_log(file, &report);
             reports.push(report);
         }
-        let used = self.worker_usage().unwrap_or_default().private_bytes / 1_000_000;
+        let used = self.running.as_ref().map_or(0, |running| running.worker.usage().private_bytes / 1_000_000);
         if used > request.settings.megabytes {
             // The states of a worker stay in its memory until it ends.
             self.stop_worker();
             asker.say(&format!("the worker had {used} MB, so the next check starts a new one"));
         }
-        reports
+        self.end_turn();
+        Ok(reports)
     }
 
     /// Notes what a check has spent its time on. It is only for whoever works on Loial, so problems don't matter.
@@ -765,12 +796,15 @@ impl Service {
                 changed.extend(made.changed.iter().cloned());
             }
         }
-        self.count += 1;
-        let folder = self.scratch.join("made").join(self.count.to_string());
+        self.let_others_pass(check)?;
+        let plan = &check.seen.plan;
+        let number = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
+        let folder = self.scratch.join("made").join(number.to_string());
         std::fs::create_dir_all(&folder).map_err(|problem| format!("{}: {problem}", folder.display()))?;
-        let key = format!("made:{}", self.count);
+        let key = format!("made:{number}");
         let mut quick = json!({
             "command": "quick",
+            "folder": self.root,
             "name": name,
             "file": source.path,
             "text": text,
@@ -794,7 +828,7 @@ impl Service {
         // What decides whether the worker can go on from its last version of the file.
         let seen =
             json!([source.header.is_module, format!("{:?}", source.header.imports), quick["sources"]]).to_string();
-        let is_kept = self.kept_by_worker.iter().any(|(known, saw)| *known == name && *saw == seen);
+        let is_kept = self.running.as_ref().is_some_and(|running| running.has_open(&self.root, &name, &seen));
         if compiled.is_none() && !is_kept && !check.is_fresh() {
             let recordings = self.recordings.find(&self.root, &name, &text);
             if !recordings.is_empty() {
@@ -828,7 +862,9 @@ impl Service {
         self.laps.parts.push(details.iter().map(|name| (name.to_string(), answer[name].clone())).collect());
         if answer["refused"].is_string() {
             // Another file has left something in the process that this one could notice.
-            self.stop_worker();
+            if let Some(running) = &mut self.running {
+                running.refuse(&self.root);
+            }
             self.start_worker(check, module)?;
             answer = self.exchange(check, module, &quick, is_target)?;
         }
@@ -850,11 +886,9 @@ impl Service {
             let reason = check.report.reason.take().unwrap_or_else(|| "a command has no result".into());
             return Err(Problem::Stopped(format!("{reason} within {limit} s (--limit SECONDS allows more)")));
         }
-        self.kept_by_worker.retain(|(known, _)| *known != name);
-        if self.kept_by_worker.len() >= OPEN_FILES {
-            self.kept_by_worker.remove(0);
+        if let Some(running) = &mut self.running {
+            running.note_open(&self.root, &name, seen);
         }
-        self.kept_by_worker.push((name.clone(), seen));
         if let Some(helper) = answer["helperName"].as_str()
             && self.lacks_helpers(check, &answer)
         {
@@ -992,8 +1026,10 @@ impl Service {
             let asker = std::cell::RefCell::new(&mut *check.asker);
             settings.worker(&self.root, &|line| asker.borrow_mut().say(line))?
         };
-        let packages: Vec<&PathBuf> =
-            workspace.packages.iter().filter(|package| !package.is_local).map(|package| &package.compiled).collect();
+        // Worktrees often have links to the same packages.
+        let packages: Vec<PathBuf> = (workspace.packages.iter().filter(|package| !package.is_local))
+            .map(|package| package.compiled.canonicalize().unwrap_or_else(|_| package.compiled.clone()))
+            .collect();
         let arguments = &settings.arguments;
         let lean = (&workspace.lean_text, &workspace.system_root);
         let of_lake = plan.library(module).lean_arguments().unwrap_or_default();
@@ -1010,13 +1046,18 @@ impl Service {
         let fits = |running: &Running| {
             let is_same =
                 |(name, inputs): &(String, u64)| running.packages.get(name).is_none_or(|known| known == inputs);
-            running.key == key && seen.iter().all(is_same)
+            running.key == key && !running.has_refused(&self.root) && seen.iter().all(is_same)
         };
         if let Some(running) = self.running.as_mut().filter(|running| fits(running)) {
             running.packages.extend(seen);
             return Ok(());
         }
-        self.stop_worker();
+        self.running = self.pool.exchange(self.running.take(), &self.root, fits);
+        if let Some(running) = &mut self.running {
+            running.serve(&self.root);
+            running.packages.extend(seen);
+            return Ok(());
+        }
         check.asker.say(&format!("starting a worker for up to {jobs} cores"));
         let mut command = settings.command(&worker);
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
@@ -1043,7 +1084,9 @@ impl Service {
             let text = format!("the worker was built for Lean {version}, but the project uses {expected}");
             return Err(Problem::Stopped(text));
         }
-        self.running = Some(Running { worker, key, packages: seen.into_iter().collect() });
+        let mut running = Running::new(worker, key, seen.into_iter().collect());
+        running.serve(&self.root);
+        self.running = Some(running);
         Ok(())
     }
 }

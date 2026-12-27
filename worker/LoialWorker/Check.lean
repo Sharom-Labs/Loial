@@ -71,6 +71,8 @@ private def builtFilesLimit : Nat := 2
 
 /-- The last finished check of a file that is being edited. It may have had errors. -/
 public structure OpenFile where
+  /-- The worktree that it belongs to. Another one can have a module of the same name. -/
+  public folder : System.FilePath
   public name : Name
   /-- What the file saw: its header, and the keys of all modules. -/
   public header : String
@@ -93,6 +95,8 @@ public structure OpenFile where
   public goodProofs : Option Earlier
 
 public structure Worker where
+  /-- The worktree that the worker serves. This is also the working directory of the process. -/
+  public folder : System.FilePath := ""
   public settings : ImportSettings
   public modules : ReadModules
   /-- States with what many files need. -/

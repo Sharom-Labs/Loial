@@ -9,6 +9,7 @@ use crate::settings::Settings;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Runs in Lean, with Lake's own code.
 const DESCRIBE: &str = include_str!("../lake/describe.lean");
@@ -326,7 +327,9 @@ fn ask_lake(root: &Path, settings: &Settings) -> Result<Value, String> {
         Err(format!("{program}: {}\n{text}", String::from_utf8_lossy(&output.stderr).trim()))
     };
     let system_root = run(Command::new("lean").arg("--print-prefix"))?;
-    let folder = std::env::temp_dir().join(format!("loial-describe-{}", std::process::id()));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("loial-describe-{}-{number}", std::process::id()));
     let script = folder.join("describe.lean");
     std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::write(&script, DESCRIBE))

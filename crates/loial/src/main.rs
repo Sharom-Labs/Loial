@@ -33,7 +33,7 @@ usage:
       --full                                   show long messages completely, and warnings
       --json                                   for programs
                                                Exit code: 0 checked, 1 rejected by Lean, 2 not checked
-  loial stop [FOLDER]                          end the resident process of a project
+  loial stop [FOLDER | --all]                  end the resident process of a project, or the one for all projects
   loial limits CONFIGURATION COSTS CORES MEGABYTES
                                                show how long a build takes at least, and what limits it
   loial experiment CONFIGURATION RUN standard | loial
@@ -131,6 +131,7 @@ fn run(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
         ["check", arguments @ ..] => Ok(resident::check(&question(arguments, jobs)?)),
         ["build", arguments @ ..] => build_command(arguments, jobs),
         ["stop"] => run(&["stop", "."], jobs),
+        ["stop", "--all"] => resident::stop_servers().map(|()| 0),
         ["stop", folder] => {
             let folder = Path::new(folder).canonicalize().map_err(|problem| format!("{folder}: {problem}"))?;
             resident::stop(&project_root(&folder.join("file"))?).map(|()| 0)
@@ -143,7 +144,8 @@ fn run(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
             Ok(u8::from(!is_same))
         }
         // For `loial check` itself.
-        ["serve", root] => resident::serve(Path::new(root)).map(|()| 0),
+        ["serve", root] => resident::serve(Some(Path::new(root))).map(|()| 0),
+        ["serve"] => resident::serve(None).map(|()| 0),
         _ => {
             print!("{}", report_on(arguments, jobs)?);
             Ok(0)

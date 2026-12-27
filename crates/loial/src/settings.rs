@@ -19,6 +19,9 @@ pub const MACHINE_FILE_VARIABLE: &str = "LOIAL_SETTINGS";
 /// What builds do with the store, if it isn't what the settings say: `on`, `write`, or `off`.
 pub const STORE_VARIABLE: &str = "LOIAL_STORE";
 
+/// Whether one process serves all worktrees, if it isn't what the settings say: `on` or `off`.
+pub const SERVER_VARIABLE: &str = "LOIAL_SERVER";
+
 /// The files of an entry share their blocks with those in the worktrees, so less than this is taken from the disk.
 const DEFAULT_STORE_MEGABYTES: u64 = 40_000;
 
@@ -56,6 +59,8 @@ pub struct Settings {
     pub rest_seconds: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
+    /// Whether one process serves all worktrees of this user, and not one for each of them.
+    pub has_server: bool,
     /// What builds do with the files that all worktrees share.
     pub store: StoreMode,
     pub store_folder: Option<PathBuf>,
@@ -86,6 +91,12 @@ impl Settings {
         };
         let store = std::env::var(STORE_VARIABLE).ok().filter(|name| !name.is_empty());
         let store = StoreMode::from_name(store.as_deref().or(machine["store"].as_str()).unwrap_or("on"))?;
+        let server = std::env::var(SERVER_VARIABLE).ok().filter(|name| !name.is_empty());
+        let has_server = match server.as_deref().or(machine["server"].as_str()).unwrap_or("off") {
+            "on" => true,
+            "off" => false,
+            other => return Err(format!("the server can be on or off, but not {other:?}")),
+        };
         // A project whose files are to be checked in its own folder stays one, whatever the variable says.
         let only_writes = texts(&machine, "store_only_write")?;
         let is_this = |folder: &String| Path::new(folder).canonicalize().is_ok_and(|folder| folder == root);
@@ -117,6 +128,7 @@ impl Settings {
                 .or_else(|| Some(cache_folder().ok()?.join("builds"))),
             still_seconds: number(&machine, "still_seconds", DEFAULT_STILL_SECONDS)?,
             rest_seconds: number(&machine, "rest_seconds", DEFAULT_REST_SECONDS)?,
+            has_server,
             busy_workers: number(&machine, "busy_workers", 0)?,
         })
     }
