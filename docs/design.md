@@ -409,6 +409,15 @@ that says nothing about the text, so Loial runs it. Helpers that the text would 
 be missing then. Lean makes them in the file that names them, and `loial build` always makes them again. This needs no
 files of its own, and works for the first check.
 
+To see the statement and the proof's text together, Loial wraps the text in a term of its own. The text runs if the
+earlier proof doesn't fit, and then it has to start as in plain Lean. Lean decides some things by the kind of the term,
+before it elaborates it: it introduces implicit variables, except for `by` and a few others, and it marks a theorem for
+`dsimp` if its proof is only `rfl`. So the wrapping keeps Lean from introducing anything until it has the text itself,
+and proofs that are only `rfl` aren't wrapped. Versions up to 6b85ece got both wrong. After a change above, they
+rejected correct proofs of statements that start with `∀ {n : Nat}`, and could also call a text checked that works only
+with `n` introduced. The kernel had accepted those proofs, but Lean rejects the text. As a safety net, a wrapped theorem
+with errors runs once more without the wrapping before the errors count.
+
 **In `loial check`, the kernel isn't asked twice about the same proof.** Someone who edits a file checks it again and
 again. The commands before the edit don't run again, but all below do, and for reused proofs most of that time was the
 kernel's. A worker remembers which reused proofs the kernel has accepted, and leaves a check out if the kernel would see

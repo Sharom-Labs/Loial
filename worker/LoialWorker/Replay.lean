@@ -96,6 +96,9 @@ public def Earlier.ofEnvironment (text : String) (env : Environment) (withMessag
 /-- Versions of the current file, with the best one first. -/
 public initialize earlierVersions : IO.Ref (Array Earlier) ← IO.mkRef #[]
 
+/-- Theorems of the current check whose text Loial has wrapped, so that it can reuse the proof. -/
+public initialize wrappedTheorems : IO.Ref (Array Name) ← IO.mkRef #[]
+
 private def replayKind : Name := `Loial.reusableProof
 
 /-- Replaces what Lean had added on the way (`foo._proof_1`) by its content, since it isn't there now. -/
@@ -187,6 +190,8 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   return some (proof.beta locals)
 
 private def elabReusable : Term.TermElab := fun stx expected? => do
+  -- The mark for Lean isn't part of the statement.
+  let expected? := expected?.map fun expected => (annotation? `noImplicitLambda expected).getD expected
   if let some expected := (if debug.skipKernelTC.get (← getOptions) then none else expected?) then
     for earlier in ← earlierVersions.get do
       if let some proof ← proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected !stx[2].isMissing then
@@ -237,9 +242,20 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   -- Without the same text there is nothing to reuse, and Lean's own way can continue a changed proof in its middle.
   unless earlier.any (·.allTexts.contains text) do
     throwUnsupportedSyntax
+  -- Lean marks theorems with exactly this proof for `dsimp`, and wouldn't recognize it in the wrapping.
+  if value[1].isIdent && value[1].getId.eraseMacroScopes == `rfl then
+    throwUnsupportedSyntax
+  let name := decl[1][0].getId
+  -- Its earlier proof didn't fit, or its text had errors. Now it runs in Lean's own way.
+  if earlier.any (·.distrusted.any (·.toName == name)) then
+    throwUnsupportedSyntax
+  wrappedTheorems.modify (·.push name)
   -- Attributes and new kinds of comments can run code of the user that looks at the proof before the command ends.
   let canHold := stx[0][1].isNone && !doc.verso.get (← getOptions)
   let marked := mkNode replayKind #[.atom (.synthetic first last) text, value[1], if canHold then mkNullNode else .missing]
+  -- Lean introduces implicit variables before it elaborates a term, but not for `by` and others, and a macro can become one of
+  -- those. It can't see through the mark, so it has to leave them alone until it gets the text itself.
+  let marked := mkNode ``Parser.Term.noImplicitLambda #[.atom .none "no_implicit_lambda%", marked]
   let before ← getEnv
   elabMarked (stx.setArg 1 (decl.setArg 3 (value.setArg 1 marked)))
   modifyEnv (withoutHolders before)

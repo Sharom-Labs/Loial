@@ -378,3 +378,62 @@ fn named_things_are_used_in_another_way() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Before a proof runs, Lean introduces the variables in braces at the start of its statement, but not for `by` and a few other
+/// terms. This holds also for a text that runs because its earlier proof doesn't fit anymore.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_text_that_runs_again_starts_with_the_same_goal() {
+    let theorems = [
+        "macro \"prove\" : term => `(by intro n h; simp_all [five])",
+        "theorem tactics : ∀ {n : Nat}, n = five → n ≤ 5 := by\n  intro n h\n  simp_all [five]",
+        "theorem parentheses : ∀ {n : Nat}, n = five → n ≤ 5 := (by intro n h; simp_all [five])",
+        "theorem expands : ∀ {n : Nat}, n = five → n ≤ 5 := prove",
+        "theorem braces : ∀ {n : Nat}, n = five → n ≤ 5 := fun {n} h => by simp_all [five]",
+        "theorem explicit : ∀ {n : Nat}, n = five → n ≤ 5 := @fun n h => by simp_all [five]",
+        "theorem introduced : ∀ {n : Nat}, n = five → n ≤ 5 := fun h => by simp_all [five]",
+        "theorem ascribed : ∀ {n : Nat}, n = five → n ≤ 5 := (fun h => by simp_all [five] : ∀ {n : Nat}, n = five → n ≤ 5)",
+        "theorem strict : ∀ ⦃n : Nat⦄, n = five → n ≤ 5 := by\n  intro n h\n  simp_all [five]",
+        "theorem instances : ∀ [Inhabited Nat] {n : Nat}, n = five → n ≤ 5 := by\n  intro i n h\n  simp_all [five]",
+    ];
+    let file = format!("import P.A\n\n{}\n", theorems.join("\n\n"));
+    let files = [("A", "def five : Nat := 5\n"), ("C", &file)];
+    let twins = after_change("braces", &files, &[("A", "def five : Nat := 2 + 3\n")], 0, Agrees);
+    // The same proofs, reused.
+    twins.edit(&[("A", "def five : Nat := 5\n\ntheorem more : five = 5 := rfl\n")]);
+    let output = twins.expect("C", &["--full"], 0, Agrees);
+    assert!(output.contains("9 proofs from earlier versions"), "{output}");
+}
+
+/// The other way round: a text that Lean rejects would work if the variables were there already.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_text_gets_no_help_with_variables() {
+    let files = [
+        ("A", "abbrev Claim : Prop := (5 : Nat) = 4 + 1\n"),
+        ("C", "import P.A\n\ntheorem claim : Claim := by\n  apply Eq.symm\n  simp\n"),
+    ];
+    after_change("help", &files, &[("A", "abbrev Claim : Prop := ∀ {n : Nat}, n + 0 = n\n")], 1, Agrees);
+}
+
+/// Lean marks a theorem for `dsimp` if its proof is only `rfl`. The mark must not get lost when something above it changes.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn theorems_by_rfl_stay_marked() {
+    let text = |above: &str, below: &str| {
+        format!(
+            "theorem above : 1 + 1 = 2 := by {above}\n\ndef one : Nat := 1\n\ntheorem one_eq : one = 1 := rfl\n\n\
+             theorem uses : one = 1 := by\n  {below}\n"
+        )
+    };
+    let twins = Twins::new("marked", &[("C", &text("decide", "exact one_eq"))]);
+    twins.build("P");
+    twins.edit(&[("C", &text("rfl", "dsimp only [one_eq]"))]);
+    twins.expect("C", &[], 0, Agrees);
+    twins.edit(&[
+        ("C", &text("omega", "dsimp only [one_eq]")),
+        ("D", "import P.C\n\nexample : one = 1 := by dsimp only [one_eq]\n"),
+    ]);
+    twins.expect("C", &[], 0, Agrees);
+    twins.expect("D", &[], 0, Agrees);
+}

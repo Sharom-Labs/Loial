@@ -168,7 +168,7 @@ fn the_statement_and_the_limits_count() {
                 "Universe",
                 "variable {α : Type u}",
                 "variable {α : Type v}",
-                "theorem goal (x : α) : x = x := rfl",
+                "theorem goal (x : α) : x = x := by rfl",
                 Asked,
             ),
             ("Depth", "set_option maxRecDepth 600", "set_option maxRecDepth 700", goal, Asked),
@@ -202,13 +202,13 @@ fn a_proof_that_the_kernel_did_not_see_has_not_passed() {
 fn a_rejected_proof_has_not_passed() {
     let twins = tools("rejected");
     let goal = "theorem goal : 1 = 2 := by forge\n\ntheorem uses : 2 = 1 := goal.symm";
-    settle(&twins, "Wrong", "theorem goal : 1 = 1 := rfl\n\ntheorem uses : 2 = 2 := rfl");
+    settle(&twins, "Wrong", "theorem goal : 1 = 1 := by rfl\n\ntheorem uses : 2 = 2 := by rfl");
     for edit in 2..6 {
         twins.edit(&[("Wrong", &text(edit, false, goal))]);
         assert!(twins.expect("Wrong", &[], 1, Agrees).contains("error in goal"));
     }
     // An error elsewhere doesn't change what was accepted. The proof of the other theorem is the same as before.
-    twins.edit(&[("Wrong", &text(6, false, "theorem goal : 1 = 1 := rfl\n\ntheorem uses : 2 = 2 := rfl"))]);
+    twins.edit(&[("Wrong", &text(6, false, "theorem goal : 1 = 1 := by rfl\n\ntheorem uses : 2 = 2 := by rfl"))]);
     assert!(has(&skipped(&twins, "Wrong"), "other"));
 }
 
@@ -372,19 +372,19 @@ fn an_older_proof_is_not_the_one_that_passed() {
     let twins = tools("older");
     let sum = |proof: &str| format!("theorem goal (a b : Nat) : a + b = b + a := {proof}");
     let levels =
-        |levels: &str| format!("theorem goal.{{{levels}}} (α : Type u) (β : Type v) : (α × β) = (α × β) := rfl");
+        |levels: &str| format!("theorem goal.{{{levels}}} (α : Type u) (β : Type v) : (α × β) = (α × β) := by rfl");
     let pairs = [
         ("Proof", sum("Nat.add_comm a b"), sum("(Nat.add_comm b a).symm")),
         ("Levels", levels("u, v"), levels("v, u")),
     ];
     for (file, old, new) in pairs {
         let with = |goal: &str, aside: &str| format!("{goal}\n\ntheorem aside : 1 = 1 := {aside}");
-        settle(&twins, file, &with(&old, "rfl"));
+        settle(&twins, file, &with(&old, "by rfl"));
         for edit in 3..6 {
             twins.edit(&[(file, &text(edit, false, &with(&new, "missing")))]);
             assert_eq!(answer(&twins, file, &[])["result"], "rejected");
         }
-        twins.edit(&[(file, &text(6, false, &with(&old, "rfl")))]);
+        twins.edit(&[(file, &text(6, false, &with(&old, "by rfl")))]);
         let answer = answer(&twins, file, &[]);
         assert_eq!(answer["result"], "checked", "{answer:#}");
         assert!(has(&names(&answer, "untested_names"), "goal"), "{answer:#}");
@@ -421,7 +421,7 @@ fn files_without_init_always_ask_the_kernel() {
     for edit in 0..3 {
         let text = format!(
             "prelude\nimport Init.Core\n\ntheorem top : True := (fun _ : Nat => trivial) {edit}\n\n\
-             theorem goal : 1 + 1 = 2 := rfl\n"
+             theorem goal : 1 + 1 = 2 := by rfl\n"
         );
         twins.edit(&[("Goal", &text)]);
         let answer = answer(&twins, "Goal", &[]);
@@ -450,7 +450,8 @@ fn code_that_looks_at_proofs_sees_the_same() {
     settle(&twins, "Same", rest);
     twins.expect("Same", &[], 0, Agrees);
     // With attributes, the usual way is taken.
-    let marked = "@[simp] theorem goal (n : Nat) : n - 0 = n := rfl\n\ntheorem uses (n : Nat) : n - 0 = n := by dsimp";
+    let marked =
+        "@[simp] theorem goal (n : Nat) : n - 0 = n := by rfl\n\ntheorem uses (n : Nat) : n - 0 = n := by dsimp";
     settle(&twins, "Marked", marked);
     let skipped = skipped(&twins, "Marked");
     assert!(!has(&skipped, "goal") && has(&skipped, "uses"), "{skipped:?}");

@@ -158,8 +158,10 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
       result := { result with withMessages := result.withMessages ++ name.toArray }
     if isReused || isOld && name.any untested.contains then
       result := { result with untested := result.untested ++ name.toArray }
-      if commandErrors > 0 then
-        result := { result with misfits := result.misfits ++ name.toArray }
+    -- The text of a wrapped theorem can have run. No error counts before Lean has seen the theorem as it is.
+    let isWrapped := (← wrappedTheorems.get).any fun known => name.any (·.toName == known)
+    if commandErrors > 0 && (isReused || isOld && name.any untested.contains || isWrapped) then
+      result := { result with misfits := result.misfits ++ name.toArray }
     -- For a command that didn't run again, the kernel wasn't asked either, so what was left out there is still left out.
     let isSkipped ← if isOld then pure (name.any skipped.contains) else
       pure <| isReused && (← session.skippedTheorems).any fun known => name.any (·.toName.isSuffixOf known)
@@ -286,6 +288,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     return Earlier.ofCompiled (← request.compiledText) (← compiled) changed
   let good := last.bind (·.goodProofs) <|> compiledProofs
   reusedProofs.set #[]
+  wrappedTheorems.set #[]
   earlierVersions.set <| ((last.map (·.proofs)).toArray ++ good.toArray).map (·.without request.distrusted)
   let canReplay := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
   if canReplay then
