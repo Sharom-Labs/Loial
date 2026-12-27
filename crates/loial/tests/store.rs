@@ -230,6 +230,35 @@ fn what_isnt_proved_is_refused_in_each_worktree() {
     assert_eq!(third.build(&["Small/Middle.lean"]), (1, 0, 0));
 }
 
+/// What was found out about axioms once isn't looked for again, but only if the text that says so isn't damaged.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn worktrees_share_what_they_know_about_axioms() {
+    let worktrees = Worktrees::new("findings");
+    let add = |name: &str| {
+        let worktree = worktrees.add(name, json!({}));
+        worktree.write_module("Leaf", "theorem wrong : 1 = 2 := sorry\n");
+        worktree
+    };
+    let (first, second, third) = (add("first"), add("second"), add("third"));
+    assert_eq!(first.build(&["Small/Leaf.lean"]), (1, 1, 0));
+    let entries = std::fs::read_dir(worktrees.store()).unwrap().map(|entry| entry.unwrap().path());
+    let shared = entries.filter(|path| path.extension().is_some_and(|extension| extension == "json"));
+    let shared: Vec<PathBuf> = shared.collect();
+    assert_eq!(shared.len(), 1);
+    let text = std::fs::read_to_string(&shared[0]).unwrap();
+    assert!(text.contains("sorryAx"));
+    assert_eq!(second.build(&["Small/Leaf.lean"]), (1, 0, 1));
+    assert_eq!(std::fs::read_to_string(&shared[0]).unwrap(), text);
+    // Without the right checksum, it says nothing.
+    let (hash, known) = text.split_once('\n').unwrap();
+    let mut known: serde_json::Value = serde_json::from_str(known).unwrap();
+    known.as_object_mut().unwrap().values_mut().for_each(|found| *found = json!([]));
+    std::fs::write(&shared[0], format!("{hash}\n{known}")).unwrap();
+    assert_eq!(third.build(&["Small/Leaf.lean"]), (1, 0, 1));
+    assert_eq!(std::fs::read_to_string(&shared[0]).unwrap(), text);
+}
+
 /// A replayed proof has no helpers such as `nested._simp_1_1`, and an entry says so.
 #[test]
 #[ignore = "needs Lean and a built worker"]

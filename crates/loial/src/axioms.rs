@@ -3,6 +3,7 @@
 //! What a theorem rests on is known only where it is checked. For compiled files, it is enough to know which axioms each
 //! file declares, and where `sorry` stands itself: whatever rests on one of them has such a file among its imports.
 
+use crate::lake::hash_of_text;
 use crate::plan::in_parallel;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -76,6 +77,34 @@ impl KnownFindings {
 
     pub fn add(&mut self, parts: &[u64], findings: Value) {
         self.known.insert(KnownFindings::key(parts), findings);
+    }
+
+    /// Adds what is known elsewhere about these files.
+    pub fn add_known(&mut self, parts: &[Vec<u64>], others: &KnownFindings) {
+        for key in parts.iter().map(|parts| KnownFindings::key(parts)) {
+            if let Some(findings) = others.known.get(&key) {
+                self.known.insert(key, findings.clone());
+            }
+        }
+    }
+
+    /// The findings that several worktrees share, in a file that begins with a checksum. Without a usable file, nothing is
+    /// known.
+    pub fn read_shared(path: PathBuf) -> KnownFindings {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let known = text.split_once('\n').filter(|(hash, text)| *hash == format!("{:016x}", hash_of_text(text)));
+        let known = known.and_then(|(_, text)| serde_json::from_str(text).ok());
+        KnownFindings { path, known: known.unwrap_or_default() }
+    }
+
+    /// If two processes do this at the same time, one of them is lost, and somebody looks again.
+    pub fn write_shared(&self) {
+        let text = json!(self.known).to_string();
+        let new = self.path.with_extension(format!("{}.new", std::process::id()));
+        let written = std::fs::write(&new, format!("{:016x}\n{text}", hash_of_text(&text)));
+        if written.and_then(|()| std::fs::rename(&new, &self.path)).is_err() {
+            let _ = std::fs::remove_file(new);
+        }
     }
 
     /// Without the file, the next process looks again.

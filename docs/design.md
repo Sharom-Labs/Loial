@@ -778,7 +778,13 @@ is the same trust as in the project's own `.lake/build`, which other programs of
 damage, every file is cloned first, then the clone is hashed and compared, and only then does it get its place. The record
 that makes a file count as finished comes last, as after a check. An entry is complete or not there at all, because it is
 filled in another folder and then renamed. If something is wrong with an entry, `loial build` says so, removes it, and checks
-the file. Axioms and `sorry` are looked for in each worktree, with that worktree's settings.
+the file. Each worktree decides about axioms and `sorry` with its own
+settings. What was found in a compiled file is shared, by the hash of its content, in one file with a checksum for each version
+of the worker. Builds that don't take entries don't read it.
+
+**Several threads take entries**, as many as the build may use: after a large merge, there are thousands. A level of the import
+graph is done at a time. Of the time for one file on one thread, hashing is a tenth. Reading the clone is half, and
+the rest is the work of the file system for sixteen new files.
 
 **What isn't shared:**
 
@@ -808,7 +814,14 @@ store, that took 493 s, with 592 s of processor time, although most proofs were 
 no file was checked: 11 s for reading the project's sources for the first time, and 3 s for the 200 files. Another worktree had built
 them before.
 
-**Not done yet:** Two worktrees that check the same file at the same time both do it, and the first one's entry stays.
+In a copy without any compiled files, a build with two threads took all 7,512 files of the library from the store, on a laptop with
+more to do than it has cores. One thread for the entries, and a search for axioms in every file: 97 to 108 s. Two threads, and
+axioms that are known from another worktree: 64 to 68 s, of which 11 to 17 s are for reading the project. The first such
+worktree still looks for axioms, and took 76 s. The processor time stayed the same, 51 to 55 s, and most of it is the system's.
+
+**Not done yet:** Files that were finished before the store existed, or before a new version of the worker, get no entry, because
+only a build that has checked a file adds one. So another worktree checks them again.
+Two worktrees that check the same file at the same time both do it, and the first one's entry stays.
 A landing could take the recordings of an entry, and nothing else. Then every statement still comes from today's source, and the
 kernel checks every proof, so the store wouldn't have to be trusted. That is what `--recordings-from` does with another
 folder.
@@ -935,15 +948,26 @@ counting mapped files. Otherwise, one of them is ended.
 Three processes for three folders with the same packages, each after two small builds, had 0.50, 0.58, and 0.57 GB of
 their own, and shared 1.4 GB of mapped files.
 
-**Workers without work rest.** After a minute without a request (`rest_seconds`), a worker forgets what only saves time: the states
-of the last files, their commands, and the checkpoints of extensions. It stays, with Mathlib, so the next check doesn't start
+**Workers without work rest.** After three minutes without a request (`rest_seconds`), a worker forgets what only saves time: the
+states of the last files, their commands, and the checkpoints of extensions. It stays, with Mathlib, so the next check doesn't start
 a new process. In 21 minutes with several lanes at work, idle workers had 2.9 GB of the 4.8 GB of private memory on
 average. Of a worker's memory, 0.44 GB are the same always: 0.2 GB of page tables for about 27,000 mapped files, and Mathlib's
 state. Ending idle workers earlier would save a little more, but the next check would wait about 11 s.
 
+With the samples of these 21 minutes, all workers together would have had 3.5 GB on average if they rested after one minute,
+3.9 GB after two, and 4.2 GB after three. In 24 hours of checks in four worktrees, there were 727 pauses of more than one minute, and
+372 of more than three. Each costs 2 to 3 s, so three minutes are the default.
+
 Freeing alone wasn't enough. After a rest, a worker still had 1.03 GB, and the next check brought it down to 0.65 GB. Lean's
 allocator gives memory back through the thread that has asked for it, and only when that thread asks for some again. So after
 a rest, all threads of the pool allocate a little, and once more a second later, because some of the memory isn't free before.
+
+**Files that are read twice.** A compiled file has a fixed place in memory, so that it can be mapped without changes. If a process
+opens it again while it is mapped, the place is taken, and Lean reads it into memory of the process. The search for axioms
+opens every new file of the project once, also in a worker that has mapped it already, and never closed any. After a large
+merge, that came to all data of the project, about 12 GB in our library, and it stayed until the worker ended. Now these files are
+closed at once: the same command needs 1.2 GB instead. Where a worker reads another version of a module that it has, the new
+one is still read into its own memory, but these are few.
 
 What stays in addition: the versions of modules that the worker has made or read, and the shared states of a build, which are
 permanent.

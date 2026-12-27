@@ -18,7 +18,7 @@ use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
 use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
-use crate::usage::wait_with_usage;
+use crate::usage::{Usage, usage_of, wait_with_usage};
 use crate::worker::{Answer, Event, Worker};
 use crate::workspace::{LeanArguments, Workspace};
 use serde_json::{Value, json};
@@ -205,8 +205,21 @@ struct KeptWorker {
     told: HashMap<String, String>,
     /// What it had used when this build got it.
     used_before: Duration,
+    /// The most memory that it had ever had until then.
+    peak_before: u64,
     /// Whether this build has got it from an earlier one.
     is_old: bool,
+}
+
+/// What this process has used itself. With many files from the store, that is nearly all.
+fn own_processor_time() -> Duration {
+    usage_of(std::process::id()).map(|usage| usage.processor_time).unwrap_or_default()
+}
+
+/// The most memory that a worker had since a time at which its largest amount ever was `before`. The system only knows the
+/// latter, so if that hasn't grown, it is what the worker has now.
+fn peak_since(before: u64, usage: &Usage) -> u64 {
+    if usage.peak_private_bytes > before { usage.peak_private_bytes } else { usage.private_bytes }
 }
 
 /// The one who wants the build.
@@ -232,6 +245,9 @@ struct Running {
     other_fingerprints: Option<u64>,
     sent: Instant,
 }
+
+/// The hashes and paths of the parts of a compiled file that have data.
+type DataParts = (Vec<u64>, Vec<PathBuf>);
 
 /// What is known about a module whose imports are finished.
 enum State {
@@ -370,6 +386,7 @@ fn build_with(
     kept: &mut Kept,
     asker: &Asker,
 ) -> Result<(Summary, HashSet<String>), String> {
+    let own_time_before = own_processor_time();
     let start = Instant::now();
     let say = asker.say;
     let folder = request.root.join(".lake/build/loial");
@@ -401,7 +418,8 @@ fn build_with(
     }
     let notes = read_notes(&request.root);
     if let Some(kept) = &mut kept.worker {
-        kept.used_before = kept.worker.usage().processor_time;
+        let usage = kept.worker.usage();
+        (kept.used_before, kept.peak_before) = (usage.processor_time, usage.peak_private_bytes);
         kept.is_old = true;
     }
     let mut build = Build {
@@ -455,8 +473,9 @@ fn build_with(
     if let Some(kept) = build.kept_worker.as_ref() {
         let usage = kept.worker.usage();
         build.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
-        build.summary.peak_private_bytes = build.summary.peak_private_bytes.max(usage.peak_private_bytes);
+        build.summary.peak_private_bytes = build.summary.peak_private_bytes.max(peak_since(kept.peak_before, &usage));
     }
+    build.summary.processor_time += own_processor_time().saturating_sub(own_time_before);
     build.summary.elapsed = start.elapsed();
     build.summary.recordings_problem = build.recordings_problem();
     build.summary.incomplete_uses = build.incomplete_uses(&targets);
@@ -950,9 +969,18 @@ impl Build<'_> {
 
     fn stop_kept_worker(&mut self) {
         if let Some(kept) = self.kept_worker.take() {
-            let usage = kept.worker.stop();
-            self.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
+            self.stop_and_count(kept);
         }
+    }
+
+    /// Ends a worker, and adds what it used in this build to the summary.
+    fn stop_and_count(&mut self, kept: KeptWorker) -> Usage {
+        let private_bytes = kept.worker.usage().private_bytes;
+        let usage = Usage { private_bytes, ..kept.worker.stop() };
+        self.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
+        let peak = peak_since(kept.peak_before, &usage);
+        self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(peak);
+        usage
     }
 
     /// A worker from before, if it fits and only a few files are left. For many, a new one with a plan is better.
@@ -1049,6 +1077,7 @@ impl Build<'_> {
             packages: self.packages(),
             told: HashMap::new(),
             used_before: Duration::ZERO,
+            peak_before: 0,
             is_old: false,
         })
     }
@@ -1273,9 +1302,7 @@ impl Build<'_> {
             *self.kept_worker = Some(kept);
             return Ok(());
         }
-        let usage = kept.worker.stop();
-        self.summary.processor_time += usage.processor_time.saturating_sub(kept.used_before);
-        self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
+        let usage = self.stop_and_count(kept);
         self.write_log(&json!({
             "step": "end of worker",
             "problem": result.as_ref().err(),
@@ -1669,39 +1696,25 @@ impl Build<'_> {
 
     /// Looks at all finished files of the project, whoever has built them.
     fn look_for_axioms(&mut self) -> Result<(), String> {
-        let mut files = Vec::new();
-        let mut open = Vec::new();
-        for &module in &self.finished {
-            let record = self.plan.record(module, None, &self.cache);
-            let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
-            if self.findings.get(&record.outputs.parts).is_none() {
-                let paths = self.plan.locate(module, None, &record, &self.cache);
-                let paths = paths.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
-                open.push(record.outputs.parts.clone());
-                files.push(paths.into_iter().take(3).collect::<Vec<_>>());
-            }
+        let open = self.files_without_findings()?;
+        let shared = self.store.as_ref().map(Store::findings).filter(|_| !open.is_empty());
+        if self.request.settings.store == StoreMode::On
+            && let Some(shared) = &shared
+        {
+            let parts: Vec<Vec<u64>> = open.iter().map(|(parts, _)| parts.clone()).collect();
+            self.findings.add_known(&parts, &KnownFindings::read_shared(shared.clone()));
         }
+        let still_open: Vec<_> = open.iter().filter(|(parts, _)| self.findings.get(parts).is_none()).cloned().collect();
+        self.ask_for_axioms(&still_open)?;
         if !open.is_empty() {
-            let jobs = self.request.settings.jobs.count();
-            // Any worker can do this.
-            let mut kept = self.kept_worker.take();
-            let mut started = if kept.is_none() { Some(self.start_empty_worker(jobs)?) } else { None };
-            let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
-            for (open, files) in open.chunks(SAMPLE).zip(files.chunks(SAMPLE)) {
-                let answer = worker.ask(&request_for(files, jobs), LOAD_LIMIT)?;
-                let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
-                if found.len() != open.len() {
-                    return Err("the worker's answer about axioms is incomplete".into());
-                }
-                for (parts, found) in open.iter().zip(found) {
-                    self.findings.add(parts, found);
-                }
-            }
-            if let Some(worker) = started {
-                self.summary.processor_time += worker.stop().processor_time;
-            }
-            *self.kept_worker = kept;
             self.findings.write();
+        }
+        if let Some(shared) = shared.filter(|_| !still_open.is_empty()) {
+            // Read again, because looking for them takes long.
+            let mut shared = KnownFindings::read_shared(shared);
+            let parts: Vec<Vec<u64>> = still_open.into_iter().map(|(parts, _)| parts).collect();
+            shared.add_known(&parts, &self.findings);
+            shared.write_shared();
         }
         for module in self.finished.clone() {
             let Some(record) = self.plan.record(module, None, &self.cache) else { continue };
@@ -1713,6 +1726,50 @@ impl Build<'_> {
                 self.summary.unproved.push((file, reason));
             }
         }
+        Ok(())
+    }
+
+    /// The finished files of which nobody knows yet whether they are proved.
+    fn files_without_findings(&self) -> Result<Vec<DataParts>, String> {
+        let mut open = Vec::new();
+        for &module in &self.finished {
+            let record = self.plan.record(module, None, &self.cache);
+            let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
+            if self.findings.get(&record.outputs.parts).is_none() {
+                let paths = self.plan.locate(module, None, &record, &self.cache);
+                let paths = paths.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
+                open.push((record.outputs.parts.clone(), paths.into_iter().take(3).collect()));
+            }
+        }
+        Ok(open)
+    }
+
+    fn ask_for_axioms(&mut self, open: &[DataParts]) -> Result<(), String> {
+        if open.is_empty() {
+            return Ok(());
+        }
+        let jobs = self.request.settings.jobs.count();
+        // Any worker can do this.
+        let mut kept = self.kept_worker.take();
+        let mut started = if kept.is_none() { Some(self.start_empty_worker(jobs)?) } else { None };
+        let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
+        for open in open.chunks(SAMPLE) {
+            let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
+            let answer = worker.ask(&request_for(&files, jobs), LOAD_LIMIT)?;
+            let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
+            if found.len() != open.len() {
+                return Err("the worker's answer about axioms is incomplete".into());
+            }
+            for ((parts, _), found) in open.iter().zip(found) {
+                self.findings.add(parts, found);
+            }
+        }
+        if let Some(worker) = started {
+            let usage = worker.stop();
+            self.summary.processor_time += usage.processor_time;
+            self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
+        }
+        *self.kept_worker = kept;
         Ok(())
     }
 

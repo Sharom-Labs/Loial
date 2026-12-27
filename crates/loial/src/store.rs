@@ -124,6 +124,11 @@ impl Store {
         Store { folder: folder.into(), version, limit, written: AtomicU64::new(0), works: AtomicBool::new(true) }
     }
 
+    /// Where worktrees share what they have found out about axioms and `sorry` in compiled files.
+    pub fn findings(&self) -> PathBuf {
+        self.folder.join(format!("axioms-{:016x}.json", hash_of_text(&self.version)))
+    }
+
     /// `more` is what is special about the file, besides Lake's key.
     fn place(&self, module: &str, inputs: &Inputs, more: &str) -> PathBuf {
         let key = format!("{:016x}", inputs.hash);

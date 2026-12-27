@@ -173,19 +173,35 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
     if entries.isEmpty then none else some (name.toString, entries.size)
   return { declarations := facts, entries, leftOut }
 
-/--
-Axioms that a compiled file declares, and declarations that contain `sorry` themselves. Looking for the latter takes
-longer, so it is done only on request.
--/
-public def axiomsOfFile (parts : Array System.FilePath) (findSorry : Bool) : IO Json := do
-  let some (data, _) := (← readModuleDataParts parts).back? | throw <| IO.userError "a module without files"
+/-- The result is a new text, because everything that belongs to the file is gone soon. -/
+@[noinline] private def findAxioms (data : ModuleData) (findSorry : Bool) : BaseIO String := do
   let mut found := #[]
   for info in data.constants do
     if info matches .axiomInfo _ then
       found := found.push (json% [ $(info.name.toString), $(#[info.name.toString]) ])
     else if findSorry && info.getUsedConstantsAsSet.contains ``sorryAx then
       found := found.push (json% [ $(info.name.toString), ["sorryAx"] ])
-  return toJson found
+  return (toJson found).compress
+
+/--
+Axioms that a compiled file declares, and declarations that contain `sorry` themselves. Looking for the latter takes
+longer, so it is done only on request.
+
+A file has a fixed place in memory. If the worker has the module already, its place is taken, and Lean reads the file into
+memory that belongs to the process, for good. For all files of a large project, that was more than all else together. So the
+files are closed again.
+-/
+public def axiomsOfFile (parts : Array System.FilePath) (findSorry : Bool) : IO Json := do
+  let read ← readModuleDataParts parts
+  let regions := read.map (·.2)
+  let found ← match read.back? with
+    | some (data, _) => some <$> findAxioms data findSorry
+    | none => pure none
+  -- The later parts refer to the earlier ones.
+  for region in regions.reverse do
+    unsafe region.free
+  let some found := found | throw <| IO.userError "a module without files"
+  IO.ofExcept (Json.parse found)
 
 /--
 The declaration to which an entry of some extensions belongs. If a replayed proof doesn't ask for `foo.match_1`,
