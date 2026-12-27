@@ -8,7 +8,7 @@ use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::experiment::Recorded;
 use crate::project::Cache;
 use crate::service::{Asker, CheckRequest, Service};
-use crate::settings::{Settings, project_root};
+use crate::settings::{DEFAULT_REST_SECONDS, Settings, project_root};
 use crate::store::StoreMode;
 use crate::summary::{summary_to_json, summary_to_text};
 use serde_json::{Value, json};
@@ -314,6 +314,9 @@ pub fn serve(root: &Path) -> Result<(), String> {
     };
     shared.place.replace_others();
     let mut last_use = Instant::now();
+    // Nothing has been asked yet, so there is nothing to forget.
+    let mut is_resting = true;
+    let rest_seconds = Settings::read(root, None).map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds);
     std::thread::scope(|scope| {
         loop {
             if let Ok((stream, _)) = listener.accept() {
@@ -333,6 +336,11 @@ pub fn serve(root: &Path) -> Result<(), String> {
             }
             if shared.connections.load(Ordering::SeqCst) > 0 {
                 last_use = Instant::now();
+                is_resting = false;
+            } else if !is_resting && last_use.elapsed() > Duration::from_secs(rest_seconds) {
+                is_resting = true;
+                // A request that comes meanwhile waits for this.
+                scope.spawn(|| shared.rest());
             }
             // A folder that was removed needs no process.
             let is_busy = shared.connections.load(Ordering::SeqCst) > 0;
@@ -356,6 +364,26 @@ pub fn serve(root: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())
+}
+
+impl Shared {
+    /// Lets the workers forget what only saves time. One that has something to do by now doesn't rest.
+    fn rest(&self) {
+        if let Ok(mut service) = self.service.try_lock() {
+            service.rest();
+        }
+        if let Ok(mut kept) = self.kept.try_lock() {
+            kept.rest();
+        }
+        // Some of the memory is free only after a moment. Nobody has to wait for that.
+        std::thread::sleep(Duration::from_secs(1));
+        if let Ok(mut service) = self.service.try_lock() {
+            service.return_memory();
+        }
+        if let Ok(mut kept) = self.kept.try_lock() {
+            kept.return_memory();
+        }
+    }
 }
 
 struct Connection<'a> {

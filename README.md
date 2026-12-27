@@ -162,6 +162,25 @@ only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In
 In a folder of `store_only_write`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `store_megabytes`, the
 files that weren't used for longest are removed. The store can be deleted at any time.
 
+## Memory
+
+These settings of the machine are all optional, in `~/.config/loial/settings.json`. The numbers are the defaults, but
+`all_builds_megabytes` is half of the machine's memory:
+
+```json
+{
+  "build_megabytes": 6000,
+  "all_builds_megabytes": 12000,
+  "megabytes": 2000,
+  "rest_seconds": 60
+}
+```
+
+One build uses up to `build_megabytes`, and all builds that run at the same time share `all_builds_megabytes`. With less
+memory, a build checks fewer files at once, but never fewer than one, and it doesn't wait for other builds. The workers of a
+project keep up to `megabytes` between two commands, and after `rest_seconds` without a command they forget all states but
+Mathlib's.
+
 ## Number of cores
 
 `-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within

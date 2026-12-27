@@ -58,6 +58,8 @@ public structure PassingSession where
 
 private initialize currentSession : IO.Ref (Option PassingSession) ← IO.mkRef none
 
+public def forgetSession : BaseIO Unit := currentSession.set none
+
 /-- `start` is the environment after the imports. -/
 public def startPassing (text : String) (start : Environment) (earlier : Option PassedProofs) : IO PassingSession := do
   -- The kernel knows some constants by their names, such as `Nat.add`. A file without `Init` could define them itself. And an

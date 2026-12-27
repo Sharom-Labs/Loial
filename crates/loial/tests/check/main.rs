@@ -90,7 +90,14 @@ impl Project {
         project.write("lean-toolchain", &toolchain);
         project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
         project.write(".gitignore", ".lake\n");
-        project.write("../settings.json", &format!("{{\"worker\": {:?}, \"store\": \"off\"}}", worker_path()));
+        project.write(
+            "../settings.json",
+            &format!(
+                "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
+                worker_path(),
+                std::env::temp_dir().join("loial-test-builds")
+            ),
+        );
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Other", OTHER)] {
             project.write_module(file, text);
         }

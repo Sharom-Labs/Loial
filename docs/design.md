@@ -935,6 +935,38 @@ counting mapped files. Otherwise, one of them is ended.
 Three processes for three folders with the same packages, each after two small builds, had 0.50, 0.58, and 0.57 GB of
 their own, and shared 1.4 GB of mapped files.
 
+**Workers without work rest.** After a minute without a request (`rest_seconds`), a worker forgets what only saves time: the states
+of the last files, their commands, and the checkpoints of extensions. It stays, with Mathlib, so the next check doesn't start
+a new process. In 21 minutes with several lanes at work, idle workers had 2.9 GB of the 4.8 GB of private memory on
+average. Of a worker's memory, 0.44 GB are the same always: 0.2 GB of page tables for about 27,000 mapped files, and Mathlib's
+state. Ending idle workers earlier would save a little more, but the next check would wait about 11 s.
+
+Freeing alone wasn't enough. After a rest, a worker still had 1.03 GB, and the next check brought it down to 0.65 GB. Lean's
+allocator gives memory back through the thread that has asked for it, and only when that thread asks for some again. So after
+a rest, all threads of the pool allocate a little, and once more a second later, because some of the memory isn't free before.
+
+What stays in addition: the versions of modules that the worker has made or read, and the shared states of a build, which are
+permanent.
+
+Measured with eight small files of our library, one after the other, with one thread on a busy laptop:
+
+| | before the rest | after it | the last file again, without a rest | after a rest |
+|---|--:|--:|--:|--:|
+| worker for checks | 1.06 to 1.11 GB | 0.49 to 0.50 GB | 0.3 s | 2.4 to 3.1 s |
+| worker for builds | 0.72 to 0.74 GB | 0.49 to 0.51 GB | 0.4 s | 2.2 s |
+
+**One limit for all builds.** Each build may have `build_megabytes` (6,000 by default), and all builds of a user together
+`all_builds_megabytes` (half of the machine's memory by default). Each build has a file that it keeps locked, with what it uses.
+It may have an equal part of the whole, or more if the others leave more. So a large build gets smaller when others begin, and
+grows again when they end. The system unlocks the file when a process ends, however that happens. So a killed build has no
+part anymore, and nobody has to find out whether a claim is still good.
+
+A small part never means that a build waits or refuses anything. It checks fewer files at once, and one file can always be
+checked. A worker with too much memory rests when it has no file, and is replaced only if that doesn't help and it has
+more than 1.2 GB. So with too many builds, the limit is exceeded: each has one worker, and that needs what it needs. A file
+that is being checked isn't stopped either, however much it takes. The limit doesn't count `loial check` and idle workers, which
+have `megabytes`.
+
 **Many files.** A kept worker is used only if few files are left. For more, a new one with a plan for all of them is better.
 
 One changed proof in our library, with the same single file asked from both tools, on a busy laptop. Loial had 3 threads.

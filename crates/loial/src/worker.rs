@@ -6,7 +6,7 @@
 
 use crate::places::keep_to_limit;
 use crate::usage::{Usage, usage_of, wait_with_usage};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 /// Tells the worker where to send its answers.
 const ANSWERS_VARIABLE: &str = "LOIAL_ANSWERS";
+
+/// Forgetting takes well below a second.
+const REST_LIMIT: Duration = Duration::from_secs(20);
 
 pub enum Event {
     Answer(Value),
@@ -198,6 +201,17 @@ impl Worker {
         }
     }
 
+    /// Lets a worker that has nothing to do forget what only saves time. If that fails, it can't be used anymore.
+    pub fn rest(&mut self) -> Result<(), String> {
+        self.ask(&json!({"command": "rest"}), REST_LIMIT)?;
+        self.return_memory()
+    }
+
+    /// Lets a worker that has nothing to do give free memory back to the system.
+    pub fn return_memory(&mut self) -> Result<(), String> {
+        self.ask(&json!({"command": "return memory"}), REST_LIMIT).map(|_| ())
+    }
+
     pub fn process_id(&self) -> u32 {
         self.process.id()
     }
@@ -231,7 +245,6 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// Asks a shell script that reads one request and then runs `reaction`.
     fn ask_shell(reaction: &str) -> Result<Answer, String> {

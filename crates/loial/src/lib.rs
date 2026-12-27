@@ -22,6 +22,7 @@ pub mod resident;
 pub mod service;
 pub mod settings;
 pub mod setup;
+pub mod share;
 pub mod store;
 pub mod summary;
 pub mod usage;

@@ -235,17 +235,22 @@ private def checkingWithOthers (file : Name) (state : KeptState) (check : IO Jso
         return json% { "ok": false, "refused": $(s!"{name} has changed while several files were checked") }
   return answer
 
+/-- The environment after the last command. It waits for the command. -/
+public def lastEnvironment (first : Language.Lean.CommandParsedSnapshot) : Environment := Id.run do
+  let mut current := first
+  while true do
+    let some next := current.nextCmdSnap? | break
+    current := next.get
+  return current.elabSnap.resultSnap.get.cmdState.env
+
 /-- Empties the caches of a build that isn't kept anymore, except for those that another one also uses. -/
-private def BuiltFile.release (file : BuiltFile) (next? : Option Environment) : BaseIO Unit := do
-  let some final := (file.commands |> lastState?) | return
-  releaseUnusedCaches final.env next?
-where
-  lastState? (first : Language.Lean.CommandParsedSnapshot) : Option Command.State := Id.run do
-    let mut current := first
-    while true do
-      let some next := current.nextCmdSnap? | break
-      current := next.get
-    return some current.elabSnap.resultSnap.get.cmdState
+private def BuiltFile.release (file : BuiltFile) (next? : Option Environment) : BaseIO Unit :=
+  releaseUnusedCaches (lastEnvironment file.commands) next?.toArray
+
+/-- Forgets the last builds of files. No file may be running. -/
+public def forgetBuiltFiles : BaseIO Unit := do
+  for file in ← builtFiles.swap #[] do
+    file.release none
 
 /-- The last build of a file, if its commands would find everything as it was. -/
 private def lastBuild? (request : CheckRequest) (header options : String) (keys : Array String) : IO (Option BuiltFile) := do

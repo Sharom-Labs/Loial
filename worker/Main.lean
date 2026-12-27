@@ -116,6 +116,10 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
       run do quickCheck worker (← IO.ofExcept (fromJson? request))
     | "prepare", some worker => run do prepare worker request
     | "more", some worker => run do more worker (← IO.ofExcept (fromJson? request))
+    | "rest", some worker => run do return (← worker.rest, json% {})
+    | "return memory", some worker => run do
+      returnMemory
+      return (worker, json% {})
     | "axioms", some worker => run do axioms worker request
     | "state", some worker => run do listState worker request
     | "facts", some worker => run do facts worker (← IO.ofExcept (fromJson? request))

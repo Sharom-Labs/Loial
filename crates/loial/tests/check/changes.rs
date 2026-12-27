@@ -31,7 +31,15 @@ impl Twins {
         std::fs::create_dir_all(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
         let twins = Twins { folders: ["loial", "lake"].map(|name| folder.join(name)), settings: folder.join("s.json") };
-        std::fs::write(&twins.settings, format!("{{\"worker\": {:?}, \"store\": \"off\"}}", worker_path())).unwrap();
+        std::fs::write(
+            &twins.settings,
+            format!(
+                "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
+                worker_path(),
+                std::env::temp_dir().join("loial-test-builds")
+            ),
+        )
+        .unwrap();
         let toolchain =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/lean-toolchain"));
         twins.edit(&[("lakefile.toml", LIBRARY), ("lean-toolchain", &toolchain.unwrap())]);

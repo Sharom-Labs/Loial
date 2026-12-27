@@ -122,7 +122,11 @@ impl Project {
         let head = "name = \"small\"\nversion = \"0.2.0\"\ndefaultTargets = [\"Small\"]\n";
         project.write("lakefile.toml", &format!("{head}{options}{library}"));
         project.write(".gitignore", ".lake\n");
-        let settings = format!("{{\"worker\": {:?}, \"store\": \"off\"}}", worker_path());
+        let settings = format!(
+            "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
+            worker_path(),
+            std::env::temp_dir().join("loial-test-builds")
+        );
         std::fs::write(project.settings(), settings).unwrap();
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Old", OLD)] {
             project.write_module(file, text);
@@ -1205,7 +1209,11 @@ fn a_worker_that_stands_still_is_replaced() {
     );
     std::fs::write(
         project.settings(),
-        format!("{{\"worker\": {:?}, \"store\": \"off\", \"still_seconds\": 4}}", worker_path()),
+        format!(
+            "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}, \"still_seconds\": 4}}",
+            worker_path(),
+            std::env::temp_dir().join("loial-test-builds")
+        ),
     )
     .unwrap();
     let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json"]);

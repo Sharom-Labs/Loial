@@ -303,6 +303,20 @@ impl Service {
         self.running.as_ref().map(|running| running.worker.usage())
     }
 
+    /// For the time in which nobody checks anything.
+    pub fn rest(&mut self) {
+        self.kept_by_worker.clear();
+        if self.running.as_mut().is_some_and(|running| running.worker.rest().is_err()) {
+            self.stop_worker();
+        }
+    }
+
+    pub fn return_memory(&mut self) {
+        if self.running.as_mut().is_some_and(|running| running.worker.return_memory().is_err()) {
+            self.stop_worker();
+        }
+    }
+
     pub fn stop_worker(&mut self) {
         self.kept_by_worker.clear();
         if let Some(running) = self.running.take() {

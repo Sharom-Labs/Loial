@@ -4,6 +4,7 @@ use crate::install::{cache_folder, worker_for, worker_version};
 use crate::jobs::{Jobs, VARIABLE};
 use crate::project::stamp;
 use crate::setup::read_setup;
+use crate::share::half_of_memory;
 use crate::store::StoreMode;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ const DEFAULT_MEGABYTES: u64 = 2000;
 
 /// A build keeps several files in memory at once.
 const DEFAULT_BUILD_MEGABYTES: u64 = 6000;
+pub const DEFAULT_REST_SECONDS: u64 = 60;
 const DEFAULT_STILL_SECONDS: u64 = 120;
 
 #[derive(Clone, Debug)]
@@ -44,8 +46,14 @@ pub struct Settings {
     pub megabytes: u64,
     /// The same for `loial build`.
     pub build_megabytes: u64,
+    /// All builds of this user on the machine together share this much, and each has at most `build_megabytes` of it.
+    pub all_builds_megabytes: u64,
+    /// Where builds see each other.
+    pub share_folder: Option<PathBuf>,
     /// A worker that uses no processor time for so long during a build is ended, and `lean` checks its files.
     pub still_seconds: u64,
+    /// Workers that nobody has asked for so long forget what only saves time.
+    pub rest_seconds: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
     /// What builds do with the files that all worktrees share.
@@ -97,7 +105,15 @@ impl Settings {
                 "build_megabytes",
                 number(&project, "build_megabytes", DEFAULT_BUILD_MEGABYTES)?,
             )?,
+            all_builds_megabytes: number(
+                &machine,
+                "all_builds_megabytes",
+                half_of_memory().unwrap_or(2 * DEFAULT_BUILD_MEGABYTES),
+            )?,
+            share_folder: (machine["share_folder"].as_str().map(PathBuf::from))
+                .or_else(|| Some(cache_folder().ok()?.join("builds"))),
             still_seconds: number(&machine, "still_seconds", DEFAULT_STILL_SECONDS)?,
+            rest_seconds: number(&machine, "rest_seconds", DEFAULT_REST_SECONDS)?,
             busy_workers: number(&machine, "busy_workers", 0)?,
         })
     }

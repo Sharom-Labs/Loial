@@ -16,6 +16,7 @@ use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
+use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Event, Worker};
@@ -32,6 +33,18 @@ use std::time::{Duration, Instant};
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
 /// How often a build looks whether it is still wanted. A file has no time limit: Lean limits its proofs by `maxHeartbeats`.
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a file waits for memory until somebody looks again.
+const MEMORY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What a file needs besides what the worker has already. This is a guess, for the time until it shows.
+const ROOM_FOR_A_FILE: u64 = 300 << 20;
+
+/// A new worker has about half of this.
+const SMALL_WORKER: u64 = 1200 << 20;
+
+/// A guess for a `lean` process.
+const MEMORY_OF_LEAN: u64 = 1500 << 20;
 /// A worker that has used no more than this in a hundred seconds stands still. Threads that wait use a little.
 const STILL: Duration = Duration::from_secs(1);
 /// How many files the worker looks at to find out what most of them import.
@@ -161,6 +174,19 @@ impl Kept {
         self.worker.as_ref().map_or(0, |kept| kept.worker.usage().private_bytes)
     }
 
+    /// For the time in which nobody builds anything. The next build starts a new worker if this one can't do it.
+    pub fn rest(&mut self) {
+        if self.worker.as_mut().is_some_and(|kept| kept.worker.rest().is_err()) {
+            self.stop_worker();
+        }
+    }
+
+    pub fn return_memory(&mut self) {
+        if self.worker.as_mut().is_some_and(|kept| kept.worker.return_memory().is_err()) {
+            self.stop_worker();
+        }
+    }
+
     pub fn stop_worker(&mut self) {
         if let Some(kept) = self.worker.take() {
             kept.worker.stop();
@@ -189,6 +215,12 @@ pub struct Asker<'a> {
     pub say: &'a (dyn Fn(&str) + Sync),
     /// A reason to stop, for example because nobody waits anymore.
     pub stop_reason: &'a (dyn Fn() -> Option<String> + Sync),
+}
+
+/// When the worker has last done something, and what processor time it had used by then.
+struct Signs {
+    used: Duration,
+    last: Instant,
 }
 
 /// A file that the worker has.
@@ -236,6 +268,10 @@ struct Build<'request> {
     built: HashSet<String>,
     cache: Arc<Cache>,
     store: Option<Store>,
+    /// Since the first worker of this build. Without it, the build has only its own limit.
+    share: Option<Share>,
+    /// Whether the user knows that other builds take some of the memory.
+    has_told_limit: bool,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
@@ -290,7 +326,7 @@ pub fn find_recordings(folder: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
+pub fn at<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
     result.map_err(|problem| format!("{}: {problem}", path.display()))
 }
 
@@ -373,6 +409,8 @@ fn build_with(
         built: HashSet::new(),
         cache,
         store: open_store(request),
+        share: None,
+        has_told_limit: false,
         ready: Vec::new(),
         refused: HashSet::new(),
         unknown_state: Vec::new(),
@@ -1084,19 +1122,26 @@ impl Build<'_> {
 
     /// Checks files of one kind until none is ready, or until the worker has to be replaced.
     fn use_worker(&mut self, kind: Kind) -> Result<(), String> {
-        let limit = self.request.settings.build_megabytes << 20;
+        self.claim_share();
         let (mut kept, is_prepared) = match self.take_kept_worker(&kind)? {
             Some(kept) => (kept, true),
             None => (self.start_worker(&kind)?, false),
         };
-        let worker = &mut kept.worker;
         let mut running: Vec<Running> = Vec::new();
         let mut refused = Vec::new();
         let (mut answers, mut is_full) = (0, false);
         // A kept worker has its states, and isn't prepared again.
         let mut turn = is_prepared.then_some((0, 0));
         let mut told = 0;
+        let mut signs = Signs { used: kept.worker.usage().processor_time, last: Instant::now() };
         let result = loop {
+            if running.is_empty() && !is_full && answers > 0 {
+                match self.make_room(&mut kept.worker) {
+                    Ok(has_room) => is_full = !has_room,
+                    Err(problem) => break Err(problem),
+                }
+            }
+            let worker = &mut kept.worker;
             if running.is_empty()
                 && !is_full
                 && turn.is_none_or(|turn| self.best_ready(self.is_for(&kind, turn)).is_none())
@@ -1108,11 +1153,17 @@ impl Build<'_> {
                 }
             }
             let mut broken = None;
+            // Whether a file isn't started only because of memory. Another build can end at any time, and then there is more.
+            let mut is_held_back = false;
             while running.len() < self.request.settings.jobs.count()
                 && !is_full
                 && let Some(turn) = turn
                 && let Some(place) = self.best_ready(self.is_for(&kind, turn))
             {
+                if !self.has_room_beside(worker, &running) {
+                    is_held_back = true;
+                    break;
+                }
                 let module = self.ready.swap_remove(place);
                 let (check, mut request) = self.start_check(&kind, module, None)?;
                 request["origins"] = self.new_versions(&self.finished[told..], &mut kept.told);
@@ -1128,11 +1179,12 @@ impl Build<'_> {
             }
             let answer = match broken {
                 Some(problem) => Err(problem),
-                None => self.receive(worker),
+                None => self.receive(worker, &mut signs, is_held_back.then_some(MEMORY_INTERVAL)),
             };
             let answer = match answer {
-                Ok(answer) if answer.error().is_none() => answer,
-                Ok(answer) => break Err(answer.error().unwrap_or_default().to_string()),
+                Ok(None) => continue,
+                Ok(Some(answer)) if answer.error().is_none() => answer,
+                Ok(Some(answer)) => break Err(answer.error().unwrap_or_default().to_string()),
                 Err(problem) => break Err(problem),
             };
             let place = running.iter().position(|check| Some(check.module as u64) == answer.id());
@@ -1181,7 +1233,6 @@ impl Build<'_> {
             if !self.needs_helpers(check.module, details)? {
                 self.take_answer(check, details)?;
             }
-            is_full = is_full || worker.usage().private_bytes > limit;
         };
         if result.is_ok() && !is_full && refused.is_empty() {
             *self.kept_worker = Some(kept);
@@ -1210,18 +1261,82 @@ impl Build<'_> {
         Ok(())
     }
 
+    /// Takes part in what all builds on this machine may use together. Without a share, there is still the build's own limit.
+    fn claim_share(&mut self) {
+        let settings = &self.request.settings;
+        if self.share.is_none()
+            && let Some(folder) = &settings.share_folder
+        {
+            self.share = Share::claim(folder, settings.all_builds_megabytes << 20).ok();
+        }
+    }
+
+    /// How much private memory this build may have at the moment.
+    fn memory_limit(&mut self, used: u64) -> u64 {
+        let own = self.request.settings.build_megabytes << 20;
+        let limit = self.share.as_mut().map_or(own, |share| share.limit(used).min(own));
+        if limit < own && used + ROOM_FOR_A_FILE > limit && !std::mem::replace(&mut self.has_told_limit, true) {
+            let megabytes = limit >> 20;
+            (self.say)(&format!("{megabytes} MB of memory are left for this build, so it checks fewer files at once"));
+        }
+        limit
+    }
+
+    /// Whether another file can be checked beside those that are running. One file can always be checked.
+    fn has_room_beside(&mut self, worker: &Worker, running: &[Running]) -> bool {
+        if running.is_empty() {
+            return true;
+        }
+        // What the latest ones need doesn't show yet.
+        let new = running.iter().filter(|check| check.sent.elapsed() < Duration::from_secs(3)).count() as u64;
+        let used = worker.usage().private_bytes;
+        used + (new + 1) * ROOM_FOR_A_FILE <= self.memory_limit(used)
+    }
+
+    /// For a worker without files: if it has too much memory, it forgets what only saves time. Returns whether it can go on.
+    /// A small worker always can, because a new one would soon be as large.
+    fn make_room(&mut self, worker: &mut Worker) -> Result<bool, String> {
+        let used = worker.usage().private_bytes;
+        if used <= self.memory_limit(used) {
+            return Ok(true);
+        }
+        worker.rest()?;
+        let left = worker.usage().private_bytes;
+        let limit = self.memory_limit(left);
+        self.write_log(&json!({
+            "step": "less memory",
+            "megabytes": used >> 20,
+            "leftMegabytes": left >> 20,
+            "limitMegabytes": limit >> 20,
+        }))?;
+        // Just below the limit, it would have to do this after every file.
+        Ok(left <= SMALL_WORKER || left <= limit / 5 * 4)
+    }
+
     fn leave_to_lean(&mut self, module: usize, reason: &str) {
         self.for_lean.push(module);
         *self.summary.lean_reasons.entry(reason.into()).or_default() += 1;
     }
 
     /// Waits for the next answer, or until the build is to stop. Then `stopped` has the reason.
-    fn receive(&mut self, worker: &mut Worker) -> Result<Answer, String> {
+    /// With a limit, there can be none in that time.
+    fn receive(
+        &mut self,
+        worker: &mut Worker,
+        signs: &mut Signs,
+        time_limit: Option<Duration>,
+    ) -> Result<Option<Answer>, String> {
+        let start = Instant::now();
         let limit = Duration::from_secs(self.request.settings.still_seconds);
-        let (mut last_work, mut used) = (Instant::now(), worker.usage().processor_time);
         loop {
+            if time_limit.is_some_and(|limit| start.elapsed() > limit) {
+                return Ok(None);
+            }
             match worker.next_event(LOOK_INTERVAL)? {
-                Some(Event::Answer(value)) => return Ok(Answer { value, printed: Vec::new() }),
+                Some(Event::Answer(value)) => {
+                    *signs = Signs { used: worker.usage().processor_time, last: Instant::now() };
+                    return Ok(Some(Answer { value, printed: Vec::new() }));
+                }
                 Some(_) => {}
                 None => {
                     if let Some(reason) = (self.stop_reason)() {
@@ -1229,9 +1344,9 @@ impl Build<'_> {
                         return Err(reason);
                     }
                     let now = worker.usage().processor_time;
-                    if now > used + STILL.mul_f64(limit.as_secs_f64() / 100.0) {
-                        (last_work, used) = (Instant::now(), now);
-                    } else if last_work.elapsed() > limit {
+                    if now > signs.used + STILL.mul_f64(limit.as_secs_f64() / 100.0) {
+                        *signs = Signs { used: now, last: Instant::now() };
+                    } else if signs.last.elapsed() > limit {
                         return Err(format!("the worker has done nothing for {} s", limit.as_secs()));
                     }
                 }
@@ -1572,7 +1687,12 @@ impl Build<'_> {
         let artifacts = self.artifacts(&packages);
         let jobs = self.request.settings.jobs.count();
         let processes = Processes::new(jobs);
-        let results = in_parallel(&modules, jobs, |&module| self.run_lean(module, &artifacts, &processes));
+        self.claim_share();
+        let most = usize::try_from(self.memory_limit(0) / MEMORY_OF_LEAN).unwrap_or(jobs).clamp(1, jobs);
+        let at_once = most.min(modules.len());
+        // The others see how much this build is going to need.
+        self.memory_limit(at_once as u64 * MEMORY_OF_LEAN);
+        let results = in_parallel(&modules, at_once, |&module| self.run_lean(module, &artifacts, &processes));
         for (module, result) in modules.into_iter().zip(results) {
             let (is_accepted, messages, usage) = result?;
             self.summary.checked_by_lean += 1;

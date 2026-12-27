@@ -227,6 +227,59 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
 /-- Files kept open for the next edit. Each one holds the states of all of its commands. -/
 private def openFilesLimit : Nat := 4
 
+/-- Empties the caches of a check that isn't kept anymore, except for those that one of the others also uses. -/
+private def OpenFile.release (file : OpenFile) (others : Array OpenFile) : BaseIO Unit :=
+  releaseUnusedCaches (lastEnvironment file.commands) (others.map (lastEnvironment ·.commands))
+
+/-- Allocates memory in blocks of many sizes. The result depends on all of them, so that the compiler leaves nothing out. -/
+@[noinline] private def allocateSome (seed : Nat) : BaseIO Nat := do
+  let mut sum := 0
+  for size in 0...64 do
+    let mut blocks : Array (Array Nat) := #[]
+    for _ in 0...200 do
+      blocks := blocks.push (Array.replicate (size * 2 + seed) seed)
+    sum := sum + blocks.foldl (· + ·.size) 0
+  for size in 1...8 do
+    sum := sum + (Array.replicate (size * 200000 + seed) seed).size
+  return sum
+
+/--
+Memory goes back to the system through the thread that has allocated it, and only when that one allocates something again. So
+this lets all threads of the pool do that. Each one waits a moment for the others, because one thread could take all tasks.
+It is a request of its own after `rest`: the task of that request refers to what the worker was before, until it has ended.
+-/
+public def returnMemory : BaseIO Unit := do
+  let count := ((← IO.getEnv "LEAN_NUM_THREADS").bind (·.toNat?)).getD 1
+  for _ in 0...3 do
+    let started ← IO.mkRef 0
+    let tasks ← (List.range count).mapM fun number => BaseIO.asTask (prio := .max) do
+      started.modify (· + 1)
+      for _ in 0...50 do
+        if (← started.get) < count then
+          IO.sleep 1
+      allocateSome (number + 1)
+    for task in tasks do
+      discard <| IO.wait task
+    discard <| allocateSome 1
+    -- The allocator doesn't give it back at once, for the case that somebody wants it again.
+    IO.sleep 20
+
+/--
+Forgets what only saves time, for a worker that nobody has asked for a while. What it has read of modules stays, also because
+it is the only one to have some of the project's. So do the shared states, which are permanent. No file may be running.
+-/
+public def Worker.rest (worker : Worker) : BaseIO Worker := do
+  for file in worker.opened do
+    file.release #[]
+  forgetBuiltFiles
+  forgetSession
+  forgetCheckpoints
+  reusedProofs.set #[]
+  wrappedTheorems.set #[]
+  earlierVersions.set #[]
+  renewCaches #[]
+  return { worker with kept := #[], opened := #[] }
+
 /--
 Checks a version of a file. Everything that can go wrong with the file itself, such as an import that doesn't exist, is
 in the answer.
@@ -331,7 +384,11 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     goodProofs := if finished.errors == 0 then none else good <|> last.bind fun last =>
       if last.hasErrors then none else some last.proofs }
   let opened := (worker.opened.filter (·.name != name)).push file
-  worker := { worker with opened := opened.extract (opened.size - openFilesLimit) }
+  let opened := opened.extract (opened.size - openFilesLimit)
+  for old in worker.opened do
+    unless opened.any (·.name == old.name) && old.name != name do
+      old.release opened
+  worker := { worker with opened }
   let result := result.mergeObj (json% {
     "ok": $(finished.errors == 0), "helperName": $(helperName.map toString), "errors": $(finished.errors), "untested": $(finished.untested), "skipped": $(finished.skipped),
     "misfits": $(finished.misfits), "unproved": $(finished.unproved) })

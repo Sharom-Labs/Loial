@@ -569,6 +569,9 @@ private def importScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvEx
   checkpoints.modify (·.insert extension.ext.name all)
   return { stateStack := [{ state := extension.descr.finalizeImport state }], scopedEntries }
 
+/-- The next state from the start makes them again. -/
+public def forgetCheckpoints : BaseIO Unit := checkpoints.set {}
+
 /-- For each module, what its entries are. With `import all`, it has others. -/
 private def printsOfData (modules : Array ImportedModule) (prints : Array Fingerprint) : Array Fingerprint :=
   prints.zipWith (bs := modules) fun print mod => if mod.importAll then print.mix (fingerprintText "all") else print
@@ -1218,10 +1221,10 @@ public def releaseCaches (env : Environment) : BaseIO Unit := do
   for (_, context) in env.localRealizationCtxMap do
     context.realizeMapRef.set {}
 
-/-- The same, but leaves out the caches that another environment also uses. -/
-public def releaseUnusedCaches (env : Environment) (next? : Option Environment) : BaseIO Unit := do
+/-- The same, but leaves out the caches that other environments also use. -/
+public def releaseUnusedCaches (env : Environment) (others : Array Environment) : BaseIO Unit := do
   let mut used : Std.HashSet USize := {}
-  if let some next := next? then
+  for next in others do
     if let some context := next.importRealizationCtx? then
       used := used.insert (unsafe ptrAddrUnsafe context.realizeMapRef)
     for (_, context) in next.localRealizationCtxMap do

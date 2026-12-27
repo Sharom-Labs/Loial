@@ -1,5 +1,7 @@
 //! The worker that the tests use.
 
+pub mod worktrees;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
