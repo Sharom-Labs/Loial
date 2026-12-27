@@ -138,6 +138,30 @@ Proofs that move to a new file are replayed if their theorems keep their names.
 Each checkout of a project has its own recordings. `loial build --recordings-from FOLDER` also replays those of another one,
 for example in a new worktree, without changing them.
 
+## Several worktrees
+
+A file that one worktree has built isn't checked again in another one. `loial build` puts what it has built into a store in
+`~/.cache/loial/store`, and takes a file from there if its text, everything that its imports show, the options, and the
+versions of Lean and of Loial's worker are the same. The output counts these files (`from the store`, or `fromStore` with
+`--json`). Each file is compared with its hash when it is taken. The files are clones, so they take little room on the disk. This
+needs a file system that can clone: APFS, or Btrfs or XFS under Linux. Elsewhere, there is no store.
+
+`--fresh` takes nothing from the store. For builds that have to check everything themselves, such as landings, `LOIAL_STORE=write`
+only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In the settings of the machine
+(`~/.config/loial/settings.json`), all of them optional:
+
+```json
+{
+  "store": "on",
+  "store_only_write": ["/path/to/the/worktree/for/landings"],
+  "store_folder": "/path/to/a/folder/on/the/same/volume",
+  "store_megabytes": 40000
+}
+```
+
+In a folder of `store_only_write`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `store_megabytes`, the
+files that weren't used for longest are removed. The store can be deleted at any time.
+
 ## Number of cores
 
 `-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within

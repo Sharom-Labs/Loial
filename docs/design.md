@@ -753,6 +753,56 @@ shared one worker. There is no measurement of Lake for the whole project. Of the
 A worker first plans only for the files that are ready, if they are few. Often no others follow, because a changed proof
 changes nothing for importers. Planning for the whole library took 12 s of the 17 s that the third line needed before.
 
+## Files that worktrees share
+
+Several worktrees of a project differ in a few files, and after a merge, each of them had to check the same ones. So
+`loial build` puts every file that it has built into a store, below `~/.cache/loial/store` for all projects of a user, and
+looks there before it checks one. `loial check` doesn't use the store yet.
+
+**The key** is Lake's own: the text, everything that the imports show, the options, the name, and the version of Lean. It
+doesn't contain the folder. An entry also depends on what Lake leaves out: weak options and arguments, the arguments in
+`loial.json`, what is recorded, the system, the version of the worker, and the version of Loial's compiled files (`FORMAT`).
+A worker that the settings name counts by its path, size, and time. The description in an entry has Lake's whole list of
+inputs, and all of it has to be the same, not only the hash of it.
+
+**An entry** has all compiled files, what Lean has said about the file, what Loial's notes say (how many proofs were
+replayed, and whether the uses are complete), and the recordings, so that the next change of the file is as fast as in the
+worktree where it was built.
+
+**What an entry is trusted for**: that Loial has built this file from exactly these inputs, somewhere in this account. That
+is the same trust as in the project's own `.lake/build`, which other programs of the user can change just as well. Against
+damage, every file is cloned first, then the clone is hashed and compared, and only then does it get its place. The record
+that makes a file count as finished comes last, as after a check. An entry is complete or not there at all, because it is
+filled in another folder and then renamed. If something is wrong with an entry, `loial build` says so, removes it, and checks
+the file. Axioms and `sorry` are looked for in each worktree, with that worktree's settings.
+
+**What isn't shared:**
+
+- Files that read others with `include_str`, also through a macro of another module, and files whose text could hide a
+  `sorry`. Lake's key says nothing about those other files.
+- Files that `lean` has checked in place of the worker, because then nobody knows what they have read.
+- Files with errors.
+- Code that finds out in other ways where it runs, such as an elaborator that reads files by itself, isn't noticed. Lake's
+  own artifact cache has the same limit.
+
+**What takes nothing from the store**: `--fresh`, files that are built without replays because of the name of a helper, and
+builds with `"store": "write"` or in a folder listed in `"store_only_write"`. That is for landings. Everything is checked
+there, and the others get it. The first entry for a key stays, since a second one would be the result of the same check.
+
+**Two worktrees have to make the same.** The key of a file contains what its imports show. If a replay leaves something out
+there, everything above has another key. That happened with private equation theorems (see "What a proof needs besides its
+proof term").
+
+**Disk space.** Entries are clones, so they share their blocks with the worktree that built the file, and with all that took
+it. Where the file system can't clone (it can on APFS, and on Btrfs and XFS under Linux), there is no store, because copies
+would fill the disk. When the entries together pass the limit, 40 GB if nothing else is set, those that weren't used for longest go
+first. This counts whole files, so what is really taken is less. Nothing is added with less than 10 GB free. The search for
+surplus entries runs at most once an hour, except after builds that wrote a tenth of the limit.
+
+**Not done yet:** Two worktrees that check the same file at the same time both do it, and the first one's entry stays.
+A landing can't use the store without trusting it. For that, it would have to read the statements from the source and give the
+stored proofs to the kernel again.
+
 ## Trust
 
 - The kernel checks every proof, also with recordings. Only `loial check` leaves out a check that the same process has
@@ -966,29 +1016,22 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 1. Full builds of a whole library, compared with those of Lake.
 2. Installation in one step.
 3. `loial check`: faster first answers, and messages that say what to do next.
-4. Shared compiled files (below).
-5. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.
-6. Imports, found and written automatically.
+4. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.
+5. Imports, found and written automatically.
 
 ## Later ideas
 
-**Shared compiled files.** Several working copies of a project differ in a few files, but each has its own compiled
-files. For our library, one build folder has 16.6 GB: 8.7 GB for Lake's `setup.json` files (about 1.9 MB per module, the
-full list of what it sees), 5.6 GB for `.olean.private`, 1.1 GB for `.olean`, 0.6 GB of C code, and 0.5 GB of the rest.
+**A smaller build folder.** With the store, worktrees share the blocks of equal files. Before that, one build folder of our library
+had 16.6 GB: 8.7 GB for Lake's `setup.json` files (about 1.9 MB per module, the full list of what it sees), 5.6 GB for
+`.olean.private`, 1.1 GB for `.olean`, 0.6 GB of C code, and 0.5 GB of the rest. Loial doesn't write setup files. What else we
+know about it:
 
-- A base has the compiled files of one commit. It is read only, and is replaced, never edited. Files are named by a key
-  from the source, the keys of the imports, the options, and the Lean version.
-- A working copy keeps only modules with another key, and finds everything else in the base.
-- Loial doesn't write setup lists to disk, and C code only where something is compiled to machine code.
-- One command removes what no working copy and no base refers to.
 - Lake takes modules from its artifact cache by default. For these it writes no `setup.json` and no `.olean` into the build
   folder, and a trace without inputs.
 - `lake build --no-build` compiles nothing, but it can replace files. If a module's key is in Lake's artifact cache with
   another result, Lake takes that one, and then goes on with the keys of the older build. In our library that replaced 332
   modules, and Lake called them up to date. So a test of whether Lake accepts Loial's files needs an empty cache folder
   (`LAKE_CACHE_DIR`), as the tests here have it.
-- Open: how Lake and editors find these files. Lake has an artifact cache (`LAKE_ARTIFACT_CACHE`) that may do much of
-  this already, so it comes first.
 - Open: whether `.olean.private` can be left out. Checking proofs again, `import all`, and `#print axioms` need it.
 
 **One process for several working copies** would load Mathlib only once. But a mistake in telling their versions apart
