@@ -1009,13 +1009,29 @@ builds of all worktrees. By default, it is one less than the machine has. `-j` i
 - **A share grows only as far as cores are really free**, because a thread can stop only where the next proof or the next piece of
   one begins. A check doesn't wait for that. So after the start of a check, the total can be too high, until each surplus thread
   has reached such a place.
-- With more commands than cores, each still has one, and the total is higher than the limit. Waiting could be better for these, but
-  then a command would seem to hang.
+- **With more commands than cores, full builds take turns** of 3 s. The one that has waited longest is the next, so with four builds
+  and two cores, each waits for one turn of the others. A thread stops only at the end of its step, so the next build waits for a free
+  core, but at most 5 s. A paused build says so. It keeps its worker and its states. Checks never pause.
+- If checks and builds of chosen files fill the limit, a full build has a turn after 30 s. One of the builds of chosen files pauses for
+  it. **If checks alone fill the limit, the total is one core above it for this turn**, because otherwise the build could wait forever.
+- A paused build keeps the lock of its folder. Only another build of the same folder waits for that, and it would wait for the end of
+  the first one anyway. Checks don't use this lock.
 
-`crates/loial/tests/cores.rs` starts two builds with `-j 4` and then a check, with a limit of 3 cores. It counts from outside, and
-fails if they use more than 3.3 cores over any 5 seconds, or have more than 4 threads on average that run or are ready to run. The
-second bound is looser than the limit: such threads were 3.2 and 3.6 at most in two runs on a busy machine, highest while the check ran,
-and 15 to 17% of single counts were above 3. There, other programs took part of the cores, so the first bound was far away (2.6).
+`crates/loial/tests/cores.rs` counts from outside, every 5 ms, and samples the processor time of all processes. Measured on a quiet
+machine, in threads and cores over any 5 seconds, except for the last two rows, which had other work beside them:
+
+| Commands | Limit | Most cores | Most threads that ran or were ready to run | Longest time above the limit, in threads |
+|---|--:|--:|--:|--:|
+| 2 builds | 3 | 3.0 | 3.5 | 0.10 s |
+| 2 builds and a check | 3 | 2.9 | 3.5 | 0.08 s |
+| 3 builds and a check | 4 | 4.0 | 4.7 | 0.14 s |
+| 4 builds and a check | 4 | 3.9 | 5.8 | 0.22 s |
+| 4 builds | 2 | 2.0 | 3.7 | 0.18 s |
+
+So there can be more threads than cores for a moment: when one wakes another and then waits itself, both count. The median of these
+moments is 7 ms, and the processor time shows that they don't add up to more cores. The tests fail if the processor time is more than
+0.3 cores above the limit, or if less than 70% of the limit is used. Counting threads for the second question was a mistake: it hid
+that each build left one core alone, because the thread that counted took itself for work.
 
 Considered instead: files with locks, as for the memory of builds. They would need no server, but everybody would have to count
 everybody's threads, and nobody could make sure that one has stopped before another one starts.

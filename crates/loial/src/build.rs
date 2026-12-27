@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LOAD_LIMIT: Duration = Duration::from_secs(600);
+const PAUSED: &str = "paused: other commands use all cores that the settings allow, and builds take turns";
 /// How often a build looks whether it is still wanted. A file has no time limit: Lean limits its proofs by `maxHeartbeats`.
 const LOOK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -302,6 +303,7 @@ struct Build<'request> {
     share: Option<Share>,
     /// Whether the user knows that other builds take some of the memory.
     has_told_limit: bool,
+    has_told_pause: bool,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
@@ -428,11 +430,14 @@ fn build_with(
             kept.cores.insert(cores).get().clone()
         }
     };
+    if cores.is_paused() {
+        say(PAUSED);
+    }
     let targets = find_targets(&workspace, request, &cache)?;
     if targets.is_empty() {
         return Ok((Summary { elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
-    let plan = kept.plans.read(&workspace, &targets, &cache, cores.now())?;
+    let plan = kept.plans.read(&workspace, &targets, &cache, cores.now().max(1))?;
     let log_path = folder.join("log.jsonl");
     let log = at(File::create(&log_path), &log_path)?;
     let count = plan.modules.len();
@@ -464,6 +469,7 @@ fn build_with(
         store: open_store(request),
         share: None,
         has_told_limit: false,
+        has_told_pause: cores.is_paused(),
         ready: Vec::new(),
         refused: HashSet::new(),
         unknown_state: Vec::new(),
@@ -1433,7 +1439,15 @@ impl Build<'_> {
                         return Err(reason);
                     }
                     let now = worker.usage().processor_time;
-                    if now > signs.used + STILL.mul_f64(limit.as_secs_f64() / 100.0) {
+                    if self.cores.is_paused() {
+                        // It isn't allowed to do anything.
+                        *signs = Signs { used: now, last: Instant::now() };
+                        let is_first = !std::mem::replace(&mut self.has_told_pause, true);
+                        if is_first || self.said.elapsed() > Duration::from_secs(10) {
+                            self.said = Instant::now();
+                            (self.say)(PAUSED);
+                        }
+                    } else if now > signs.used + STILL.mul_f64(limit.as_secs_f64() / 100.0) {
                         *signs = Signs { used: now, last: Instant::now() };
                     } else if signs.last.elapsed() > limit {
                         return Err(format!("the worker has done nothing for {} s", limit.as_secs()));
@@ -1783,7 +1797,7 @@ impl Build<'_> {
         let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
         for open in open.chunks(SAMPLE) {
             let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
-            let answer = worker.ask(&request_for(&files, self.cores.now()), LOAD_LIMIT)?;
+            let answer = worker.ask(&request_for(&files, self.cores.now().max(1)), LOAD_LIMIT)?;
             let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
             if found.len() != open.len() {
                 return Err("the worker's answer about axioms is incomplete".into());

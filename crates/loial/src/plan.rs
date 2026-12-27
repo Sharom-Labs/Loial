@@ -52,7 +52,7 @@ pub fn in_parallel_on<T: Sync, R: Send>(items: &[T], cores: &Cores, work: impl F
             scope.spawn(move || {
                 let mut own = Vec::new();
                 loop {
-                    // The first one never waits.
+                    // During a pause, all of them wait.
                     while thread >= cores.now() && next.load(Ordering::Relaxed) < items.len() {
                         std::thread::sleep(Duration::from_millis(5));
                     }

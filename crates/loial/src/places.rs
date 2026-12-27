@@ -81,7 +81,7 @@ impl Processes {
                 Some(used.saturating_sub(before).as_secs_f64() / time.elapsed().as_secs_f64())
             };
             let used: f64 = now.iter().map(|&(process, used)| cores(process, used).unwrap_or(CORES_OF_A_NEW_ONE)).sum();
-            if running.is_empty() || used + 1.0 <= self.cores.now() as f64 {
+            if !self.cores.is_paused() && (running.is_empty() || used + 1.0 <= self.cores.now() as f64) {
                 let (process, result) = start()?;
                 running.push(process);
                 self.cores.add(process);

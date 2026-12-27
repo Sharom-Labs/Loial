@@ -17,7 +17,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the keeper counts.
 const INTERVAL: Duration = Duration::from_millis(10);
@@ -29,6 +29,14 @@ const OWN_MEMORY: usize = 5;
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// How long a new participant waits for its first share.
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(2);
+
+/// With more commands than cores, a full build works for so long before another one may have its place.
+const TURN: Duration = Duration::from_secs(3);
+/// A thread stops only at the end of a step. So a build whose turn has come waits for a free core, but not longer than this.
+const LONGEST_HANDOVER: Duration = Duration::from_secs(5);
+/// If checks and builds of chosen files need all cores, one full build has a turn nevertheless when it has waited for so long.
+/// A build of chosen files pauses for it. Checks never pause, so if they alone need all cores, there is one thread too many.
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// Who gets cores first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,6 +113,60 @@ pub fn next_shares(cores: usize, uses: &[Use]) -> Vec<usize> {
     next.collect()
 }
 
+/// When a full build may work, if there are more commands than cores.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    /// `None` while it pauses.
+    started: Option<Instant>,
+    /// Since when it has paused. For one that works, when it began to wait for this turn.
+    waiting_since: Instant,
+    worked: Duration,
+}
+
+impl Turn {
+    fn new(now: Instant) -> Turn {
+        Turn { started: None, waiting_since: now, worked: Duration::ZERO }
+    }
+
+    fn pause(&mut self, now: Instant) {
+        if let Some(started) = self.started.take() {
+            self.worked += now - started;
+            self.waiting_since = now;
+        }
+    }
+}
+
+/// Decides which full builds work. With room for all of them, none pauses. Otherwise they take turns, and the one that has
+/// waited longest is the next. With `places` for them, nobody waits for more turns than the others need to pass by.
+fn take_turns(places: usize, turns: &mut [&mut Turn], now: Instant) {
+    let mut places = places;
+    if places == 0 {
+        let has_waited = |turn: &Turn| match turn.started {
+            Some(started) => now - started < TURN && started - turn.waiting_since >= LONGEST_PAUSE,
+            None => now - turn.waiting_since >= LONGEST_PAUSE,
+        };
+        places = usize::from(turns.iter().any(|turn| has_waited(turn)));
+    }
+    let waiting = turns.iter().filter(|turn| turn.started.is_none()).count();
+    let mut working: Vec<usize> = (0..turns.len()).filter(|&one| turns[one].started.is_some()).collect();
+    // Whoever has worked longest gives way first, if there are fewer places or if somebody waits.
+    working.sort_by_key(|&one| turns[one].started);
+    let mut surplus = working.len().saturating_sub(places);
+    let mut missing = turns.len().saturating_sub(places).min(waiting);
+    for one in working {
+        let has_had_turn = turns[one].started.is_some_and(|started| now - started >= TURN);
+        if surplus > 0 || missing > 0 && has_had_turn {
+            turns[one].pause(now);
+            surplus = surplus.saturating_sub(1);
+            missing = missing.saturating_sub(1);
+        }
+    }
+    let working = turns.iter().filter(|turn| turn.started.is_some()).count();
+    let mut paused: Vec<usize> = (0..turns.len()).filter(|&one| turns[one].started.is_none()).collect();
+    paused.sort_by_key(|&one| (turns[one].waiting_since, turns[one].worked));
+    paused.iter().take(places.saturating_sub(working)).for_each(|&one| turns[one].started = Some(now));
+}
+
 /// A participant, as the keeper sees it.
 struct Member {
     number: u64,
@@ -115,15 +177,57 @@ struct Member {
     /// Numbers of busy threads, with the latest at the end.
     counts: VecDeque<usize>,
     share: usize,
+    /// What it has heard last. Someone new has to hear of a pause, too.
+    told: Option<usize>,
+    /// Only full builds take turns.
+    turn: Option<Turn>,
+    /// Whether this build of chosen files pauses for a full one, and when the last such pause began.
+    gives_way: bool,
+    gave_way: Option<Instant>,
 }
 
 impl Member {
+    fn is_paused(&self) -> bool {
+        self.gives_way || self.turn.is_some_and(|turn| turn.started.is_none())
+    }
+
     fn to_use(&self) -> Use {
         // When one thread wakes another and then waits itself, both count for a moment. That is no reason to take a core away.
         let latest = self.counts.iter().rev().take(2).copied().min().unwrap_or(0);
         let peak = self.counts.iter().copied().max().unwrap_or(0);
         Use { rank: self.rank, most: self.most, busy: latest, peak, share: self.share }
     }
+}
+
+/// What everybody may have next. `own` threads are busy with something else.
+fn shares_of(cores: usize, own: usize, members: &mut [Member], now: Instant) -> Vec<usize> {
+    let builds = members.iter().filter(|member| member.turn.is_some()).count();
+    // The work of this process comes and goes too fast to pause a build for it.
+    let places = cores.saturating_sub(members.len() - builds);
+    take_turns(places, &mut members.iter_mut().filter_map(|member| member.turn.as_mut()).collect::<Vec<_>>(), now);
+    let is_extra_turn =
+        places == 0 && members.iter().any(|member| member.turn.is_some_and(|turn| turn.started.is_some()));
+    if !is_extra_turn {
+        members.iter_mut().for_each(|member| member.gives_way = false);
+    } else if !members.iter().any(|member| member.gives_way)
+        && let Some(member) =
+            members.iter_mut().filter(|member| member.rank == Rank::Files).min_by_key(|member| member.gave_way)
+    {
+        (member.gives_way, member.gave_way) = (true, Some(now));
+    }
+    let uses: Vec<Use> = members.iter().filter(|member| !member.is_paused()).map(Member::to_use).collect();
+    // Threads that are still in a step.
+    let left_over: usize = members.iter().filter(|member| member.is_paused()).map(|member| member.to_use().busy).sum();
+    let mut next = next_shares(cores.saturating_sub(own + left_over).max(1), &uses).into_iter();
+    let share = |member: &Member| {
+        if member.is_paused() {
+            return 0;
+        }
+        let share = next.next().unwrap_or(1);
+        let is_new = member.turn.and_then(|turn| turn.started).is_some_and(|started| now - started < LONGEST_HANDOVER);
+        if member.share == 0 && left_over > 0 && is_new { 0 } else { share }
+    };
+    members.iter().map(share).collect()
 }
 
 /// Keeps the account.
@@ -213,8 +317,19 @@ impl Keeper {
                 };
                 let most = message["most"].as_u64().map_or(1, |most| (most as usize).clamp(1, self.cores));
                 // As if it had used everything already, so that it gets that at the beginning.
-                let member = Member { number, stream, rank, most, processes, counts: VecDeque::from([most]), share: 0 };
-                members.push(member);
+                members.push(Member {
+                    number,
+                    stream,
+                    rank,
+                    most,
+                    processes,
+                    counts: VecDeque::from([most]),
+                    share: 0,
+                    told: None,
+                    turn: (rank == Rank::Build).then(|| Turn::new(Instant::now())),
+                    gives_way: false,
+                    gave_way: None,
+                });
                 drop(members);
                 self.count();
             } else if let Some(member) = members.iter_mut().find(|member| member.number == number) {
@@ -233,7 +348,6 @@ impl Keeper {
                 member.counts.pop_front();
             }
         }
-        let uses: Vec<Use> = members.iter().map(Member::to_use).collect();
         // This process also has work of its own: it reads the files of a project. This thread doesn't count, and neither do the
         // short looks of others.
         let own = {
@@ -244,10 +358,10 @@ impl Keeper {
             }
             counts.iter().copied().min().unwrap_or(0)
         };
-        let shares = next_shares(self.cores.saturating_sub(own).max(1), &uses);
+        let shares = shares_of(self.cores, own, &mut members, Instant::now());
         for (member, share) in members.iter_mut().zip(shares) {
-            if member.share != share {
-                member.share = share;
+            member.share = share;
+            if member.told.replace(share) != Some(share) {
                 // If nobody listens anymore, the other thread notices.
                 let _ = writeln!(member.stream, "{}", json!({"cores": share}));
             }
@@ -312,7 +426,7 @@ impl Cores {
                 for line in BufReader::new(stream).lines().map_while(Result::ok).take_while(|_| is_sent) {
                     let message: Value = serde_json::from_str(&line).unwrap_or_default();
                     if let Some(cores) = message["cores"].as_u64() {
-                        self.now.store((cores as usize).clamp(1, self.most), Ordering::SeqCst);
+                        self.now.store((cores as usize).min(self.most), Ordering::SeqCst);
                         *lock(&self.has_answer.0) = true;
                         self.has_answer.1.notify_all();
                     }
@@ -329,16 +443,27 @@ impl Cores {
         self.most
     }
 
-    /// How many threads may be busy now, in all processes together.
+    /// Whether somebody else has the turn. Then no new step may begin.
+    pub fn is_paused(&self) -> bool {
+        self.now() == 0
+    }
+
+    /// How many threads may be busy now, in all processes together. Zero during a pause.
     pub fn now(&self) -> usize {
         self.now.load(Ordering::SeqCst)
     }
 
     /// How many of them are left for one process.
     pub fn left_for(&self, process: u32) -> usize {
+        let now = self.now();
+        if now == 0 {
+            return 0;
+        }
         let others = lock(&self.processes).clone().into_iter().filter(|other| *other != process);
-        let busy: usize = others.filter_map(|other| busy_threads(other).ok()).sum();
-        self.now().saturating_sub(busy).max(1)
+        // The thread that counts is busy itself.
+        let count = |other| busy_threads(other).map(|busy| busy - usize::from(other == std::process::id() && busy > 0));
+        let busy: usize = others.filter_map(|other| count(other).ok()).sum();
+        now.saturating_sub(busy).max(1)
     }
 
     /// From now on, the threads of this process count.
@@ -468,6 +593,86 @@ mod tests {
     }
 
     #[test]
+    fn builds_take_turns_only_if_they_have_to() {
+        let start = Instant::now();
+        for (count, places) in [(2, 2), (4, 2), (5, 2), (3, 1), (4, 3), (3, 0)] {
+            let mut turns = vec![Turn::new(start); count];
+            let mut worked = vec![0_u32; count];
+            let mut longest = vec![Duration::ZERO; count];
+            for step in 0..12_000 {
+                let now = start + step * INTERVAL;
+                take_turns(places, &mut turns.iter_mut().collect::<Vec<_>>(), now);
+                let working = turns.iter().filter(|turn| turn.started.is_some()).count();
+                assert!(working <= places.max(1), "{count} {places}");
+                assert!(places == 0 || working == places.min(count), "{count} {places}");
+                for (number, turn) in turns.iter().enumerate() {
+                    match turn.started {
+                        Some(_) => worked[number] += 1,
+                        None => longest[number] = longest[number].max(now - turn.waiting_since),
+                    }
+                }
+            }
+            let bound = match places {
+                0 => LONGEST_PAUSE + TURN * count as u32,
+                _ => TURN * (count - places).div_ceil(places) as u32,
+            };
+            assert!(longest.iter().all(|pause| *pause <= bound + INTERVAL * 5), "{count} {places} {longest:?}");
+            let (least, most) = (worked.iter().min().unwrap(), worked.iter().max().unwrap());
+            assert!(*least > 0 && most - least <= 600, "{count} {places} {worked:?}");
+        }
+    }
+
+    #[test]
+    fn a_build_of_chosen_files_gives_way_and_a_check_does_not() {
+        let start = Instant::now();
+        for (ranks, most_working) in [
+            // The check, one build of chosen files, and for a while the full build instead of the other one.
+            (vec![Rank::Check, Rank::Files, Rank::Files, Rank::Build], 3),
+            // Only checks fill the limit, so there is one too many for a moment.
+            (vec![Rank::Check, Rank::Check, Rank::Check, Rank::Build], 4),
+        ] {
+            let mut members: Vec<Member> = (ranks.iter().enumerate())
+                .map(|(number, &rank)| Member {
+                    number: number as u64,
+                    stream: UnixStream::pair().unwrap().0,
+                    rank,
+                    most: 1,
+                    processes: Vec::new(),
+                    counts: VecDeque::from([1]),
+                    share: 0,
+                    told: None,
+                    turn: (rank == Rank::Build).then(|| Turn::new(start)),
+                    gives_way: false,
+                    gave_way: None,
+                })
+                .collect();
+            let (mut largest, mut worked) = (0, vec![0; ranks.len()]);
+            for step in 0..12_000 {
+                let shares = shares_of(3, 0, &mut members, start + step * INTERVAL);
+                largest = largest.max(shares.iter().sum::<usize>());
+                for (number, share) in shares.into_iter().enumerate() {
+                    members[number].share = share;
+                    // Everybody uses what they have, and stops at once.
+                    members[number].counts = VecDeque::from([share]);
+                    worked[number] += share;
+                }
+            }
+            assert_eq!(largest, most_working, "{ranks:?}");
+            assert_eq!(worked[0], 12_000, "a check has paused");
+            assert!(worked[3] > 600, "{worked:?}");
+            assert!(worked[1..3].iter().all(|time| *time > 10_000), "{worked:?}");
+        }
+    }
+
+    #[test]
+    fn whoever_counts_takes_no_core() {
+        let cores = Cores::alone(3);
+        cores.add(std::process::id());
+        // Other tests can be busy at times.
+        wait_for("all three are left", || cores.left_for(0) == 3);
+    }
+
+    #[test]
     fn participants_share_and_outlive_the_keeper() {
         let folder = std::path::PathBuf::from(format!("/tmp/loial-cores-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -482,6 +687,12 @@ mod tests {
             wait_for("all cores", || build.now() == 4);
             let check = Cores::join(socket_in(&folder), Rank::Check, 8);
             assert_eq!(check.now(), 3);
+            // The full build and another one have no place beside four checks. The first news is that they pause.
+            let checks: Vec<SharedCores> = (0..3).map(|_| Cores::join(socket_in(&folder), Rank::Check, 1)).collect();
+            let start = Instant::now();
+            let late = Cores::join(socket_in(&folder), Rank::Build, 8);
+            assert!(late.is_paused() && start.elapsed() < Duration::from_secs(1));
+            drop((late, checks));
             wait_for("the build shrinks", || build.now() == 1);
             assert_eq!(build.left_for(busy[0].0.id()), 1);
             // It does nothing, so it keeps little. The processes of the build don't stop, so nothing is free for more.

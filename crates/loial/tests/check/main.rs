@@ -529,7 +529,7 @@ fn options_are_those_of_the_project_now() {
     project.expect(&[LEAF_FILE], 0, &[]);
 }
 
-/// Two versions of the program would otherwise hold two workers for the same folder.
+/// Two versions of the program would otherwise hold two workers for the same folder. `tests/cores.rs` has the same for a server.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_new_version_replaces_the_process_of_the_old_one() {
@@ -539,7 +539,8 @@ fn a_new_version_replaces_the_process_of_the_old_one() {
         let output = Command::new("pgrep").args(["-f", &pattern]).output().unwrap();
         String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect::<Vec<_>>()
     };
-    project.expect(&["Small/Leaf.lean"], 0, &[]);
+    let output = project.loial(&["check", "Small/Leaf.lean"]).env("LOIAL_SERVER", "off").output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
     let first = processes();
     assert_eq!(first.len(), 1);
     let other = project.path("../loial");
@@ -547,7 +548,13 @@ fn a_new_version_replaces_the_process_of_the_old_one() {
     let run = |arguments: &[&str]| {
         let settings = project.path("../settings.json");
         let mut command = Command::new(&other);
-        command.args(arguments).current_dir(&project.folder).env("LOIAL_SETTINGS", settings).output().unwrap()
+        command
+            .args(arguments)
+            .current_dir(&project.folder)
+            .env("LOIAL_SETTINGS", settings)
+            .env("LOIAL_SERVER", "off")
+            .output()
+            .unwrap()
     };
     assert_eq!(run(&["check", "Small/Leaf.lean"]).status.code(), Some(0));
     let start = std::time::Instant::now();

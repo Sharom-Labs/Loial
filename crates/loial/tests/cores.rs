@@ -8,11 +8,10 @@ use common::{worker_folder, worker_path};
 use loial::usage::{busy_threads, usage_of};
 use serde_json::json;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-const CORES: usize = 3;
 
 /// Proofs in pieces that keep a core busy for a while, and that Lean can check side by side.
 fn slow_file(seed: usize) -> String {
@@ -72,94 +71,264 @@ fn processes(commands: &[u32]) -> Vec<u32> {
     all.extend(pgrep(&["-f", &format!("^{} serve$", env!("CARGO_BIN_EXE_loial"))]));
     let parents: Vec<String> = all.iter().map(u32::to_string).collect();
     all.extend(pgrep(&["-P", &parents.join(",")]));
+    // The server is also a child of the command that has started it.
+    all.sort();
+    all.dedup();
     all
 }
 
-#[test]
-#[ignore = "needs Lean and a built worker"]
-fn two_builds_and_a_check_keep_to_one_limit() {
-    let folder = Path::new("/tmp").join(format!("loial-limit-{}", std::process::id()));
+/// What was seen from outside while several builds ran, and perhaps a check.
+struct Seen {
+    cores: usize,
+    /// When it was, how many threads were running or ready to run, and how many commands ran.
+    counts: Vec<(Duration, usize, usize)>,
+    /// How much processor time all processes had used by then, also those that have ended.
+    used: Vec<(Duration, Duration)>,
+    check: Option<(Duration, Duration)>,
+    /// For each process, the sum of its counts.
+    by_process: HashMap<u32, usize>,
+    /// For each process, how much processor time it had used at which time.
+    each: HashMap<u32, Vec<(Duration, Duration)>>,
+    /// What each build has written.
+    outputs: Vec<String>,
+    /// Until then, more than one command ran.
+    end: Duration,
+}
+
+/// Longer than any single place where a thread can't stop yet.
+const PERIOD: Duration = Duration::from_secs(5);
+
+impl Seen {
+    fn starts(&self) -> impl Iterator<Item = Duration> {
+        (0..).map(Duration::from_secs).take_while(|from| *from + PERIOD < self.end)
+    }
+
+    fn average_threads(&self, from: Duration, to: Duration) -> f64 {
+        let within: Vec<usize> =
+            self.counts.iter().filter(|(time, _, _)| (from..to).contains(time)).map(|(_, busy, _)| *busy).collect();
+        within.iter().sum::<usize>() as f64 / within.len().max(1) as f64
+    }
+
+    /// Average numbers of busy threads for all periods.
+    fn threads(&self) -> Vec<f64> {
+        self.starts().map(|from| self.average_threads(from, from + PERIOD)).collect()
+    }
+
+    /// The same in processor time.
+    fn processors(&self) -> Vec<f64> {
+        let by = |time: Duration| self.used.iter().find(|(then, _)| *then >= time);
+        let cores = |from: Duration| {
+            let ((first, before), (last, after)) = (by(from)?, by(from + PERIOD)?);
+            Some((*after - *before).as_secs_f64() / (*last - *first).as_secs_f64())
+        };
+        self.starts().filter_map(cores).collect()
+    }
+
+    /// How long the number stayed above the limit each time, in milliseconds, the shortest first. A check changes what happens
+    /// around it, so these can be asked for apart.
+    fn stretches(&self, is_beside_check: bool) -> Vec<u128> {
+        let is_beside = |time: Duration| self.check.is_some_and(|(from, to)| (from..to + PERIOD / 5).contains(&time));
+        let (mut found, mut since) = (Vec::new(), None);
+        for &(time, busy, _) in &self.counts {
+            if busy > self.cores {
+                since.get_or_insert(time);
+            } else if let Some(from) = since.take()
+                && is_beside(from) == is_beside_check
+            {
+                found.push((time - from).as_millis());
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// For each process that has worked for more than two seconds, the longest time in which it did nothing, between its first and
+    /// its last work. Less than a tenth of a core is nothing.
+    fn pauses(&self) -> Vec<Duration> {
+        let mut found = Vec::new();
+        for samples in self.each.values() {
+            if samples.last().unwrap().1 < Duration::from_secs(2) {
+                continue;
+            }
+            let mut last_work = None;
+            let mut longest = Duration::ZERO;
+            for pair in samples.windows(2) {
+                if pair[1].1 - pair[0].1 > (pair[1].0 - pair[0].0) / 10 {
+                    longest = longest.max(last_work.map_or(Duration::ZERO, |last| pair[0].0 - last));
+                    last_work = Some(pair[1].0);
+                }
+            }
+            found.push(longest);
+        }
+        found
+    }
+
+    /// Processor time says whether the limit is used. Threads that are ready to run once hid that a build left one core alone.
+    fn check_limit(&self) {
+        let processors = self.processors();
+        assert!(most(&processors) <= self.cores as f64 + 0.3, "{processors:.2?}");
+        // The start has serial steps.
+        let later = &processors[processors.len().min(3)..];
+        let average = later.iter().sum::<f64>() / later.len() as f64;
+        assert!(average >= self.cores as f64 * 0.7, "only {average:.2} cores: {processors:.2?}");
+    }
+
+    fn tell(&self, name: &str) {
+        eprintln!("{name}, limit {}:", self.cores);
+        eprintln!("  threads over 5 s: {:.1?}", self.threads());
+        eprintln!("  cores over 5 s:   {:.1?}", self.processors());
+        for (is_beside_check, name) in [(false, "builds alone"), (true, "beside the check")] {
+            let all = self.stretches(is_beside_check);
+            let at = |part: usize| all.get((all.len() * part / 100).min(all.len().saturating_sub(1))).copied();
+            let (median, most) = (at(50).unwrap_or(0), at(100).unwrap_or(0));
+            let late = at(95).unwrap_or(0);
+            eprintln!(
+                "  above the limit, {name}: {} times, median {median} ms, 95% {late} ms, worst {most} ms",
+                all.len()
+            );
+        }
+        let mut each: Vec<f64> = self
+            .by_process
+            .values()
+            .map(|sum| *sum as f64 / self.counts.len() as f64)
+            .filter(|busy| *busy > 0.02)
+            .collect();
+        each.sort_by(|one, two| two.total_cmp(one));
+        eprintln!("  threads of each process over the whole time: {each:.2?}");
+        if let Some((from, to)) = self.check {
+            eprintln!("  the check ran from {from:.1?} to {to:.1?}");
+        }
+    }
+}
+
+/// Starts builds side by side, and a check when they are busy.
+fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
+    let folder = Path::new("/tmp").join(format!("loial-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let folder = Folder(folder.canonicalize().unwrap());
     let settings = json!({
         "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on",
-        "cores": CORES,
+        "cores": cores,
     });
     std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
-    let (one, two, three) = (folder.add("one", 10), folder.add("two", 10), folder.add("three", 1));
-    let mut commands: Vec<(&str, Child)> = Vec::new();
-    for (name, root) in [("one", &one), ("two", &two)] {
-        commands.push((name, folder.loial(root, &["build", "-j", "4"]).spawn().unwrap()));
+    let checked = folder.add("checked", 1);
+    let mut commands: Vec<(String, Child)> = Vec::new();
+    for number in 0..builds {
+        let root = folder.add(&format!("built{number}"), 10);
+        let output = File::create(folder.0.join(format!("output{number}"))).unwrap();
+        let build = folder.loial(&root, &["build", "-j", "4"]).stderr(output).spawn().unwrap();
+        commands.push((format!("build {number}"), build));
     }
     let start = Instant::now();
-    let mut counts: Vec<(Duration, usize, usize)> = Vec::new();
-    // What each process has used, also those that have ended.
+    let mut seen = Seen {
+        cores,
+        counts: Vec::new(),
+        used: Vec::new(),
+        check: None,
+        by_process: HashMap::new(),
+        end: Duration::ZERO,
+        each: HashMap::new(),
+        outputs: Vec::new(),
+    };
     let mut used: HashMap<u32, Duration> = HashMap::new();
-    let mut used_by_then: Vec<(Duration, Duration)> = Vec::new();
     let mut known = Vec::new();
     let mut last_look = None;
-    let mut check: Option<(Duration, Option<Duration>)> = None;
     loop {
         let now = start.elapsed();
-        assert!(now < Duration::from_secs(300), "it takes too long");
+        assert!(now < Duration::from_secs(600), "it takes too long");
         if last_look.is_none_or(|last: Instant| last.elapsed() > Duration::from_millis(300)) {
             last_look = Some(Instant::now());
             known = processes(&commands.iter().map(|(_, child)| child.id()).collect::<Vec<_>>());
             used.extend(known.iter().filter_map(|&id| Some((id, usage_of(id).ok()?.processor_time))));
-            used_by_then.push((now, used.values().sum()));
+            for (&id, &time) in used.iter().filter(|(id, _)| known.contains(id)) {
+                seen.each.entry(id).or_default().push((now, time));
+            }
+            seen.used.push((now, used.values().sum()));
         }
-        let busy = known.iter().filter_map(|&id| busy_threads(id).ok()).sum();
+        let each: Vec<(u32, usize)> = known.iter().filter_map(|&id| Some((id, busy_threads(id).ok()?))).collect();
+        each.iter().for_each(|&(id, busy)| *seen.by_process.entry(id).or_default() += busy);
+        let busy = each.iter().map(|(_, busy)| busy).sum();
         let mut running = 0;
         for (name, child) in &mut commands {
             match child.try_wait().unwrap() {
                 None => running += 1,
                 Some(status) => {
                     assert!(status.success(), "{name}");
-                    if let Some((_, end)) = &mut check
-                        && *name == "three"
+                    if let Some((_, end)) = &mut seen.check
+                        && name == "check"
+                        && *end == Duration::MAX
                     {
-                        end.get_or_insert(now);
+                        *end = now;
                     }
                 }
             }
         }
-        counts.push((now, busy, running));
+        seen.counts.push((now, busy, running));
+        if running >= 2 {
+            seen.end = now;
+        }
         if running == 0 {
             break;
         }
-        if check.is_none() && now > Duration::from_secs(15) {
-            check = Some((now, None));
-            commands.push(("three", folder.loial(&three, &["check", "-j", "4", "P/F0.lean"]).spawn().unwrap()));
+        if has_check && seen.check.is_none() && now > Duration::from_secs(15) {
+            seen.check = Some((now, Duration::MAX));
+            let check = folder.loial(&checked, &["check", "-j", "4", "P/F0.lean"]).spawn().unwrap();
+            commands.push(("check".into(), check));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let average = |from: Duration, to: Duration| {
-        let within: Vec<usize> =
-            counts.iter().filter(|(time, _, _)| (from..to).contains(time)).map(|(_, busy, _)| *busy).collect();
-        within.iter().sum::<usize>() as f64 / within.len().max(1) as f64
-    };
-    // Someone who starts may make the others stop first, and the counting itself takes a moment of a thread. So this looks at
-    // longer periods.
-    let period = Duration::from_secs(5);
-    let end = counts.iter().rfind(|(_, _, running)| *running >= 2).unwrap().0;
-    let starts: Vec<Duration> = (0..).map(Duration::from_secs).take_while(|from| *from + period < end).collect();
-    let periods: Vec<f64> = starts.iter().map(|&from| average(from, from + period)).collect();
-    let cores = |&from: &Duration| {
-        let (first, before) = used_by_then.iter().find(|(time, _)| *time >= from)?;
-        let (last, after) = used_by_then.iter().find(|(time, _)| *time >= from + period)?;
-        Some((*after - *before).as_secs_f64() / (*last - *first).as_secs_f64())
-    };
-    let cores: Vec<f64> = starts.iter().filter_map(cores).collect();
-    let above = counts.iter().filter(|(_, busy, _)| *busy > CORES).count() as f64 / counts.len() as f64;
-    let (from, to) = check.unwrap();
-    eprintln!("busy threads over 5 s: {periods:.1?}\ncores over 5 s: {cores:.1?}");
-    eprintln!("{:.1} % of the counts are above {CORES}; the check ran from {from:.1?} to {to:.1?}", above * 100.0);
-    assert!(end > from + period, "the builds have ended too early");
-    let most = |values: &[f64]| values.iter().copied().fold(0.0, f64::max);
-    assert!(most(&periods) <= CORES as f64 + 1.0, "{periods:.2?}");
-    assert!(most(&cores) <= CORES as f64 + 0.3, "{cores:.2?}");
-    let whole = average(period, end);
-    assert!(whole >= CORES as f64 * 0.8, "only {whole:.2} threads: {periods:.2?}");
+    let output = |number| std::fs::read_to_string(folder.0.join(format!("output{number}"))).unwrap();
+    seen.outputs = (0..builds).map(output).collect();
+    seen.tell(name);
+    assert!(seen.end > Duration::from_secs(12), "the builds have ended too early");
+    seen
+}
+
+fn most(values: &[f64]) -> f64 {
+    values.iter().copied().fold(0.0, f64::max)
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn two_builds_keep_to_one_limit() {
+    let seen = watch("two", 2, 3, false);
+    seen.check_limit();
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn two_builds_and_a_check_keep_to_one_limit() {
+    let seen = watch("limit", 2, 3, true);
+    seen.check_limit();
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn three_builds_and_a_check_keep_to_one_limit() {
+    let seen = watch("three", 3, 4, true);
+    seen.check_limit();
+}
+
+/// Five commands with a limit of four: the builds take turns, and the check doesn't.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn four_builds_give_way_to_a_check() {
+    let seen = watch("four", 4, 4, true);
+    seen.check_limit();
+}
+
+/// Each build has its turns, and says that it pauses.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn four_builds_take_turns_on_two_cores() {
+    let seen = watch("turns", 4, 2, false);
+    let pauses = seen.pauses();
+    eprintln!("  longest time without work, for each process that worked: {pauses:.1?}");
+    seen.check_limit();
+    assert_eq!(pauses.len(), 4);
+    // One turn of the others, and steps that can't stop before their end.
+    assert!(pauses.iter().all(|pause| *pause <= Duration::from_secs(9)), "{pauses:.1?}");
+    assert!(seen.outputs.iter().all(|output| output.contains("paused: other commands")), "{:?}", seen.outputs);
 }
 
 /// Without the server, a build goes on by itself, and the next command starts a new one.
