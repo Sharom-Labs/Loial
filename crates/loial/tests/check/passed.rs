@@ -19,6 +19,11 @@ elab \"either \" first:command \" or_else \" second:command \" end_either\" : co
 elab \"forge\" : tactic => do
   (← Tactic.getMainGoal).assign (mkConst ``True.intro)
   Tactic.setGoals []
+
+elab \"wait_for_a_stop\" : tactic => do
+  repeat
+    Core.checkInterrupted
+    IO.sleep 10
 ";
 
 const GOAL: &str = "def near : Nat := deep\n\ntheorem goal : near = 5 := by decide +kernel";
@@ -294,21 +299,32 @@ fn another_process_or_project_knows_nothing() {
     assert!(skipped(&wrong, "Goal").is_empty());
 }
 
-/// The kernel has accepted some proofs, but the check has no result, so nothing is noted.
+/// The kernel has accepted some proofs, but the check has no result, so nothing is noted. A worker that reacts to the stop
+/// stays, with what it knew before. One that doesn't is ended, and the next one starts with nothing.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_stopped_check_leaves_nothing_behind() {
-    let twins = tools("stopped");
     let rest = "theorem goal : 1 + 2 = 3 := by decide";
-    let slow = format!("{rest}\n\ntheorem slow : True := by\n  sleep 30000\n  trivial");
-    twins.edit(&[("Goal", &text(0, false, rest))]);
-    assert!(skipped(&twins, "Goal").is_empty());
-    twins.edit(&[("Goal", &text(1, false, &slow))]);
-    let (code, output) = twins.check(&["--limit", "3", "P/Goal.lean"]);
-    assert!(code == 2 && output.contains("slow"), "{output}");
-    for edit in 2..4 {
-        twins.edit(&[("Goal", &text(edit, false, rest))]);
-        assert_eq!(has(&skipped(&twins, "Goal"), "goal"), edit == 3);
+    for (name, waits, is_new, first_skip) in
+        [("stopped", "wait_for_a_stop", false, 3), ("stopped-hard", "sleep 30000", true, 4)]
+    {
+        let twins = tools(name);
+        let slow = format!("{rest}\n\ntheorem slow : True := by\n  {waits}\n  trivial");
+        twins.edit(&[("Goal", &text(0, false, rest))]);
+        assert!(skipped(&twins, "Goal").is_empty());
+        twins.edit(&[("Goal", &text(1, false, &slow))]);
+        let (code, output) = twins.check(&["--limit", "3", "P/Goal.lean"]);
+        assert!(code == 2 && output.contains("slow"), "{output}");
+        for edit in 2..5 {
+            twins.edit(&[("Goal", &text(edit, false, rest))]);
+            let output = twins.command(&["check", "--json", "-j", "2", "P/Goal.lean"]).output().unwrap();
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let told = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(answer["files"][0]["result"], "checked", "{waits}, edit {edit}: {answer:#}");
+            assert_eq!(told.contains("starting a worker"), is_new && edit == 2, "{waits}, edit {edit}: {told}");
+            let skipped = names(&answer["files"][0], "skipped_names");
+            assert_eq!(has(&skipped, "goal"), edit >= first_skip, "{waits}, edit {edit}: {skipped:?}");
+        }
     }
 }
 

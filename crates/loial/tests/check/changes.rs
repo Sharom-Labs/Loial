@@ -82,10 +82,14 @@ impl Twins {
     }
 
     pub fn run(&self, arguments: &[&str]) -> (i32, String) {
+        read(self.command(arguments).output().unwrap())
+    }
+
+    pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.args(arguments).current_dir(&self.folders[0]);
         command.env("LOIAL_SETTINGS", &self.settings).env_remove("LOIAL_JOBS");
-        read(command.output().unwrap())
+        command
     }
 
     pub fn expect(&self, file: &str, options: &[&str], code: i32, lake: Lake) -> String {
