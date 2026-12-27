@@ -172,7 +172,7 @@ These settings of the machine are all optional, in `~/.config/loial/settings.jso
   "build_megabytes": 6000,
   "all_builds_megabytes": 12000,
   "megabytes": 2000,
-  "rest_seconds": 60
+  "rest_seconds": 180
 }
 ```
 

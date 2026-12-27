@@ -2,25 +2,57 @@
 
 use crate::module_graph::relative_module_path;
 use serde_json::Value;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const FACTOR: u64 = 0xc6a4_a793_5bd1_e995;
 
 /// Lean's hash of a string (MurmurHash64A).
 pub fn string_hash(text: &[u8]) -> u64 {
-    let mut hash = 11 ^ (text.len() as u64).wrapping_mul(FACTOR);
     let (blocks, rest) = text.as_chunks::<8>();
+    end_of_hash(hash_blocks(start_of_hash(text.len() as u64), blocks), rest)
+}
+
+fn start_of_hash(length: u64) -> u64 {
+    11 ^ length.wrapping_mul(FACTOR)
+}
+
+fn hash_blocks(mut hash: u64, blocks: &[[u8; 8]]) -> u64 {
     for block in blocks {
         let mut part = u64::from_le_bytes(*block).wrapping_mul(FACTOR);
         part ^= part >> 47;
         hash = (hash ^ part.wrapping_mul(FACTOR)).wrapping_mul(FACTOR);
     }
+    hash
+}
+
+fn end_of_hash(mut hash: u64, rest: &[u8]) -> u64 {
     if !rest.is_empty() {
         let last = rest.iter().rev().fold(0, |last, byte| last << 8 | u64::from(*byte));
         hash = (hash ^ last).wrapping_mul(FACTOR);
     }
     hash = (hash ^ (hash >> 47)).wrapping_mul(FACTOR);
     hash ^ (hash >> 47)
+}
+
+/// How much of a file is in memory at a time while it is hashed. A multiple of eight.
+const PIECE: usize = 1 << 18;
+
+/// The same as `hash_of_bytes` of the content, without memory for all of it.
+pub fn hash_of_file(path: &Path) -> std::io::Result<u64> {
+    let mut file = std::fs::File::open(path)?;
+    let mut left = file.metadata()?.len();
+    let mut hash = start_of_hash(left);
+    let mut piece = vec![0; usize::try_from(left).unwrap_or(PIECE).min(PIECE)];
+    while left >= 8 {
+        let length = usize::try_from(left).unwrap_or(PIECE).min(PIECE) / 8 * 8;
+        file.read_exact(&mut piece[..length])?;
+        hash = hash_blocks(hash, piece[..length].as_chunks::<8>().0);
+        left -= length as u64;
+    }
+    let rest = &mut piece[..left as usize];
+    file.read_exact(rest)?;
+    Ok(mix(START, end_of_hash(hash, rest)))
 }
 
 /// `mixHash` (`lean_uint64_mix_hash` in `lean.h`).
@@ -135,6 +167,17 @@ mod tests {
         assert_eq!(string_hash(b"abcdefghi"), 4853633868021991863);
         assert_eq!(mix(1, 2), 16582581243253999004);
         assert_eq!(source_hash("a\r\nb"), source_hash("a\nb"));
+    }
+
+    #[test]
+    fn a_file_has_the_hash_of_its_content() {
+        let path = std::env::temp_dir().join(format!("loial-hash-{}", std::process::id()));
+        for length in [0, 1, 8, 9, PIECE - 1, PIECE, PIECE + 1, PIECE + 8, 2 * PIECE + 15] {
+            let content: Vec<u8> = (0..length).map(|number| (number * 5) as u8).collect();
+            std::fs::write(&path, &content).unwrap();
+            assert_eq!(hash_of_file(&path).unwrap(), hash_of_bytes(&content), "{length} bytes");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

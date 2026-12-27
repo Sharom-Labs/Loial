@@ -8,7 +8,7 @@
 //! Nothing here is believed before its hashes fit. An entry that can't be read is one that isn't there.
 
 use crate::interface::{Inputs, Outputs, PARTS};
-use crate::lake::{hash_of_bytes, hash_of_text};
+use crate::lake::{hash_of_file, hash_of_text};
 use crate::notes::{FORMAT, Note};
 use serde_json::{Value, json};
 use std::fs::File;
@@ -196,9 +196,8 @@ impl Store {
         if entry.has_recordings {
             let path = new.join(file_name(RECORDINGS));
             clone(&files(RECORDINGS), &path)?;
-            let content = std::fs::read(&path)?;
-            bytes += content.len() as u64;
-            recordings = Some(hash_of_bytes(&content));
+            bytes += path.metadata()?.len();
+            recordings = Some(hash_of_file(&path)?);
         }
         let text = json!({
             "module": module,
@@ -268,9 +267,8 @@ impl Store {
             let path = folder.join(file_name(extension));
             let _ = std::fs::remove_file(&path);
             // What is checked is the clone, which nobody else can change.
-            let content = clone(&place.join(file_name(extension)), &path).and_then(|()| std::fs::read(&path));
-            let content = content.map_err(|problem| Problem::of(extension, &problem))?;
-            if hash_of_bytes(&content) != hash {
+            let found = clone(&place.join(file_name(extension)), &path).and_then(|()| hash_of_file(&path));
+            if found.map_err(|problem| Problem::of(extension, &problem))? != hash {
                 return Err(Problem::Damaged(format!("{extension} is damaged")));
             }
         }

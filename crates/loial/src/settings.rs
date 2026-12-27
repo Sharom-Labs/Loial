@@ -26,7 +26,7 @@ const DEFAULT_MEGABYTES: u64 = 2000;
 
 /// A build keeps several files in memory at once.
 const DEFAULT_BUILD_MEGABYTES: u64 = 6000;
-pub const DEFAULT_REST_SECONDS: u64 = 60;
+pub const DEFAULT_REST_SECONDS: u64 = 180;
 const DEFAULT_STILL_SECONDS: u64 = 120;
 
 #[derive(Clone, Debug)]

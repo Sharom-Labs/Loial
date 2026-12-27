@@ -233,6 +233,15 @@ struct Running {
     sent: Instant,
 }
 
+/// What is known about a module whose imports are finished.
+enum State {
+    Finished(Interface),
+    /// From the store, and in place.
+    Taken(Interface, Note),
+    /// It needs a check. If the store had an unusable entry, this says why.
+    Open(Option<String>),
+}
+
 /// State that code can change. Files that see it can't share a process.
 struct UnknownState {
     /// The module that creates it, if it belongs to the project.
@@ -563,13 +572,7 @@ impl Build<'_> {
         self.find_chains();
         let is_ready = |&module: &usize| self.interfaces[module].is_none() && self.open_imports[module] == 0;
         let ready: Vec<usize> = modules.into_iter().filter(is_ready).collect();
-        for module in ready {
-            match self.take_from_store(module)? {
-                Some(interface) => self.finish(module, interface)?,
-                None => self.add_ready(module),
-            }
-        }
-        Ok(())
+        self.look_at(ready)
     }
 
     fn find_record(&self, module: usize) -> Option<Arc<Record>> {
@@ -716,56 +719,92 @@ impl Build<'_> {
     }
 
     fn finish(&mut self, module: usize, interface: Interface) -> Result<(), String> {
-        let mut open = vec![(module, interface)];
-        while let Some((module, interface)) = open.pop() {
-            self.set_interface(module, interface);
-            for importer in self.importers[module].clone() {
-                self.open_imports[importer] -= 1;
-                if self.open_imports[importer] > 0 {
-                    continue;
-                }
-                let inputs = self.plan.inputs(importer, &self.interfaces);
-                let record = self.find_record(importer);
-                match (inputs, record) {
-                    (Some(inputs), Some(record))
-                        if self.is_finished(importer, &inputs, &record) && self.make_local(importer, &record)? =>
-                    {
+        let next = self.finish_one(module, interface);
+        self.look_at(next)
+    }
+
+    /// Returns the modules whose last open import this was.
+    fn finish_one(&mut self, module: usize, interface: Interface) -> Vec<usize> {
+        self.set_interface(module, interface);
+        let mut next = Vec::new();
+        for &importer in &self.importers[module] {
+            self.open_imports[importer] -= 1;
+            if self.open_imports[importer] == 0 {
+                next.push(importer);
+            }
+        }
+        self.say_progress();
+        next
+    }
+
+    /// The imports of these modules are finished. Those that need no check are finished too, and then their importers are
+    /// looked at. After a large merge, that is thousands of files from the store, so several threads clone and hash them.
+    fn look_at(&mut self, mut modules: Vec<usize>) -> Result<(), String> {
+        while !modules.is_empty() {
+            let jobs = self.request.settings.jobs.count();
+            let states = in_parallel(&modules, jobs, |&module| self.state(module));
+            let mut problem = Ok(());
+            let mut next = Vec::new();
+            // All that is in place now has to be noted, also if there was a problem with another file.
+            for (module, state) in modules.into_iter().zip(states) {
+                match state {
+                    Ok(State::Finished(interface)) => {
                         self.summary.finished_before += 1;
-                        open.push((importer, inputs.interface(record.outputs.parts.clone())));
+                        next.extend(self.finish_one(module, interface));
                     }
-                    _ => match self.take_from_store(importer)? {
-                        Some(interface) => open.push((importer, interface)),
-                        None => self.add_ready(importer),
-                    },
+                    Ok(State::Taken(interface, note)) => {
+                        let name = self.name(module).to_string();
+                        self.forget_fault(module);
+                        self.notes.insert(name.clone(), note);
+                        problem = problem.and(self.write_log(&json!({"step": "from the store", "module": name})));
+                        self.built.insert(name);
+                        self.summary.from_store += 1;
+                        next.extend(self.finish_one(module, interface));
+                    }
+                    Ok(State::Open(damage)) => {
+                        if let Some(damage) = damage {
+                            (self.say)(&damage);
+                            problem = problem.and(self.write_log(&json!({"step": "damaged entry", "problem": damage})));
+                        }
+                        self.add_ready(module);
+                    }
+                    Err(reason) => problem = problem.and(Err(reason)),
                 }
             }
-            self.say_progress();
+            problem?;
+            modules = next;
         }
         Ok(())
     }
 
+    /// Whether a module whose imports are finished needs a check. Several threads ask this at once, for different modules.
+    fn state(&self, module: usize) -> Result<State, String> {
+        let inputs = self.inputs(module)?;
+        if let Some(record) = self.find_record(module)
+            && self.is_finished(module, &inputs, &record)
+            && self.make_local(module, &record)?
+        {
+            return Ok(State::Finished(inputs.interface(record.outputs.parts.clone())));
+        }
+        self.take_from_store(module, &inputs)
+    }
+
     /// Takes the compiled files of a module from the store, if another worktree has built it from the same content.
-    fn take_from_store(&mut self, module: usize) -> Result<Option<Interface>, String> {
+    fn take_from_store(&self, module: usize, inputs: &Inputs) -> Result<State, String> {
         let Some(store) = self.store.as_ref().filter(|_| self.request.settings.store == StoreMode::On) else {
-            return Ok(None);
+            return Ok(State::Open(None));
         };
         if self.is_fresh(module) || !self.plan.is_open(module) || self.plan.only_lake(module).is_some() {
-            return Ok(None);
+            return Ok(State::Open(None));
         }
-        let inputs = self.inputs(module)?;
         let new = self.new_folder(module)?;
-        let entry = match store.take(self.name(module), &inputs, &self.kind(module).describe(), &new) {
+        let entry = match store.take(self.name(module), inputs, &self.kind(module).describe(), &new) {
             Ok(Some(entry)) => entry,
-            Ok(None) => return Ok(None),
-            Err(problem) => {
-                (self.say)(&problem);
-                self.write_log(&json!({"step": "damaged entry", "problem": problem}))?;
-                return Ok(None);
-            }
+            Ok(None) => return Ok(State::Open(None)),
+            Err(damage) => return Ok(State::Open(Some(damage))),
         };
-        let name = self.name(module).to_string();
-        add_note(&self.request.root, &name, &entry.note)?;
-        self.place_files(module, &inputs, &entry.outputs, &entry.log)?;
+        add_note(&self.request.root, self.name(module), &entry.note)?;
+        self.place_files(module, inputs, &entry.outputs, &entry.log)?;
         let path = self.recording_path(module);
         if entry.has_recordings {
             create_parent(&path)?;
@@ -774,11 +813,7 @@ impl Build<'_> {
             let _ = std::fs::remove_file(&path);
         }
         let _ = std::fs::remove_dir_all(&new);
-        self.notes.insert(name.clone(), entry.note);
-        self.built.insert(name);
-        self.summary.from_store += 1;
-        self.write_log(&json!({"step": "from the store", "module": self.name(module)}))?;
-        Ok(Some(inputs.interface(entry.outputs.parts)))
+        Ok(State::Taken(inputs.interface(entry.outputs.parts), entry.note))
     }
 
     /// Lets other worktrees use what this build has made of a module. `outputs` are the hashes of its files, which are in
@@ -1582,6 +1617,7 @@ impl Build<'_> {
         let file = source.path.strip_prefix(&self.plan.package(module).folder).unwrap_or(&source.path);
         let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, file)).collect();
         self.place_files(module, inputs, &outputs, &log)?;
+        self.forget_fault(module);
         let _ = std::fs::remove_dir_all(&new);
         self.summary.built += 1;
         self.finish(module, inputs.interface(outputs.parts.clone()))?;
@@ -1590,7 +1626,7 @@ impl Build<'_> {
     }
 
     /// Moves the files of a module from its new folder to where Lake wants them, and writes the record.
-    fn place_files(&mut self, module: usize, inputs: &Inputs, outputs: &Outputs, log: &[Value]) -> Result<(), String> {
+    fn place_files(&self, module: usize, inputs: &Inputs, outputs: &Outputs, log: &[Value]) -> Result<(), String> {
         let new = self.new_folder(module)?;
         // As long as there is no record, the module isn't finished.
         let record = self.plan.compiled_path(module, "trace");
@@ -1609,12 +1645,15 @@ impl Build<'_> {
         place("c", outputs.c, self.plan.code_path(module))?;
         let unfinished = new.join(file_name("trace"));
         at(std::fs::write(&unfinished, Record::to_json(inputs, outputs, log).to_string()), &unfinished)?;
-        at(std::fs::rename(&unfinished, &record), &record)?;
+        at(std::fs::rename(&unfinished, &record), &record)
+    }
+
+    /// A module was built again, or replaced by one from the store.
+    fn forget_fault(&mut self, module: usize) {
         if self.plan.faulty.contains_key(self.name(module)) {
             let name = self.name(module).to_string();
             Arc::make_mut(&mut self.plan).faulty.remove(&name);
         }
-        Ok(())
     }
 
     fn start_empty_worker(&self, jobs: usize) -> Result<Worker, String> {

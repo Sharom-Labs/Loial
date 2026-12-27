@@ -106,10 +106,13 @@ impl Plan {
                 let path = workspace.libraries[library].source.join(relative_module_path(module, "lean"));
                 if !path.is_file() {
                     let by = importer.as_ref().map(|importer| format!(", imported by {importer}")).unwrap_or_default();
+                    // After a merge that removes files, that is often a generated list of all files.
+                    let advice =
+                        if by.is_empty() { "" } else { "; if the file was removed, the importing file is out of date" };
                     let own = workspace.own_modules();
                     let similar = similar_names(module, own.iter().map(String::as_str)).join(", ");
                     let hint = if similar.is_empty() { similar } else { format!("; similar: {similar}") };
-                    return Err(format!("there is no file {} for {module}{by}{hint}", path.display()));
+                    return Err(format!("there is no file {} for {module}{by}{advice}{hint}", path.display()));
                 }
                 Ok(Some(Found { library, source: cache.source(&path)? }))
             });
