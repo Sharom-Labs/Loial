@@ -18,6 +18,9 @@ pub struct Note {
     pub inputs: u64,
     /// `FORMAT` of the version that has built the file.
     pub made_by: u64,
+    /// The version of the worker that has checked the file, here or in another worktree, or `lean`. Empty if a version of
+    /// Loial that didn't write it down has built the file.
+    pub checked_by: String,
     pub milliseconds: u64,
     /// How many proofs were replayed.
     pub replayed: u64,
@@ -32,7 +35,15 @@ fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
         let files: Vec<Value> = note.files_read.iter().map(|(path, hash)| json!([path, hash])).collect();
         (
             module.clone(),
-            json!([note.inputs, note.milliseconds, note.replayed, files, note.made_by, note.has_incomplete_uses]),
+            json!([
+                note.inputs,
+                note.milliseconds,
+                note.replayed,
+                files,
+                note.made_by,
+                note.has_incomplete_uses,
+                note.checked_by
+            ]),
         )
     });
     Value::Object(notes.collect()).to_string()
@@ -49,6 +60,7 @@ fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
             replayed: note[2].as_u64()?,
             // The versions that didn't write it had only such recordings.
             has_incomplete_uses: note[5].as_bool().unwrap_or(note[2].as_u64()? > 0),
+            checked_by: note[6].as_str().unwrap_or_default().into(),
             files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
         })
     };

@@ -60,10 +60,18 @@ impl StoreMode {
     }
 }
 
+/// Everything that all files of a build have in common and that isn't in Lake's key.
+struct Version {
+    worker: String,
+    key: String,
+}
+
 pub struct Store {
     folder: PathBuf,
-    /// Stands for everything that all files of a build have in common and that isn't in Lake's key.
-    version: String,
+    /// New entries are for this version.
+    version: Version,
+    /// Entries of these also count.
+    earlier: Vec<Version>,
     limit: u64,
     written: AtomicU64,
     works: AtomicBool,
@@ -117,22 +125,33 @@ fn hashes_of(outputs: &Outputs) -> Vec<(&'static str, u64)> {
 }
 
 impl Store {
-    /// `version` has everything that isn't in Lake's key and that can change what a build makes.
-    pub fn new(folder: &Path, version: &Value, limit: u64) -> Store {
+    /// `current` is a version of the worker, and everything that isn't in Lake's key and that can change what a build makes.
+    /// `earlier` has the same for other versions of the worker whose entries also count.
+    pub fn new(folder: &Path, current: (String, Value), earlier: Vec<(String, Value)>, limit: u64) -> Store {
         let system = (std::env::consts::OS, std::env::consts::ARCH);
-        let version = json!([VERSION, FORMAT, system.0, system.1, version]).to_string();
-        Store { folder: folder.into(), version, limit, written: AtomicU64::new(0), works: AtomicBool::new(true) }
+        let version = |(worker, version): (String, Value)| {
+            let key = json!([VERSION, FORMAT, system.0, system.1, version]).to_string();
+            Version { worker, key }
+        };
+        Store {
+            folder: folder.into(),
+            version: version(current),
+            earlier: earlier.into_iter().map(version).collect(),
+            limit,
+            written: AtomicU64::new(0),
+            works: AtomicBool::new(true),
+        }
     }
 
     /// Where worktrees share what they have found out about axioms and `sorry` in compiled files.
     pub fn findings(&self) -> PathBuf {
-        self.folder.join(format!("axioms-{:016x}.json", hash_of_text(&self.version)))
+        self.folder.join(format!("axioms-{:016x}.json", hash_of_text(&self.version.key)))
     }
 
     /// `more` is what is special about the file, besides Lake's key.
-    fn place(&self, module: &str, inputs: &Inputs, more: &str) -> PathBuf {
+    fn place(&self, version: &Version, module: &str, inputs: &Inputs, more: &str) -> PathBuf {
         let key = format!("{:016x}", inputs.hash);
-        let rest = hash_of_text(&json!([self.version, module, more]).to_string());
+        let rest = hash_of_text(&json!([version.key, module, more]).to_string());
         self.folder.join("entries").join(&key[..2]).join(format!("{key}-{rest:016x}"))
     }
 
@@ -158,7 +177,7 @@ impl Store {
         entry: &Entry,
         files: &dyn Fn(&str) -> PathBuf,
     ) -> Result<(), String> {
-        let place = self.place(module, inputs, more);
+        let place = self.place(&self.version, module, inputs, more);
         if !self.works.load(Ordering::Relaxed) || place.is_dir() {
             return Ok(());
         }
@@ -206,6 +225,7 @@ impl Store {
         }
         let text = json!({
             "module": module,
+            "worker": self.version.worker,
             "inputs": inputs.content(),
             "parts": entry.outputs.parts,
             "ilean": entry.outputs.ilean,
@@ -224,11 +244,13 @@ impl Store {
     /// Clones the files of an entry into a folder, where they are called as in `file_name`. `None` if there is no entry. The
     /// error says why there was one that isn't usable. It is gone then.
     pub fn take(&self, module: &str, inputs: &Inputs, more: &str, folder: &Path) -> Result<Option<Entry>, String> {
-        let place = self.place(module, inputs, more);
-        if !self.works.load(Ordering::Relaxed) || !place.is_dir() {
+        if !self.works.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let result = self.read(&place, module, inputs, folder);
+        let versions = std::iter::once(&self.version).chain(&self.earlier);
+        let mut places = versions.map(|version| (version, self.place(version, module, inputs, more)));
+        let Some((version, place)) = places.find(|(_, place)| place.is_dir()) else { return Ok(None) };
+        let result = self.read(&place, &version.worker, module, inputs, folder);
         if let Err(problem) = result {
             for extension in PARTS.into_iter().chain(["ilean", "c", RECORDINGS]) {
                 let _ = std::fs::remove_file(folder.join(file_name(extension)));
@@ -252,7 +274,7 @@ impl Store {
         Ok(result.ok())
     }
 
-    fn read(&self, place: &Path, module: &str, inputs: &Inputs, folder: &Path) -> Result<Entry, Problem> {
+    fn read(&self, place: &Path, worker: &str, module: &str, inputs: &Inputs, folder: &Path) -> Result<Entry, Problem> {
         let text = std::fs::read(place.join(ENTRY)).map_err(|problem| Problem::of("its description", &problem))?;
         let text = String::from_utf8(text).map_err(|problem| problem.to_string())?;
         let (head, text) = text.split_once('\n').ok_or("its description is incomplete")?;
@@ -262,6 +284,10 @@ impl Store {
         let entry: Value = serde_json::from_str(text).map_err(|problem| problem.to_string())?;
         if entry["module"] != module || entry["inputs"] != inputs.content() {
             return Err(Problem::Damaged("it was made from something else".into()));
+        }
+        // Early entries only have it in their names.
+        if entry["worker"].as_str().is_some_and(|name| name != worker) {
+            return Err(Problem::Damaged("another version of the worker has checked it".into()));
         }
         let number = |field: &str| entry[field].as_u64().ok_or_else(|| format!("its description has no {field}"));
         let parts = entry["parts"].as_array().ok_or("its description has no parts")?;
@@ -283,6 +309,7 @@ impl Store {
             note: Note {
                 inputs: inputs.hash,
                 made_by: FORMAT,
+                checked_by: worker.into(),
                 milliseconds: number("milliseconds")?,
                 replayed: number("replayed")?,
                 has_incomplete_uses: entry["hasIncompleteUses"].as_bool().ok_or("unreadable")?,

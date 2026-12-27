@@ -6,6 +6,12 @@ mod common;
 
 use common::worker_path;
 use common::worktrees::{FILES, Worktree, Worktrees, read};
+use loial::build::{Asker, BuildRequest, Kept, Targets, build};
+use loial::experiment::Recorded;
+use loial::install::EarlierWorkers;
+use loial::notes::read_notes;
+use loial::settings::Settings;
+use loial::store::StoreMode;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -180,6 +186,74 @@ fn other_circumstances_have_other_entries() {
     let project = worktrees.add("name", json!({}));
     project.write_module("Second", FILES[0].1);
     assert_eq!(project.build(&["Small/Second.lean", "Small/Base.lean"]), (0, 1, 1));
+}
+
+/// Files that an earlier version of the worker has checked count only if somebody has decided that for the current version, and
+/// they never become files that the current one has checked.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn entries_of_named_earlier_workers_count() {
+    let worktrees = Worktrees::new("earlier");
+    // A chosen worker has its path in its version, so each copy is a version of its own.
+    let worker = |name: &str| {
+        let copy = worktrees.folder.join(name);
+        std::fs::copy(worker_path(), &copy).unwrap();
+        copy
+    };
+    let old = worker("old");
+    let settings = Settings::read(&worktrees.folder, Some("2")).unwrap();
+    let version = |path: &Path| Settings { worker: Some(path.into()), ..settings.clone() }.worker_version();
+    // How many files were built, how many came from the store, and which versions have checked them, by the notes and the log.
+    let build_with = |name: &str, worker: &Path, earlier_workers: EarlierWorkers| {
+        let worktree = worktrees.add(name, json!({"worker": worker}));
+        let settings = Settings {
+            worker: Some(worker.into()),
+            store: StoreMode::On,
+            store_folder: Some(worktrees.store()),
+            share_folder: Some(worktrees.shares()),
+            earlier_workers,
+            ..settings.clone()
+        };
+        let request = BuildRequest {
+            root: worktree.folder.clone(),
+            targets: Targets::Default,
+            importers: false,
+            recordings: Recorded::choose(None).unwrap(),
+            recordings_from: None,
+            fresh: false,
+            settings,
+        };
+        let asker = Asker { say: &|line| eprintln!("{line}"), stop_reason: &|| None };
+        let summary = build(&request, &mut Kept::default(), &asker).unwrap();
+        assert!(summary.unfinished.is_empty());
+        let notes: Vec<String> = read_notes(&worktree.folder).into_values().map(|note| note.checked_by).collect();
+        assert_eq!(notes.len(), 4);
+        let log = std::fs::read_to_string(worktree.folder.join(".lake/build/loial/log.jsonl")).unwrap();
+        let entries = log.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let taken: Vec<String> = entries.filter_map(|entry| entry["checkedBy"].as_str().map(String::from)).collect();
+        (summary.built, summary.from_store, notes, taken)
+    };
+    let all_by = |worker: &Path| vec![version(worker); 4];
+    let decided = |decided_for: &Path, earlier: &Path| EarlierWorkers {
+        decided_for: version(decided_for),
+        versions: vec![version(earlier)],
+    };
+    let none = EarlierWorkers::default;
+    assert_eq!(build_with("first", &old, none()), (4, 0, all_by(&old), vec![]));
+    // The list names the version.
+    let new = worker("new");
+    assert_eq!(build_with("listed", &new, decided(&new, &old)), (0, 4, all_by(&old), all_by(&old)));
+    // That has made no entries for the new version, and without a list, there is none to take.
+    assert_eq!(worktrees.entries().len(), 4);
+    assert_eq!(build_with("unlisted", &new, none()), (4, 0, all_by(&new), vec![]));
+    assert_eq!(worktrees.entries().len(), 8);
+    // An entry of the current version is taken first.
+    assert_eq!(build_with("both", &new, decided(&new, &old)), (0, 4, all_by(&new), all_by(&new)));
+    // The list names another version, or it was decided for another one.
+    let newer = worker("newer");
+    assert_eq!(build_with("other", &newer, decided(&newer, &worker("unknown"))), (4, 0, all_by(&newer), vec![]));
+    let newest = worker("newest");
+    assert_eq!(build_with("later", &newest, decided(&new, &old)), (4, 0, all_by(&newest), vec![]));
 }
 
 /// Lake's key doesn't say which other files were read.

@@ -1,6 +1,6 @@
 //! What a project and a machine set for `loial check`.
 
-use crate::install::{cache_folder, worker_for, worker_version};
+use crate::install::{EarlierWorkers, cache_folder, worker_for, worker_version};
 use crate::jobs::{Jobs, VARIABLE};
 use crate::project::stamp;
 use crate::setup::read_setup;
@@ -61,6 +61,8 @@ pub struct Settings {
     pub store_folder: Option<PathBuf>,
     /// Beyond this, the entries that weren't used for longest are removed.
     pub store_megabytes: u64,
+    /// No file sets this.
+    pub earlier_workers: EarlierWorkers,
 }
 
 impl Settings {
@@ -93,6 +95,7 @@ impl Settings {
             store_folder: (machine["store_folder"].as_str().map(PathBuf::from))
                 .or_else(|| Some(cache_folder().ok()?.join("store"))),
             store_megabytes: number(&machine, "store_megabytes", DEFAULT_STORE_MEGABYTES)?,
+            earlier_workers: EarlierWorkers::decided(),
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &project["jobs"])?,
             arguments: texts(&project, "arguments")?,
             axioms: texts(&project, "axioms")?,

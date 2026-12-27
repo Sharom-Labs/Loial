@@ -774,8 +774,9 @@ impl Build<'_> {
                     Ok(State::Taken(interface, note)) => {
                         let name = self.name(module).to_string();
                         self.forget_fault(module);
+                        let entry = json!({"step": "from the store", "module": name, "checkedBy": note.checked_by});
+                        problem = problem.and(self.write_log(&entry));
                         self.notes.insert(name.clone(), note);
-                        problem = problem.and(self.write_log(&json!({"step": "from the store", "module": name})));
                         self.built.insert(name);
                         self.summary.from_store += 1;
                         next.extend(self.finish_one(module, interface));
@@ -1588,6 +1589,7 @@ impl Build<'_> {
             inputs: inputs.hash,
             milliseconds,
             made_by: FORMAT,
+            checked_by: self.request.settings.worker_version(),
             replayed: details["replayed"].as_u64().unwrap_or(0),
             has_incomplete_uses: !recordings.iter().all(Recording::has_all_uses),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
@@ -1803,7 +1805,8 @@ impl Build<'_> {
             let could_read = |&m: &usize| self.plan.is_own(m) && self.plan.modules[m].source.hides_something;
             let is_known = !self.plan.closure(module).iter().any(could_read);
             let hash = if is_known { inputs.hash } else { 0 };
-            let note = Note { inputs: hash, made_by: FORMAT, milliseconds, ..Note::default() };
+            let note =
+                Note { inputs: hash, made_by: FORMAT, checked_by: "lean".into(), milliseconds, ..Note::default() };
             if self.take_files(module, &inputs, is_accepted, messages)?.is_some() {
                 self.notes.insert(name, note);
             }
@@ -1848,8 +1851,13 @@ fn open_store(request: &BuildRequest) -> Option<Store> {
     let settings = &request.settings;
     let folder = settings.store_folder.as_ref().filter(|_| settings.store != StoreMode::Off)?;
     let has_proofs = request.recordings == Recorded::Proofs;
-    let version = json!([settings.worker_version(), settings.arguments, has_proofs]);
-    Some(Store::new(folder, &version, settings.store_megabytes * 1_000_000))
+    let version = |worker: String| {
+        let everything = json!([worker, settings.arguments, has_proofs]);
+        (worker, everything)
+    };
+    let current = settings.worker_version();
+    let earlier = settings.earlier_workers.accepted_by(&current).iter().cloned().map(version).collect();
+    Some(Store::new(folder, version(current.clone()), earlier, settings.store_megabytes * 1_000_000))
 }
 
 fn create_parent(path: &Path) -> Result<(), String> {

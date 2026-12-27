@@ -41,6 +41,30 @@ pub fn worker_version() -> String {
     format!("{:016x}", hash_of_text(&json!(SOURCES).to_string()))
 }
 
+/// Earlier versions of the worker whose entries in the store also count, because somebody has decided that nothing about
+/// checking and about the compiled files has changed since. The decision is for one version of the worker: with any other, the
+/// list has no effect. So whoever changes the worker decides again, or the new version starts with an empty store.
+#[derive(Clone, Debug, Default)]
+pub struct EarlierWorkers {
+    pub decided_for: String,
+    pub versions: Vec<String>,
+}
+
+impl EarlierWorkers {
+    /// What was decided for the worker of this program. `docs/design.md` has the reasons.
+    pub fn decided() -> EarlierWorkers {
+        let versions = [
+            // That of 09a8be6. Since then, a worker can forget states, and it closes files that it has looked through.
+            "88f43031f728c62b",
+        ];
+        EarlierWorkers { decided_for: "45990d5c0255f9a3".into(), versions: versions.map(String::from).into() }
+    }
+
+    pub fn accepted_by(&self, worker: &str) -> &[String] {
+        if self.decided_for == worker { &self.versions } else { &[] }
+    }
+}
+
 /// Everything that Loial keeps for all projects of a user is below this folder.
 pub fn cache_folder() -> Result<PathBuf, String> {
     let of = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
@@ -104,9 +128,18 @@ fn version_of_lean(root: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::SOURCES;
+    use super::*;
     use crate::project::find_sources;
     use std::path::Path;
+
+    #[test]
+    fn a_decision_about_earlier_workers_is_for_one_version() {
+        let earlier = EarlierWorkers { decided_for: "new".into(), versions: vec!["old".into()] };
+        assert_eq!(earlier.accepted_by("new"), ["old"]);
+        assert!(earlier.accepted_by("newer").is_empty());
+        assert!(earlier.accepted_by("old").is_empty());
+        assert!(!EarlierWorkers::decided().versions.contains(&worker_version()));
+    }
 
     #[test]
     fn all_sources_are_included() {

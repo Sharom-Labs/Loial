@@ -786,6 +786,22 @@ of the worker. Builds that don't take entries don't read it.
 graph is done at a time. Of the time for one file on one thread, hashing is a tenth. Reading the clone is half, and
 the rest is the work of the file system for sixteen new files.
 
+**Entries of earlier workers.** The version of the worker is a hash of its sources, so any change of it would begin with an
+empty store. Most changes have nothing to do with what is accepted. So the driver has a list of earlier versions whose
+entries also count, together with the one version of the worker for which that was decided (`EarlierWorkers::decided`). With
+any other worker, the list has no effect, so nobody has to remember to clear it. The versions of Lean and of the compiled files are
+in the key separately, and have to be the same always.
+
+An entry of the current version is taken first. Each entry says which version has checked it, and so do the notes of the
+worktree that takes it and the build's log (`checkedBy`). It never becomes an entry of the current version, and neither do files that a
+folder had finished before.
+
+What was decided so far, after reading the changes of the worker:
+
+- `45990d5c0255f9a3` accepts `88f43031f728c62b` (commit 09a8be6). The changes are: a worker can forget states and give memory back,
+  checks that aren't kept empty their caches, and files are closed after the search for axioms. Elaboration, replays, the kernel's
+  checks, recordings, fingerprints, and the writing of compiled files are the same.
+
 **What isn't shared:**
 
 - Files that read others with `include_str`, also through a macro of another module, and files whose text could hide a
@@ -819,7 +835,7 @@ more to do than it has cores. One thread for the entries, and a search for axiom
 axioms that are known from another worktree: 64 to 68 s, of which 11 to 17 s are for reading the project. The first such
 worktree still looks for axioms, and took 76 s. The processor time stayed the same, 51 to 55 s, and most of it is the system's.
 
-**Not done yet:** Files that were finished before the store existed, or before a new version of the worker, get no entry, because
+**Not done yet:** Files that a folder had finished before the store existed get no entry, because
 only a build that has checked a file adds one. So another worktree checks them again.
 Two worktrees that check the same file at the same time both do it, and the first one's entry stays.
 A landing could take the recordings of an entry, and nothing else. Then every statement still comes from today's source, and the
