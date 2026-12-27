@@ -117,6 +117,10 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
     | "prepare", some worker => run do prepare worker request
     | "more", some worker => run do more worker (← IO.ofExcept (fromJson? request))
     | "rest", some worker => run do return (← worker.rest, json% {})
+    | "limits", some worker =>
+      -- Nobody waits for an answer.
+      return some (← worker.limit (← IO.ofExcept (request.getObjValAs? Nat "keptStates"))
+        (← IO.ofExcept (request.getObjValAs? Nat "openFiles")))
     | "return memory", some worker => run do
       returnMemory
       return (worker, json% {})

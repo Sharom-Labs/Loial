@@ -105,9 +105,11 @@ public structure Worker where
   public kept : Array KeptState := #[]
   /-- Files that were checked while someone edits them, from the oldest to the one used last. -/
   public opened : Array OpenFile := #[]
-
-/-- Each kept state has tables of its own, with 30 to 150 MB for our library. The shared states are kept in addition. -/
-public def keptStatesLimit : Nat := 4
+  /-- How many states of earlier files are kept, in addition to the shared ones. Each has tables of its own, with 30 to 150 MB
+  for our library. The driver knows how much memory there is, and changes these numbers. -/
+  public keptStates : Nat := 4
+  /-- Each open file holds the states of all of its commands. -/
+  public openFiles : Nat := 4
 
 /-- The snapshot that Lean would have after the header, with the commands running. -/
 private def startCommands (inputCtx : Parser.InputContext) (header : HeaderSyntax)
@@ -190,7 +192,7 @@ public def Worker.keep (worker : Worker) (state : KeptState) (report : StateRepo
     worker
   else
     let kept := worker.kept.push state
-    { worker with kept := kept.extract (kept.size - keptStatesLimit) }
+    { worker with kept := kept.extract (kept.size - worker.keptStates) }
 
 /-- Waits for all commands. -/
 private def collectMessages (snapshots : Language.SnapshotTree) : IO (Array Message) := do

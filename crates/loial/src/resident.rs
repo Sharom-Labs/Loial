@@ -8,10 +8,12 @@ use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
 use crate::jobs::all_cores;
+use crate::memory::{Pressure, own_bytes, pressure, set_spare};
 use crate::pool::Pool;
-use crate::project::Cache;
+use crate::project::{Cache, stamp};
 use crate::service::{Asker, CheckRequest, Service};
-use crate::settings::{DEFAULT_REST_SECONDS, SERVER_VARIABLE, Settings, project_root};
+use crate::settings::{DEFAULT_IDLE_MINUTES, DEFAULT_REST_SECONDS, SERVER_VARIABLE, Settings, project_root};
+use crate::share::Share;
 use crate::store::StoreMode;
 use crate::summary::{summary_to_json, summary_to_text};
 use serde_json::{Value, json};
@@ -28,7 +30,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const IDLE_LIMIT: Duration = Duration::from_secs(600);
+/// After this time without a request, a worker for checks ends, and what is known about a project is forgotten. In 33 hours of
+/// checks in several worktrees, there were two longer pauses.
+const WORKER_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// While the system is short of memory, whoever is in the middle of editing should still have the open file.
+const EDIT_PAUSE: Duration = Duration::from_secs(30);
 const START_LIMIT: Duration = Duration::from_secs(10);
 const LOOK_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the process looks whether something isn't needed anymore.
@@ -357,6 +363,17 @@ impl Project {
         }
     }
 
+    /// Gives memory of an idle worker for builds back.
+    fn free(&self, is_end: bool) {
+        if is_end {
+            if let Ok(mut kept) = self.kept.try_lock() {
+                kept.stop_worker();
+            }
+        } else if !self.is_resting.swap(true, Ordering::SeqCst) {
+            self.rest();
+        }
+    }
+
     /// For the end. A request that still runs notices that it is to stop.
     fn end(&self) {
         // After a failure, the worker is ended, too.
@@ -422,7 +439,16 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let rest = Duration::from_secs(settings.as_ref().map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
     // Beside a server, the process of a folder is only for `--fresh`.
     let is_extra = root.is_some() && settings.as_ref().is_ok_and(|settings| settings.has_server);
-    let idle_limit = if is_extra { rest } else { IDLE_LIMIT };
+    let idle_limit = settings.as_ref().map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes);
+    let idle_limit = if is_extra { rest } else { Duration::from_secs(60 * idle_limit) };
+    let worker_limit = idle_limit.min(WORKER_IDLE_LIMIT);
+    // Without a server, everybody has their own limit.
+    let account = Mutex::new((settings.as_ref().ok().filter(|_| root.is_none())).and_then(|settings| {
+        let total = settings.memory_megabytes << 20;
+        Some((total, Share::claim(settings.share_folder.as_ref()?, total).ok()?))
+    }));
+    let program = std::env::current_exe().ok();
+    let own_stamp = program.as_ref().map(|program| stamp(program));
     let cores = settings.map_or_else(|_| all_cores(), |settings| settings.cores);
     // One server keeps the account of cores for all, also if there are several versions or environments.
     let keeper = OnceLock::new();
@@ -450,9 +476,18 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                     let (keeper, shared) = (keeper.get_or_init(|| new), &shared);
                     scope.spawn(move || keeper.run(&|| shared.stopping.load(Ordering::SeqCst)));
                 }
-                let (shared, is_caring) = (&shared, &is_caring);
+                // Without a command, nobody else would tell that there is a new version.
+                if program.as_ref().map(|program| stamp(program)) != own_stamp {
+                    shared.leaving.store(true, Ordering::SeqCst);
+                }
+                let (shared, is_caring, account) = (&shared, &is_caring, &account);
                 scope.spawn(move || {
-                    shared.pool.rest(rest, idle_limit);
+                    shared.pool.rest(rest, worker_limit);
+                    if let Ok(mut account) = account.lock()
+                        && let Some((total, share)) = &mut *account
+                    {
+                        shared.keep_to_memory(*total, share);
+                    }
                     shared.care_for_projects(rest);
                     is_caring.store(false, Ordering::SeqCst);
                 });
@@ -520,12 +555,41 @@ impl Shared {
         self.pool.stop_idle(Some(root));
     }
 
+    /// Gives back what is idle, as long as everything that Loial runs uses too much, or the system is short of memory. First what
+    /// only saves time, then whole workers.
+    fn keep_to_memory(&self, total: u64, share: &mut Share) {
+        let mut missing = || {
+            let own = own_bytes();
+            let used = own + share.used_by_others(own);
+            set_spare(total, used);
+            used > total
+        };
+        if missing() {
+            let projects: Vec<Arc<Project>> = self.projects().values().cloned().collect();
+            for is_end in [false, true] {
+                for project in projects.iter().filter(|project| project.idle_time() > Duration::ZERO) {
+                    if missing() {
+                        project.free(is_end);
+                    }
+                }
+                while missing() && self.pool.free_one(Duration::ZERO, is_end) {}
+            }
+        }
+        let pressure = pressure();
+        if pressure > Pressure::None {
+            while self.pool.free_one(if pressure == Pressure::High { Duration::ZERO } else { EDIT_PAUSE }, false) {}
+        }
+        if pressure == Pressure::High {
+            while self.pool.free_one(EDIT_PAUSE, true) {}
+        }
+    }
+
     /// Lets go of what nobody has used for a while, and of folders that are gone.
     fn care_for_projects(&self, rest: Duration) {
         let projects: Vec<Arc<Project>> = self.projects().values().cloned().collect();
         for project in projects {
             let idle = project.idle_time();
-            if self.only.is_none() && (idle > IDLE_LIMIT || !project.root.is_dir()) {
+            if self.only.is_none() && (idle > WORKER_IDLE_LIMIT || !project.root.is_dir()) {
                 self.drop_project(&project.root);
             } else if idle <= rest {
                 project.is_resting.store(false, Ordering::SeqCst);
@@ -697,14 +761,17 @@ fn build_for(
         }
     };
     let summary = build::build(&build, &mut kept, &build::Asker { say: &say, stop_reason: &stop_reason });
-    // Together, the workers of a project have no more than the settings allow, as long as nothing runs.
-    let limit = build.settings.megabytes * 1_000_000;
-    let own = kept.private_bytes();
-    let others: u64 = shared.pool.usage().iter().map(|usage| usage.private_bytes).sum();
-    if own > limit || own + others > limit && shared.only.is_none() {
-        kept.stop_worker();
-    } else if own + others > limit {
-        shared.pool.stop_idle(None);
+    // Together, the workers of a project have no more than the settings allow, as long as nothing runs. A server has a limit for
+    // everything instead.
+    if shared.only.is_some() {
+        let limit = build.settings.megabytes * 1_000_000;
+        let own = kept.private_bytes();
+        let others: u64 = shared.pool.usage().iter().map(|usage| usage.private_bytes).sum();
+        if own > limit {
+            kept.stop_worker();
+        } else if own + others > limit {
+            shared.pool.stop_idle(None);
+        }
     }
     let summary = summary?;
     let here = Path::new(request["here"].as_str().unwrap_or_default());

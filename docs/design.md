@@ -988,7 +988,10 @@ one after the other, with three edits in a row for each worktree. Medians:
 | 3 | one for both | 1.77 s | 0.99 s | 1.42 GB |
 | 3 | one for each | 1.01 s | 0.99 s | 1.74 GB |
 
-With three files in each, the worker has to open a file again, because it keeps four. At first, each change of worktree cost 0.3 s
+With three files in each, that worker had to open a file again, because it kept only four. Since then, the number of open files and
+of kept states follows the memory (see below). The same comparison with three files in each, later and on a busy machine, where all times
+are longer: 1.85 s for the first edit after a change of worktree and 1.31 GB with one worker, 1.94 s and 1.71 GB with two. With more open
+files but still only four states, it had been 2.49 s against 1.89 s. At first, each change of worktree cost 0.3 s
 more: the worker computed the same facts about thousands of modules of packages again. Now it knows these by content.
 
 **One limit on cores.** `"cores"` in the settings of the machine is the number for everything that Loial runs for the user: checks and
@@ -1035,6 +1038,31 @@ that each build left one core alone, because the thread that counted took itself
 
 Considered instead: files with locks, as for the memory of builds. They would need no server, but everybody would have to count
 everybody's threads, and nobody could make sure that one has stopped before another one starts.
+
+**One limit on memory.** `"memory_megabytes"` in the settings of the machine is the number for builds, workers for checks, idle workers, and
+the server together. By default, it is that of `all_builds_megabytes`, which is half of the machine's memory. Speed comes first: what
+saves time is kept as long as there is room. With a low limit, everything still finishes, only later.
+
+- The server takes part in the account that builds keep in locked files (see "One limit for all builds" below), with its own memory and
+  that of its workers. A build that could check another file if it had more memory says so there. Each second, the server compares.
+- If it is too much, the server gives back, one step at a time, until it fits: the states and open files of idle workers, and then
+  the idle workers. A build, also a paused one, drops the states that no running file needs. Then it checks fewer files at once.
+- **How many files a worker for checks keeps open** follows from what is left, at 250 MB for each file, between 1 and 16. It keeps as
+  many states. One worker has at most a third of the limit, so that the other one and builds have room.
+- **Nothing is refused or waits** because of an estimate. One file always runs, whatever it needs. If it needs more than the limit, the
+  output says so. So the limit isn't a guarantee: it is exceeded by what single files need.
+- **If the system is short of memory**, Loial gives back even below its limit. macOS says so in `kern.memorystatus_vm_pressure_level`, and
+  Linux in `/proc/pressure/memory`. At the first level, idle workers forget their states after 30 s, and builds have three quarters of their
+  limit. At the second, idle workers end after 30 s, and builds go on with one file at a time in most cases.
+
+It costs time when something that was given back is needed again: 2 to 3 s for the states of a worker, and up to 11 s for a new worker.
+`crates/loial/tests/memory.rs` runs builds and checks with a limit of 50 MB, less than any worker needs, and with each of the two levels, which a
+variable stands in for. Real pressure wasn't tested. It isn't measured yet how much slower builds of a large library are with a low limit.
+
+**The server stays for four hours** without any request (`idle_minutes`). After six open files in two worktrees of our library and a
+rest, the server had 0.11 GB and its worker 0.69 GB. So the worker is what costs, and it ends after 30 minutes. In 33 hours of checks in
+seven worktrees, there were 5 pauses of more than 10 minutes, and 2 of more than 30. The server also ends when its program is replaced, which
+it looks for each second, and with `loial stop --all`.
 
 ## Building chosen files
 

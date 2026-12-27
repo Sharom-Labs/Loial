@@ -3,16 +3,16 @@
 //! What a worker keeps is known by its content, or by the worktree that it belongs to. So the next check can come from another
 //! worktree, and the modules of packages, with all states made from them, are in memory once.
 
+use crate::build::SMALL_WORKER;
 use crate::cores::Cores;
+use crate::memory::{limit_for_worker, open_files, pressure};
+use crate::settings::Settings;
 use crate::usage::Usage;
 use crate::worker::Worker;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-
-/// How many files a worker keeps open for the next edit. The worker has the same number.
-const OPEN_FILES: usize = 4;
 
 pub struct Running {
     pub worker: Worker,
@@ -22,6 +22,8 @@ pub struct Running {
     pub packages: HashMap<String, u64>,
     /// Files whose last version it still has: the worktree, the module, and what it saw. The newest is the last.
     open: Vec<(PathBuf, String, String)>,
+    /// How many of them it keeps. The worker has the same number.
+    most_open: usize,
     /// The worktrees that it has served.
     folders: BTreeSet<PathBuf>,
     /// Those that need something that this process can't do anymore, for example another version of an initializer.
@@ -38,6 +40,7 @@ impl Running {
             key,
             packages,
             open: Vec::new(),
+            most_open: 4,
             folders: BTreeSet::new(),
             refused: BTreeSet::new(),
             last_folder: PathBuf::new(),
@@ -68,10 +71,49 @@ impl Running {
 
     pub fn note_open(&mut self, folder: &Path, module: &str, seen: String) {
         self.open.retain(|(root, name, _)| root != folder || name != module);
-        if self.open.len() >= OPEN_FILES {
-            self.open.remove(0);
-        }
         self.open.push((folder.into(), module.into(), seen));
+        self.forget_oldest();
+    }
+
+    fn forget_oldest(&mut self) {
+        self.open.drain(..self.open.len().saturating_sub(self.most_open));
+    }
+
+    /// Lets it keep as many files open as there is memory for. Has to be called while it does nothing.
+    pub fn fit_memory(&mut self, settings: &Settings) -> Result<(), String> {
+        let used = self.worker.usage().private_bytes;
+        let files = open_files(self.open.len(), used, limit_for_worker(settings, used), pressure());
+        if files != self.most_open {
+            self.most_open = files;
+            self.forget_oldest();
+            // Files that are edited in turns mostly have different imports.
+            self.worker.limit_memory(files, files)?;
+        }
+        Ok(())
+    }
+
+    /// For a worker with too much memory after a check. It gives back what the next check misses least. The answer is whether
+    /// it can stay.
+    pub fn shrink(&mut self, settings: &Settings) -> bool {
+        let is_too_large = |worker: &Worker| {
+            let used = worker.usage().private_bytes;
+            used > limit_for_worker(settings, used)
+        };
+        if !is_too_large(&self.worker) {
+            return true;
+        }
+        if self.fit_memory(settings).and_then(|()| self.worker.return_memory()).is_err() {
+            return false;
+        }
+        if !is_too_large(&self.worker) {
+            return true;
+        }
+        self.open.clear();
+        if self.worker.rest().is_err() {
+            return false;
+        }
+        // A new one would soon be as large.
+        !is_too_large(&self.worker) || self.worker.usage().private_bytes <= SMALL_WORKER
     }
 
     fn is_only_for(&self, folder: &Path) -> bool {
@@ -202,38 +244,37 @@ impl Pool {
     /// Lets the workers that nobody has used for `rest` forget what only saves time, and ends those that nobody has used for
     /// `end`. A check that comes meanwhile waits.
     pub fn rest(&self, rest: Duration, end: Duration) {
-        loop {
-            let mut state = self.state();
-            let is_due = |one: &Running| {
-                let idle = one.last_use.elapsed();
-                idle > end || !one.is_resting && idle > rest
-            };
-            let Some(place) = state.idle.iter().position(is_due) else { return };
-            let mut running = state.idle.swap_remove(place);
-            state.lent += 1;
-            drop(state);
-            running.open.clear();
-            running.is_resting = true;
+        while self.free_one(end, true) {}
+        while self.free_one(rest, false) {}
+    }
+
+    /// Gives back memory of the idle worker that nobody has used for longest, if that is at least `idle`: what only saves time, or
+    /// with `is_end` all of it. The answer is whether there was one.
+    pub fn free_one(&self, idle: Duration, is_end: bool) -> bool {
+        let mut state = self.state();
+        let is_candidate = |one: &Running| one.last_use.elapsed() >= idle && (is_end || !one.is_resting);
+        let oldest = (0..state.idle.len()).filter(|&place| is_candidate(&state.idle[place]));
+        let Some(place) = oldest.min_by_key(|&place| state.idle[place].last_use) else { return false };
+        let running = state.idle.swap_remove(place);
+        state.lent += 1;
+        drop(state);
+        let left = if is_end { None } else { Pool::let_rest(running) };
+        let mut state = self.state();
+        state.lent -= 1;
+        state.idle.extend(left);
+        true
+    }
+
+    /// `None` if the worker can't be used anymore.
+    fn let_rest(mut running: Running) -> Option<Running> {
+        running.open.clear();
+        running.is_resting = true;
+        let result = running.worker.rest().and_then(|()| {
             // Some of the memory is free only after a moment.
-            let result = if running.last_use.elapsed() > end {
-                Err("nobody needs it".to_string())
-            } else {
-                running.worker.rest().and_then(|()| {
-                    std::thread::sleep(Duration::from_secs(1));
-                    running.worker.return_memory()
-                })
-            };
-            let left = match result {
-                Ok(()) => Some(running),
-                Err(_) => {
-                    running.worker.stop();
-                    None
-                }
-            };
-            let mut state = self.state();
-            state.lent -= 1;
-            state.idle.extend(left);
-        }
+            std::thread::sleep(Duration::from_secs(1));
+            running.worker.return_memory()
+        });
+        result.is_ok().then_some(running)
     }
 
     /// Ends the idle workers that serve only this worktree, or all idle ones.

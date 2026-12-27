@@ -30,6 +30,10 @@ const DEFAULT_MEGABYTES: u64 = 2000;
 /// A build keeps several files in memory at once.
 const DEFAULT_BUILD_MEGABYTES: u64 = 6000;
 pub const DEFAULT_REST_SECONDS: u64 = 180;
+/// The process of one folder has a worker that serves nobody else.
+pub const DEFAULT_IDLE_MINUTES: u64 = 10;
+/// One server for all folders is small once its workers have ended.
+const DEFAULT_SERVER_IDLE_MINUTES: u64 = 240;
 const DEFAULT_STILL_SECONDS: u64 = 120;
 
 #[derive(Clone, Debug)]
@@ -51,12 +55,16 @@ pub struct Settings {
     pub build_megabytes: u64,
     /// All builds of this user on the machine together share this much, and each has at most `build_megabytes` of it.
     pub all_builds_megabytes: u64,
+    /// With a server, everything that Loial runs for this user together keeps to this number, as far as it can.
+    pub memory_megabytes: u64,
     /// Where builds see each other.
     pub share_folder: Option<PathBuf>,
     /// A worker that uses no processor time for so long during a build is ended, and `lean` checks its files.
     pub still_seconds: u64,
     /// Workers that nobody has asked for so long forget what only saves time.
     pub rest_seconds: u64,
+    /// After so much time without any request, a resident process ends.
+    pub idle_minutes: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
     /// Whether one process serves all worktrees of this user, and not one for each of them.
@@ -103,6 +111,8 @@ impl Settings {
         let only_writes = texts(&machine, "store_only_write")?;
         let is_this = |folder: &String| Path::new(folder).canonicalize().is_ok_and(|folder| folder == root);
         let only_writes = store == StoreMode::On && only_writes.iter().any(is_this);
+        let all_builds_megabytes =
+            number(&machine, "all_builds_megabytes", half_of_memory().unwrap_or(2 * DEFAULT_BUILD_MEGABYTES))?;
         Ok(Settings {
             store: if only_writes { StoreMode::Write } else { store },
             store_folder: (machine["store_folder"].as_str().map(PathBuf::from))
@@ -121,15 +131,18 @@ impl Settings {
                 "build_megabytes",
                 number(&project, "build_megabytes", DEFAULT_BUILD_MEGABYTES)?,
             )?,
-            all_builds_megabytes: number(
-                &machine,
-                "all_builds_megabytes",
-                half_of_memory().unwrap_or(2 * DEFAULT_BUILD_MEGABYTES),
-            )?,
+            all_builds_megabytes,
+            memory_megabytes: number(&machine, "memory_megabytes", all_builds_megabytes)?,
             share_folder: (machine["share_folder"].as_str().map(PathBuf::from))
                 .or_else(|| Some(cache_folder().ok()?.join("builds"))),
             still_seconds: number(&machine, "still_seconds", DEFAULT_STILL_SECONDS)?,
             rest_seconds: number(&machine, "rest_seconds", DEFAULT_REST_SECONDS)?,
+            idle_minutes: number(
+                &machine,
+                "idle_minutes",
+                if has_server { DEFAULT_SERVER_IDLE_MINUTES } else { DEFAULT_IDLE_MINUTES },
+            )?
+            .max(1),
             has_server,
             cores: match machine.get("cores") {
                 None => all_cores().saturating_sub(1).max(1),

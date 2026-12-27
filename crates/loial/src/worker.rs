@@ -5,6 +5,7 @@
 //! prints, and that could look like an answer.
 
 use crate::cores::Cores;
+use crate::memory;
 use crate::places::keep_to_limit;
 use crate::usage::{Usage, usage_of, wait_with_usage};
 use serde_json::{Value, json};
@@ -146,6 +147,7 @@ impl Worker {
             let _ = sender.send(Line::End);
         });
         let input = Arc::new(Mutex::new(input));
+        memory::add_worker(process.id());
         Ok(Worker {
             process,
             input,
@@ -247,6 +249,11 @@ impl Worker {
         self.ask(&json!({"command": "return memory"}), REST_LIMIT).map(|_| ())
     }
 
+    /// From now on, it keeps no more than this for later files. It can be busy, and doesn't answer.
+    pub fn limit_memory(&mut self, kept_states: usize, open_files: usize) -> Result<(), String> {
+        self.send(&json!({"command": "limits", "keptStates": kept_states, "openFiles": open_files}))
+    }
+
     pub fn process_id(&self) -> u32 {
         self.process.id()
     }
@@ -260,6 +267,7 @@ impl Worker {
     pub fn stop(mut self) -> Usage {
         self.has_ended.store(true, Ordering::Release);
         self.leave_cores();
+        memory::remove_worker(self.process.id());
         let _ = self.process.kill();
         let usage = wait_with_usage(&mut self.process);
         self.is_collected = usage.is_ok();
@@ -273,6 +281,7 @@ impl Drop for Worker {
         self.leave_cores();
         // Once the process is collected, its number can belong to another process.
         if !self.is_collected {
+            memory::remove_worker(self.process.id());
             let _ = self.process.kill();
             let _ = self.process.wait();
         }

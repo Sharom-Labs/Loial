@@ -4,71 +4,20 @@
 
 mod common;
 
-use common::{worker_folder, worker_path};
+use common::server::{Folder, pgrep, servers};
+use common::worker_path;
 use loial::usage::{busy_threads, usage_of};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
-
-/// Proofs in pieces that keep a core busy for a while, and that Lean can check side by side.
-fn slow_file(seed: usize) -> String {
-    let mut text = String::from("module\nset_option maxRecDepth 100000\nset_option maxHeartbeats 0\n");
-    for number in 0..6 {
-        let parts: Vec<String> = (0..6)
-            .map(|piece| 800 + seed + 10 * number + piece)
-            .map(|size| format!("(List.range {size}).length = {size}"))
-            .collect();
-        text.push_str(&format!("theorem t{number} : {} := by\n  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩\n", parts.join(" ∧ ")));
-        text.push_str(&"  · decide\n".repeat(parts.len()));
-    }
-    text
-}
-
-struct Folder(PathBuf);
-
-impl Folder {
-    fn add(&self, name: &str, files: usize) -> PathBuf {
-        let root = self.0.join(name);
-        std::fs::create_dir_all(root.join("P")).unwrap();
-        std::fs::copy(worker_folder().join("lean-toolchain"), root.join("lean-toolchain")).unwrap();
-        let library = "name = \"p\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
-        std::fs::write(root.join("lakefile.toml"), library).unwrap();
-        for number in 0..files {
-            std::fs::write(root.join(format!("P/F{number}.lean")), slow_file(number)).unwrap();
-        }
-        root
-    }
-
-    fn loial(&self, root: &Path, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-        command.args(arguments).current_dir(root).env("TMPDIR", &self.0);
-        command.env("LOIAL_SETTINGS", self.0.join("settings.json")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-        command
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = self.loial(&self.0, &["stop", "--all"]).status();
-        if !std::thread::panicking() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
-fn pgrep(arguments: &[&str]) -> Vec<u32> {
-    let output = Command::new("pgrep").args(arguments).output().unwrap();
-    String::from_utf8(output.stdout).unwrap().lines().filter_map(|id| id.parse().ok()).collect()
-}
 
 /// Everything that works for these commands: they, the server, and their workers.
 fn processes(commands: &[u32]) -> Vec<u32> {
     let mut all = commands.to_vec();
-    all.extend(pgrep(&["-f", &format!("^{} serve$", env!("CARGO_BIN_EXE_loial"))]));
+    all.extend(servers(env!("CARGO_BIN_EXE_loial")));
     let parents: Vec<String> = all.iter().map(u32::to_string).collect();
     all.extend(pgrep(&["-P", &parents.join(",")]));
     // The server is also a child of the command that has started it.
@@ -203,9 +152,7 @@ impl Seen {
 
 /// Starts builds side by side, and a check when they are busy.
 fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
-    let folder = Path::new("/tmp").join(format!("loial-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let folder = Folder(folder.canonicalize().unwrap());
+    let folder = Folder::new(name);
     let settings = json!({
         "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on",
         "cores": cores,
@@ -335,15 +282,13 @@ fn four_builds_take_turns_on_two_cores() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_build_outlives_the_server() {
-    let folder = Path::new("/tmp").join(format!("loial-alone-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let folder = Folder(folder.canonicalize().unwrap());
+    let folder = Folder::new("alone");
     let settings = json!({
         "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 2,
     });
     std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
     let root = folder.add("one", 3);
-    let server = || pgrep(&["-f", &format!("^{} serve$", env!("CARGO_BIN_EXE_loial"))]);
+    let server = || servers(env!("CARGO_BIN_EXE_loial"));
     let mut build = folder.loial(&root, &["build", "-j", "2"]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(5));
     assert!(build.try_wait().unwrap().is_none(), "the build has ended too early");
@@ -367,15 +312,15 @@ fn a_build_outlives_the_server() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_new_version_replaces_the_server() {
-    let folder = Path::new("/tmp").join(format!("loial-newer-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let folder = Folder(folder.canonicalize().unwrap());
-    let settings = json!({"worker": worker_path(), "store": "off", "server": "on", "cores": 2});
+    let folder = Folder::new("newer");
+    let settings = json!({
+        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 2,
+    });
     std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
     let root = folder.add("one", 1);
     let other = folder.0.join("loial");
     std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
-    let servers = |program: &str| pgrep(&["-f", &format!("^{program} serve$")]).len();
+    let servers = |program: &str| servers(program).len();
     let (old, new) = (env!("CARGO_BIN_EXE_loial"), other.to_str().unwrap());
     assert!(folder.loial(&root, &["check", "P/F0.lean"]).status().unwrap().success());
     assert_eq!((servers(old), servers(new)), (1, 0));

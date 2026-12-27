@@ -1,138 +1,139 @@
-//! What workers do when they are idle, or when there isn't enough memory for everybody.
-//!
-//! This needs a built worker, and `lean` and `lake` on the path: `cargo test --test memory -- --ignored`.
+//! Whether everything that Loial runs together gives memory back, and still finishes its work with very little.
 
 mod common;
 
-use common::worktrees::{FILES, Worktree, Worktrees, read};
-use serde_json::json;
-use std::process::{Command, Stdio};
+use common::server::{Folder, pgrep, servers};
+use common::worker_path;
+use loial::usage::usage_of;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn children(process: &str) -> Vec<String> {
-    let output = Command::new("pgrep").args(["-P", process]).output().unwrap();
-    String::from_utf8(output.stdout).unwrap().lines().map(String::from).collect()
+const PROGRAM: &str = env!("CARGO_BIN_EXE_loial");
+
+fn new(name: &str, more: Value) -> Folder {
+    let folder = Folder::new(name);
+    let mut settings = json!({
+        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 3,
+    });
+    settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    folder
 }
 
-/// The process that stays for a worktree.
-fn resident(worktree: &Worktree) -> String {
-    let output = Command::new("ps").args(["-axo", "pid=,command="]).output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
-    let end = format!("serve {}", worktree.folder.display());
-    let line = text.lines().find(|line| line.trim_end().ends_with(&end)).unwrap();
-    line.split_whitespace().next().unwrap().into()
+/// The workers of the only server.
+fn workers() -> Vec<u32> {
+    let [server] = servers(PROGRAM)[..] else { panic!("not one server: {:?}", servers(PROGRAM)) };
+    pgrep(&["-P", &server.to_string()])
 }
 
-fn check(worktree: &Worktree, file: &str) -> (i32, String) {
-    let output = worktree.command(env!("CARGO_BIN_EXE_loial")).args(["check", file]).output().unwrap();
-    let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
-    eprintln!("{text}");
-    (output.status.code().unwrap(), text)
-}
-
-/// Workers forget only what saves time. So the same processes go on, and all results are what they would have been.
-#[test]
-#[ignore = "needs Lean and a built worker"]
-fn rested_workers_give_the_same_results() {
-    let worktrees = Worktrees::new("rest");
-    let project = worktrees.add("project", json!({"store": "off", "rest_seconds": 1}));
-    let rest = || std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(project.build(&[]), (0, 4, 0));
-    let file = "Small/Middle.lean";
-    let text = FILES[1].1;
-    project.write_module("Middle", &format!("{text}\ntheorem more : three + 1 = 4 := by simp [three]\n"));
-    assert_eq!(check(&project, file).0, 0);
-    assert_eq!(project.build(&[file]), (0, 1, 0));
-    let resident = resident(&project);
-    let before = children(&resident);
-    assert_eq!(before.len(), 2);
-    rest();
-    // A wrong proof beside proofs that were right before, and then a wrong use of a definition that has changed.
-    project.write_module("Middle", &format!("{text}\ntheorem more : three + 1 = 5 := by simp [three]\n"));
-    assert_eq!(check(&project, file).0, 1);
-    assert_eq!(project.build(&[file]).0, 1);
-    rest();
-    project.write_module("Base", &FILES[0].1.replace(":= 3", ":= 4"));
-    assert_eq!(check(&project, file).0, 1);
-    assert_eq!(project.build(&[file]).0, 1);
-    rest();
-    // Only the worker has this version of `Base` for checks.
-    let uses_new = "\ntheorem four : three = 4 := by simp [three]\n";
-    project.write_module("Leaf", &format!("import Small.Base\n{uses_new}"));
-    assert_eq!(check(&project, "Small/Leaf.lean").0, 0);
-    project.write_module("Leaf", FILES[2].1);
-    let good = "\ntheorem more : three + 1 = 4 := by simp [three]\n\ntheorem last : three = 3 := three_eq\n";
-    project.write_module("Base", FILES[0].1);
-    project.write_module("Middle", &format!("{text}{good}"));
-    assert_eq!(check(&project, file).0, 0);
-    rest();
-    assert_eq!(check(&project, file).0, 0);
-    assert_eq!(project.build(&[]).0, 0);
-    assert_eq!(children(&resident), before);
-    project.assert_finished();
-    let public = project.compiled("Middle.olean");
-    assert_eq!(project.build(&["--fresh", file]).0, 0);
-    assert!(project.compiled("Middle.olean") == public);
-}
-
-/// With nearly no memory, a build still ends, and makes the same.
-#[test]
-#[ignore = "needs Lean and a built worker"]
-fn a_build_without_a_share_checks_one_file_at_once() {
-    let worktrees = Worktrees::new("little");
-    let add = |name: &str, settings| {
-        let project = worktrees.add(name, settings);
-        for number in 0..12 {
-            let text = format!(
-                "import Small.Base\n\ntheorem t{number} : three + {number} = {number} + 3 := by simp [three, Nat.add_comm]\n"
-            );
-            project.write_module(&format!("Other{number}"), &text);
-        }
-        project
-    };
-    let usual = add("usual", json!({"store": "off"}));
-    assert_eq!(usual.build(&[]), (0, 16, 0));
-    let little = add("little", json!({"store": "off", "all_builds_megabytes": 1}));
-    let output = little.build_command(&[]).output().unwrap();
-    let (counts, text) = read(&output);
-    assert_eq!(counts, (0, 16, 0));
-    assert!(text.contains("fewer files at once"));
-    for file in ["Middle.olean", "Leaf.olean", "Other7.olean", "Other11.olean"] {
-        assert!(usual.compiled(file) == little.compiled(file), "{file}");
-    }
-}
-
-/// The part of a build that was killed is there for others at once.
-#[test]
-#[ignore = "needs Lean and a built worker"]
-fn a_killed_build_leaves_nothing_behind() {
-    let worktrees = Worktrees::new("killed");
-    let slow = "import Lean\n\nrun_cmd IO.sleep 60000\n";
-    let first = worktrees.add("first", json!({"store": "off"}));
-    first.write_module("Slow", slow);
-    let mut build = first.build_command(&["Small/Slow.lean"]);
-    let mut build = build.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let shares = || std::fs::read_dir(worktrees.shares()).into_iter().flatten().count();
+fn wait_for(what: &str, seconds: u64, condition: impl Fn() -> bool) {
     let start = Instant::now();
-    while shares() == 0 {
-        assert!(start.elapsed() < Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(50));
+    while !condition() {
+        assert!(start.elapsed() < Duration::from_secs(seconds), "{what}");
+        std::thread::sleep(Duration::from_millis(100));
     }
-    let process = resident(&first);
-    // Until the worker runs, so that it could have inherited something.
-    while children(&process).is_empty() {
-        std::thread::sleep(Duration::from_millis(50));
+}
+
+/// Runs a command to its end, and returns its exit code and what it has written.
+fn run(folder: &Folder, root: &Path, arguments: &[&str]) -> (i32, String) {
+    let output = |name: &str| std::fs::File::create(folder.0.join(name)).unwrap();
+    let mut command: Command = folder.loial(root, arguments);
+    let code = command.stdout(output("out")).stderr(output("err")).status().unwrap().code().unwrap();
+    let read = |name: &str| std::fs::read_to_string(folder.0.join(name)).unwrap();
+    (code, read("out") + &read("err"))
+}
+
+/// No limit can be too small for a job: it says so, and goes on.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn everything_finishes_with_far_too_little_memory() {
+    let folder = new("little", json!({"memory_megabytes": 50}));
+    let root = folder.add("one", 4);
+    let (code, output) = run(&folder, &root, &["build", "-j", "3"]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("a single file needs more memory than the limit"), "{output}");
+    let file = root.join("P/F1.lean");
+    let text = std::fs::read_to_string(&file).unwrap();
+    for (addition, expected) in
+        [("theorem new : 1 + 1 = 2 := by simp\n", 0), ("theorem new : 1 + 1 = 3 := by simp\n", 1), ("", 0)]
+    {
+        std::fs::write(&file, format!("{text}{addition}")).unwrap();
+        let (code, output) = run(&folder, &root, &["check", "P/F1.lean"]);
+        assert_eq!(code, expected, "{output}");
     }
-    let worker = children(&process).remove(0);
-    let second = worktrees.add("second", json!({"store": "off", "all_builds_megabytes": 1000}));
-    let limited = second.build_command(&["Small/Base.lean", "Small/Old.lean"]).output().unwrap();
-    assert_eq!(read(&limited).0, (0, 3, 0));
-    assert_eq!(shares(), 1);
-    // The worker may live on for a moment, and it doesn't hold the part either.
-    assert!(Command::new("kill").args(["-STOP", &worker]).status().unwrap().success());
-    assert!(Command::new("kill").args(["-9", &process]).status().unwrap().success());
-    build.wait().unwrap();
-    assert_eq!(second.build(&["Small/Leaf.lean"]).0, 0);
-    assert_eq!(shares(), 0);
-    let _ = Command::new("kill").args(["-9", &worker]).status();
+    let (code, output) = run(&folder, &root, &["build", "P/F1.lean", "P/F2.lean"]);
+    assert_eq!(code, 0, "{output}");
+    // Nothing runs, and nothing idle fits the limit.
+    wait_for("the idle workers are still there", 20, || workers().is_empty());
+}
+
+/// What is idle gives way when a build needs the memory, and not before.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn idle_workers_give_way_to_a_build() {
+    let folder = new("idle", json!({"memory_megabytes": 2000}));
+    let (one, two) = (folder.add("one", 1), folder.add("two", 1));
+    assert_eq!(run(&folder, &one, &["check", "P/F0.lean"]).0, 0);
+    std::thread::sleep(Duration::from_secs(5));
+    let [worker] = workers()[..] else { panic!("{:?}", workers()) };
+    // Another build says that it uses nearly everything, as a process of its own does.
+    let mut share = loial::share::Share::claim(&folder.0.join("builds"), 2000 << 20).unwrap();
+    share.limit(1990 << 20);
+    wait_for("the idle worker is still there", 20, || workers().is_empty());
+    wait_for("the ended worker is never collected", 5, || usage_of(worker).is_err());
+    // A check works nevertheless.
+    assert_eq!(run(&folder, &two, &["check", "P/F0.lean"]).0, 0);
+    drop(share);
+    assert_eq!(run(&folder, &one, &["check", "P/F0.lean"]).0, 0);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(workers().len(), 1);
+}
+
+/// Two builds and checks under pressure still give the right answers.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn work_goes_on_while_the_system_is_short_of_memory() {
+    for level in ["some", "high"] {
+        let folder = new(level, json!({}));
+        let (one, two) = (folder.add("one", 4), folder.add("two", 1));
+        let mut build = folder.loial(&one, &["build"]).env("LOIAL_TEST_PRESSURE", level).spawn().unwrap();
+        let check = folder.loial(&two, &["check", "P/F0.lean"]).env("LOIAL_TEST_PRESSURE", level).status().unwrap();
+        assert!(check.success(), "{level}");
+        assert!(build.wait().unwrap().success(), "{level}");
+        if level == "high" {
+            wait_for("the idle worker is still there", 60, || workers().is_empty());
+        }
+    }
+}
+
+/// Without any command, a server ends when its program is replaced, and when nobody has asked for the time in the settings.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_server_ends_by_itself() {
+    let folder = new("end", json!({"idle_minutes": 1}));
+    let root = folder.add("one", 1);
+    let program = folder.0.join("loial");
+    let start = |text: &str| {
+        // A new file, as an installation makes it.
+        let new = folder.0.join("new");
+        std::fs::copy(PROGRAM, &new).unwrap();
+        std::fs::rename(&new, &program).unwrap();
+        let mut command = Command::new(&program);
+        command.args(["check", "P/F0.lean"]).current_dir(&root).env("TMPDIR", &folder.0);
+        command.env("LOIAL_SETTINGS", folder.0.join("settings.json")).env_remove("LOIAL_SERVER");
+        assert!(command.output().unwrap().status.success(), "{text}");
+        assert_eq!(servers(program.to_str().unwrap()).len(), 1, "{text}");
+    };
+    start("first");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(servers(program.to_str().unwrap()).len(), 1, "it has ended too early");
+    std::fs::copy(PROGRAM, folder.0.join("new")).unwrap();
+    std::fs::rename(folder.0.join("new"), &program).unwrap();
+    wait_for("the old program still runs", 10, || servers(program.to_str().unwrap()).is_empty());
+    start("second");
+    let since = Instant::now();
+    wait_for("it is still there after its idle time", 90, || servers(program.to_str().unwrap()).is_empty());
+    assert!(since.elapsed() > Duration::from_secs(55), "{:?}", since.elapsed());
 }

@@ -169,11 +169,16 @@ default:
 ```json
 {
   "server": "on",
-  "cores": 7
+  "cores": 7,
+  "memory_megabytes": 12000,
+  "idle_minutes": 240
 }
 ```
 
-Without `"cores"`, it is one core less than the machine has. `LOIAL_SERVER=on` and `LOIAL_SERVER=off` count more than the settings.
+Without `"cores"`, it is one core less than the machine has. If there are more commands than cores, full builds take turns and say when
+they pause. `memory_megabytes` is for everything together, and half of the machine's memory by default. With less, Loial keeps less for
+later and checks fewer files at once, but it always finishes: a single file that needs more still runs, and the output says so. The
+server ends after `idle_minutes` without a command, and its workers after 30 minutes. `LOIAL_SERVER=on` and `LOIAL_SERVER=off` count more than the settings.
 `loial stop` ends what runs for one worktree, and `loial stop --all` ends the process for all of them. `loial check --fresh` always
 has a process of its own.
 

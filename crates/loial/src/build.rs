@@ -10,6 +10,7 @@ use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_
 use crate::header::Import;
 use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
 use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
+use crate::memory::{self, Pressure};
 use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::places::Processes;
@@ -42,9 +43,11 @@ const MEMORY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What a file needs besides what the worker has already. This is a guess, for the time until it shows.
 const ROOM_FOR_A_FILE: u64 = 300 << 20;
+/// How many states of earlier files a worker keeps, as long as there is memory for them.
+const KEPT_STATES: usize = 4;
 
 /// A new worker has about half of this.
-const SMALL_WORKER: u64 = 1200 << 20;
+pub const SMALL_WORKER: u64 = 1200 << 20;
 
 /// A guess for a `lean` process.
 const MEMORY_OF_LEAN: u64 = 1500 << 20;
@@ -303,6 +306,7 @@ struct Build<'request> {
     share: Option<Share>,
     /// Whether the user knows that other builds take some of the memory.
     has_told_limit: bool,
+    has_told_excess: bool,
     has_told_pause: bool,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
@@ -366,6 +370,8 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
     let result = build_in_rounds(request, kept, asker);
     if let Some(kept) = &mut kept.worker {
         kept.worker.limit_threads(1);
+        // From now on, it is idle, and the server counts it.
+        memory::set_in_build(kept.worker.process_id(), false);
     }
     kept.cores = None;
     result
@@ -469,6 +475,7 @@ fn build_with(
         store: open_store(request),
         share: None,
         has_told_limit: false,
+        has_told_excess: false,
         has_told_pause: cores.is_paused(),
         ready: Vec::new(),
         refused: HashSet::new(),
@@ -1230,6 +1237,9 @@ impl Build<'_> {
         // A kept worker has its states, and isn't prepared again.
         let mut turn = is_prepared.then_some((0, 0));
         let mut told = 0;
+        memory::set_in_build(kept.worker.process_id(), true);
+        // How many states it keeps for later files.
+        let mut states = 0;
         let mut signs = Signs { used: kept.worker.usage().processor_time, last: Instant::now() };
         let result = loop {
             if running.is_empty() && !is_full && answers > 0 {
@@ -1248,6 +1258,9 @@ impl Build<'_> {
                 if let Err(problem) = self.prepare(worker, &kind, turn) {
                     break Err(problem);
                 }
+            }
+            if let Err(problem) = self.fit_memory(worker, &mut states, running.len()) {
+                break Err(problem);
             }
             let mut broken = None;
             // Whether a file isn't started only because of memory. Another build can end at any time, and then there is more.
@@ -1276,7 +1289,11 @@ impl Build<'_> {
             }
             let answer = match broken {
                 Some(problem) => Err(problem),
-                None => self.receive(worker, &mut signs, is_held_back.then_some(MEMORY_INTERVAL)),
+                None => self.receive(
+                    worker,
+                    &mut signs,
+                    Some(if is_held_back { MEMORY_INTERVAL } else { 5 * MEMORY_INTERVAL }),
+                ),
             };
             let answer = match answer {
                 Ok(None) => continue,
@@ -1362,14 +1379,41 @@ impl Build<'_> {
         if self.share.is_none()
             && let Some(folder) = &settings.share_folder
         {
-            self.share = Share::claim(folder, settings.all_builds_megabytes << 20).ok();
+            let megabytes = if settings.has_server { settings.memory_megabytes } else { settings.all_builds_megabytes };
+            self.share = Share::claim(folder, megabytes << 20).ok();
         }
+    }
+
+    /// With too much memory, the worker drops the states that no running file needs, also during a pause. One file goes on in any
+    /// case.
+    fn fit_memory(&mut self, worker: &mut Worker, states: &mut usize, running: usize) -> Result<(), String> {
+        let used = worker.usage().private_bytes;
+        let limit = self.memory_limit(used);
+        let is_too_much = used > limit;
+        let next = if is_too_much { 1 } else { KEPT_STATES };
+        if *states != next && (is_too_much || used + 2 * ROOM_FOR_A_FILE < limit) {
+            *states = next;
+            worker.limit_memory(next, 1)?;
+        }
+        if is_too_much && running == 1 && !std::mem::replace(&mut self.has_told_excess, true) {
+            (self.say)(&format!(
+                "a single file needs more memory than the limit: {} MB of {} MB. It goes on alone",
+                used >> 20,
+                limit >> 20
+            ));
+        }
+        Ok(())
     }
 
     /// How much private memory this build may have at the moment.
     fn memory_limit(&mut self, used: u64) -> u64 {
         let own = self.request.settings.build_megabytes << 20;
         let limit = self.share.as_mut().map_or(own, |share| share.limit(used).min(own));
+        let limit = match memory::pressure() {
+            Pressure::None => limit,
+            Pressure::Some => limit / 4 * 3,
+            Pressure::High => limit.min(SMALL_WORKER),
+        };
         if limit < own && used + ROOM_FOR_A_FILE > limit && !std::mem::replace(&mut self.has_told_limit, true) {
             let megabytes = limit >> 20;
             (self.say)(&format!("{megabytes} MB of memory are left for this build, so it checks fewer files at once"));
@@ -1379,13 +1423,22 @@ impl Build<'_> {
 
     /// Whether another file can be checked beside those that are running. One file can always be checked.
     fn has_room_beside(&mut self, worker: &Worker, running: &[Running]) -> bool {
+        if let Some(share) = &mut self.share {
+            share.wanted = 0;
+        }
         if running.is_empty() {
             return true;
         }
         // What the latest ones need doesn't show yet.
         let new = running.iter().filter(|check| check.sent.elapsed() < Duration::from_secs(3)).count() as u64;
         let used = worker.usage().private_bytes;
-        used + (new + 1) * ROOM_FOR_A_FILE <= self.memory_limit(used)
+        let has_room = used + (new + 1) * ROOM_FOR_A_FILE <= self.memory_limit(used);
+        if let Some(share) = &mut self.share
+            && !has_room
+        {
+            share.wanted = ROOM_FOR_A_FILE;
+        }
+        has_room
     }
 
     /// For a worker without files: if it has too much memory, it forgets what only saves time. Returns whether it can go on.

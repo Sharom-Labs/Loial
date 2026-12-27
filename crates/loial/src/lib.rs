@@ -12,6 +12,7 @@ pub mod interface;
 pub mod jobs;
 pub mod lake;
 pub mod limits;
+pub mod memory;
 pub mod module_graph;
 pub mod notes;
 pub mod places;

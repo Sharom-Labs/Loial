@@ -10,6 +10,7 @@ use crate::experiment::recording_to_json;
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
+use crate::memory::limit_for_worker;
 use crate::module_graph::relative_module_path;
 use crate::notes::read_notes;
 use crate::plan::{Plan, Plans, in_parallel_on};
@@ -399,11 +400,16 @@ impl Service {
             self.write_log(file, &report);
             reports.push(report);
         }
-        let used = self.running.as_ref().map_or(0, |running| running.worker.usage().private_bytes / 1_000_000);
-        if used > request.settings.megabytes {
-            // The states of a worker stay in its memory until it ends.
-            self.stop_worker();
-            asker.say(&format!("the worker had {used} MB, so the next check starts a new one"));
+        if let Some(running) = &mut self.running {
+            let used = running.worker.usage().private_bytes;
+            let limit = limit_for_worker(&request.settings, used);
+            if used > limit {
+                asker.say(&format!("the worker had {} MB, and its limit is {} MB", used >> 20, limit >> 20));
+                if !running.shrink(&request.settings) {
+                    self.stop_worker();
+                    asker.say("the next check starts a new one");
+                }
+            }
         }
         self.end_turn();
         Ok(reports)
@@ -831,6 +837,9 @@ impl Service {
         });
         self.laps.end("texts");
         self.start_worker(check, module)?;
+        if let Some(running) = &mut self.running {
+            running.fit_memory(&check.request.settings)?;
+        }
         self.laps.end("worker");
         // What decides whether the worker can go on from its last version of the file.
         let seen =

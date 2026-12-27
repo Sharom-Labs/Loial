@@ -226,9 +226,6 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
     "declarations": $(nowFacts.declarations.size), "added": $(added), "changed": $(changed), "removed": $(removed),
     "axioms": $(axioms) }
 
-/-- Files kept open for the next edit. Each one holds the states of all of its commands. -/
-private def openFilesLimit : Nat := 4
-
 /-- Empties the caches of a check that isn't kept anymore, except for those that one of the others also uses. -/
 private def OpenFile.release (file : OpenFile) (others : Array OpenFile) : BaseIO Unit :=
   releaseUnusedCaches (lastEnvironment file.commands) (others.map (lastEnvironment ·.commands))
@@ -281,6 +278,17 @@ public def Worker.rest (worker : Worker) : BaseIO Worker := do
   earlierVersions.set #[]
   renewCaches #[]
   return { worker with kept := #[], opened := #[] }
+
+/--
+Keeps no more than this from now on. The next check only takes longer. Files of a build can be running: they hold the
+states that they need themselves.
+-/
+public def Worker.limit (worker : Worker) (keptStates openFiles : Nat) : BaseIO Worker := do
+  let opened := worker.opened.extract (worker.opened.size - openFiles)
+  for file in worker.opened.extract 0 (worker.opened.size - openFiles) do
+    file.release opened
+  let kept := worker.kept.extract (worker.kept.size - keptStates)
+  return { worker with keptStates, openFiles, opened, kept }
 
 /--
 Turns to another worktree. The working directory belongs to the process, so a worker serves one worktree at a time. States and
@@ -398,7 +406,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     goodProofs := if finished.errors == 0 then none else good <|> last.bind fun last =>
       if last.hasErrors then none else some last.proofs }
   let opened := (worker.opened.filter (!isThis ·)).push file
-  let opened := opened.extract (opened.size - openFilesLimit)
+  let opened := opened.extract (opened.size - worker.openFiles)
   for old in worker.opened do
     unless opened.any (fun kept => kept.folder == old.folder && kept.name == old.name) && !isThis old do
       old.release opened

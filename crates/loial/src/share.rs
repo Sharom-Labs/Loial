@@ -24,6 +24,8 @@ pub struct Share {
     /// For all builds together, in bytes.
     total: u64,
     written: u64,
+    /// What it needs for one more file. The others see it, so whoever has something idle gives that back.
+    pub wanted: u64,
 }
 
 impl Share {
@@ -37,12 +39,13 @@ impl Share {
         file.try_lock().map_err(|problem| format!("{}: {problem}", new.display()))?;
         let path = folder.join(name);
         at(std::fs::rename(&new, &path), &path)?;
-        let mut share = Share { folder: folder.into(), path, file, total, written: u64::MAX };
+        let mut share = Share { folder: folder.into(), path, file, total, written: u64::MAX, wanted: 0 };
         share.write(0);
         Ok(share)
     }
 
     fn write(&mut self, used: u64) {
+        let used = used + self.wanted;
         if std::mem::replace(&mut self.written, used) != used {
             let _ = self.file.write_all_at(format!("{used:0DIGITS$}").as_bytes(), 0);
         }
@@ -54,6 +57,12 @@ impl Share {
         let others = self.others();
         let equal = self.total / (others.len() as u64 + 1);
         equal.max(self.total.saturating_sub(others.iter().sum()))
+    }
+
+    /// What all others use or need, for someone whose own memory is mostly idle.
+    pub fn used_by_others(&mut self, used: u64) -> u64 {
+        self.write(used);
+        self.others().iter().sum()
     }
 
     /// What each of the other builds uses. Files of builds that have ended are removed.
