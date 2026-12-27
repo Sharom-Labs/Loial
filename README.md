@@ -162,6 +162,21 @@ only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In
 In a folder of `store_only_write`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `store_megabytes`, the
 files that weren't used for longest are removed. The store can be deleted at any time.
 
+One process can serve all worktrees. Then they share the workers for `loial check`, so that Mathlib's states and those of the
+project's unchanged files are in memory once, and everything that Loial runs keeps to one number of cores. This is new, and off by
+default:
+
+```json
+{
+  "server": "on",
+  "cores": 7
+}
+```
+
+Without `"cores"`, it is one core less than the machine has. `LOIAL_SERVER=on` and `LOIAL_SERVER=off` count more than the settings.
+`loial stop` ends what runs for one worktree, and `loial stop --all` ends the process for all of them. `loial check --fresh` always
+has a process of its own.
+
 ## Memory
 
 These settings of the machine are all optional, in `~/.config/loial/settings.json`. The numbers are the defaults, but
@@ -190,7 +205,7 @@ are used. Anything but a number from 1 up is an error.
 Each command prints how many cores it has used on average. A test samples the processor time of a worker during a run, and
 fails if it uses more than N + 0.3 cores over any 5 seconds (`crates/loial/tests/busy_threads.rs`). For less than a second,
 it can be more: Loial holds a thread back only where the next proof or part of a proof begins. `loial check` and
-`loial build` have separate limits if they run at the same time.
+`loial build` have separate limits if they run at the same time, unless one process serves all worktrees (see above).
 
 The design, with its open questions, is in [docs/design.md](docs/design.md).
 

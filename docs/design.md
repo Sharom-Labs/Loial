@@ -867,7 +867,8 @@ about the crate replaces the comparison with a clean build.
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.
 
-- **One resident process per project folder**, started by the first request. It ends after ten idle minutes.
+- **One resident process per project folder**, started by the first request. It ends after ten idle minutes. See the next section
+  for one process for all folders.
 - **Initializers.** Lean runs those of a module once in a process. So a worker that has imported a module with initializers
   isn't used for another version of it.
 - **The edited declaration comes first.** Commands before the edit are kept with their results, as in an editor. Its
@@ -941,6 +942,83 @@ driver knows, and then what these import. While Lean runs the initializers, anot
 In 12 pairs of runs that alternated between both versions, on a machine that was busy with other work, the first check of a
 file with 135 lines took 12.9 s before and 7.0 s after this change and the list of records above (medians). Both used the
 same processor time, 7.8 and 7.7 s. `.lake/build/loial/checks.jsonl` has the parts of every check.
+
+## One process for all worktrees
+
+With `"server": "on"` in the settings of the machine, or `LOIAL_SERVER=on`, one process answers for all worktrees of a user. It is off
+by default, and `LOIAL_SERVER=off` leads back to one process for each folder. Two things are the reason: what the worktrees have in
+common is in memory once, and there is one limit on cores for everything.
+
+**Workers for checks.** At most two workers do the checks of all worktrees. Each serves one worktree at a time, because the
+working directory belongs to a process, and because Lean knows modules by their names. A second one starts only if the first is
+busy. A check of one file comes before checks of several, which let it pass between two files. Among equal ones, the worktree whose
+last turn was the earliest comes first. If both workers are free, a worktree gets the one that served it last.
+
+**How two worktrees are kept apart.** In both, the same name can stand for another module.
+
+- What a worker knows by content stays: compiled files by the hashes of their parts, versions that a worker has made by a number
+  that no other version of the process has, and the states made from these. A state fits only if each of its modules has the same
+  name and the same content as the file's import.
+- What it knows by the name of a module of the project is replaced as a whole when the worktree changes, together with the working
+  directory. The new tables have places of their own, so that nothing from before can still write into them.
+- An open file belongs to its worktree. For it to count, the header, the options, the content of all imports, and the files read by
+  `include_str` have to be the same, as before.
+- Modules of packages count by name. So worktrees share a worker only if they use the same folders of packages, and if every module
+  that the worker has read has the same record in both.
+- Lean runs an initializer once for each name of a module. If another version was initialized, the worker refuses the file. The
+  worktree then gets another worker, and the pool remembers that these two don't fit.
+
+What the kernel checks doesn't change. `crates/loial/tests/worktrees.rs` has two worktrees with the same names that differ in a
+lemma, a wrong proof, the `simp` set, a notation, an attribute, an instance, a function that a macro uses, an option, an included
+file, the working directory, an initializer, and a removed file. They take turns on one worker, and each verdict has to be that of a
+clean build by Lake. With the separation taken out, 10 of the 14 tests fail.
+
+**`loial check --fresh` has a process of its own**, which no other worktree uses. It ends after `rest_seconds`. `loial build` without
+files runs by itself, as before, and `loial build FILE` runs in the server with a worker for each worktree.
+
+Measured with two real versions of our library, in which 1,033 of 12,107 compiled files differ. Each edit was checked in both ways,
+one after the other, with three edits in a row for each worktree. Medians:
+
+| Files edited in each worktree | Workers | First edit after a change of worktree | Further edits | Most private memory |
+|---|---|--:|--:|--:|
+| 1 | one for both | 0.37 s | 0.56 s | 0.68 GB |
+| 1 | one for each | 0.37 s | 0.56 s | 1.04 GB |
+| 2 | one for both | 1.39 s | 1.44 s | 1.16 GB |
+| 2 | one for each | 1.71 s | 1.40 s | 1.59 GB |
+| 3 | one for both | 1.77 s | 0.99 s | 1.42 GB |
+| 3 | one for each | 1.01 s | 0.99 s | 1.74 GB |
+
+With three files in each, the worker has to open a file again, because it keeps four. At first, each change of worktree cost 0.3 s
+more: the worker computed the same facts about thousands of modules of packages again. Now it knows these by content.
+
+**One limit on cores.** `"cores"` in the settings of the machine is the number for everything that Loial runs for the user: checks and
+builds of all worktrees. By default, it is one less than the machine has. `-j` is still the limit of one command.
+
+- One server keeps the account, whichever version it has. Each check and each build connects to it, and says how many cores it
+  could use at most and which processes work for it. The answer is how many threads it may have, again whenever that changes. If the
+  connection ends, its cores are free, also after a crash. If the server ends, a build goes on with its own `-j`, and looks for
+  another one five times a second.
+- **Threads are counted, not files.** Lean checks the proofs of a file side by side, so one file can use every core, and a whole
+  build uses only one at times. Every 10 ms, the server asks the system how many threads of each process are running or ready to
+  run. The processes of a build are its worker, `lean` processes that it starts, and `loial build` itself. The server counts its own
+  threads, too. Lake, which is asked once when a project's configuration has changed, isn't counted, and neither is the building of
+  the worker.
+- **Shares follow the use.** Everybody has at least one core. Of the rest, checks get what they can use, then builds of chosen
+  files, and then builds of everything, those of the same kind in equal parts. Who has used fewer threads than it may in the last
+  0.2 s keeps one more than it used, and lends the rest.
+- **A share grows only as far as cores are really free**, because a thread can stop only where the next proof or the next piece of
+  one begins. A check doesn't wait for that. So after the start of a check, the total can be too high, until each surplus thread
+  has reached such a place.
+- With more commands than cores, each still has one, and the total is higher than the limit. Waiting could be better for these, but
+  then a command would seem to hang.
+
+`crates/loial/tests/cores.rs` starts two builds with `-j 4` and then a check, with a limit of 3 cores. It counts from outside, and
+fails if they use more than 3.3 cores over any 5 seconds, or have more than 4 threads on average that run or are ready to run. The
+second bound is looser than the limit: such threads were 3.2 and 3.6 at most in two runs on a busy machine, highest while the check ran,
+and 15 to 17% of single counts were above 3. There, other programs took part of the cores, so the first bound was far away (2.6).
+
+Considered instead: files with locks, as for the memory of builds. They would need no server, but everybody would have to count
+everybody's threads, and nobody could make sure that one has stopped before another one starts.
 
 ## Building chosen files
 

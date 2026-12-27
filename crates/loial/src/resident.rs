@@ -39,6 +39,9 @@ const SERVER: &str = "all-";
 /// How many checks run at the same time in such a process, each with a worker of its own.
 const CHECK_WORKERS: usize = 2;
 
+/// Whether this process is one that serves all projects.
+static IS_SERVER: AtomicBool = AtomicBool::new(false);
+
 /// Where the process for a folder has its socket and its other files.
 struct Place {
     /// For everything of this user. Nobody else can open it.
@@ -159,7 +162,9 @@ fn ask(question: &Question) -> Result<Value, String> {
         "command": "check", "root": root, "files": files, "limit": question.limit.as_millis() as u64, "fresh": question.fresh,
         "importers": question.importers, "jobs": settings.jobs.count(), "started": started,
     });
-    talk(connect(&settings, &root)?, &request)
+    // What nothing earlier may decide has a process that no other worktree uses.
+    let is_shared = settings.has_server && !question.fresh;
+    talk(connect((!is_shared).then_some(&root))?, &request)
 }
 
 /// Lets the process of the project build some files, and prints what comes out. Returns the exit code.
@@ -175,7 +180,7 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
         "recordings": recordings, "recordingsFrom": request.recordings_from, "jobs": request.settings.jobs.count(), "here": here, "json": json,
         "store": request.settings.store.name(),
     });
-    let answers = talk(connect(&request.settings, &request.root)?, &question)?;
+    let answers = talk(connect((!request.settings.has_server).then_some(&request.root))?, &question)?;
     let (Some(text), Some(code)) = (answers[0]["text"].as_str(), answers[0]["code"].as_u64()) else {
         return Err("the answer is incomplete".into());
     };
@@ -261,8 +266,8 @@ fn talk(mut stream: UnixStream, request: &Value) -> Result<Value, String> {
     Err("the resident process ended before its answer was complete".into())
 }
 
-fn connect(settings: &Settings, root: &Path) -> Result<UnixStream, String> {
-    let served = (!settings.has_server).then_some(root);
+/// Finds or starts the process of one folder, or the one for all.
+fn connect(served: Option<&Path>) -> Result<UnixStream, String> {
     let place = Place::of(served)?;
     let socket = place.path("sock");
     if let Ok(stream) = UnixStream::connect(&socket) {
@@ -297,11 +302,10 @@ pub fn join_cores(settings: &Settings, rank: Rank) -> SharedCores {
     let most = settings.jobs.count();
     let place = settings.has_server.then(|| Place::of(None).ok()).flatten();
     let Some(place) = place else { return SharedCores::alone(most) };
-    // Everything else runs in a server already.
-    if rank == Rank::Build
-        && let Err(problem) = connect(settings, &place.folder)
+    if !IS_SERVER.load(Ordering::SeqCst)
+        && let Err(problem) = connect(None)
     {
-        eprintln!("loial: this build has only its own limit on cores: {problem}");
+        eprintln!("loial: only the command's own limit on cores counts: {problem}");
         return SharedCores::alone(most);
     }
     Cores::join(socket_in(&place.folder), rank, most)
@@ -379,6 +383,7 @@ struct Shared {
 
 /// Runs until nobody has asked for a while, or until `stop`. Without a folder, it serves all projects.
 pub fn serve(root: Option<&Path>) -> Result<(), String> {
+    IS_SERVER.store(root.is_none(), Ordering::SeqCst);
     let place = Place::of(root)?;
     let problem = |problem: std::io::Error| format!("can't listen: {problem}");
     let lock = File::create(place.path("lock")).map_err(problem)?;
@@ -415,6 +420,9 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let settings_root = root.unwrap_or(&shared.place.folder);
     let settings = Settings::read(settings_root, None);
     let rest = Duration::from_secs(settings.as_ref().map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
+    // Beside a server, the process of a folder is only for `--fresh`.
+    let is_extra = root.is_some() && settings.as_ref().is_ok_and(|settings| settings.has_server);
+    let idle_limit = if is_extra { rest } else { IDLE_LIMIT };
     let cores = settings.map_or_else(|_| all_cores(), |settings| settings.cores);
     // One server keeps the account of cores for all, also if there are several versions or environments.
     let keeper = OnceLock::new();
@@ -444,7 +452,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                 }
                 let (shared, is_caring) = (&shared, &is_caring);
                 scope.spawn(move || {
-                    shared.pool.rest(rest, IDLE_LIMIT);
+                    shared.pool.rest(rest, idle_limit);
                     shared.care_for_projects(rest);
                     is_caring.store(false, Ordering::SeqCst);
                 });
@@ -453,7 +461,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
             let is_busy = shared.connections.load(Ordering::SeqCst) > 0;
             let is_left = shared.leaving.load(Ordering::SeqCst) && !is_busy;
             let is_gone = root.is_some_and(|root| !root.is_dir());
-            if shared.stopping.load(Ordering::SeqCst) || last_use.elapsed() > IDLE_LIMIT || is_left || is_gone {
+            if shared.stopping.load(Ordering::SeqCst) || last_use.elapsed() > idle_limit || is_left || is_gone {
                 break;
             }
             std::thread::sleep(LOOK_INTERVAL);

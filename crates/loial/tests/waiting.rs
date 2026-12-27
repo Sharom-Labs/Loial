@@ -135,7 +135,7 @@ fn a_stop_counts_for_the_requests_before_it() {
     std::fs::write(&path, text).unwrap();
     let request = |id: u64, text: &str| {
         json!({
-            "command": "quick", "id": id, "name": "A", "file": path, "text": text, "package": null, "options": {},
+            "command": "quick", "id": id, "folder": fixture.root, "name": "A", "file": path, "text": text, "package": null, "options": {},
             "arguments": ["-DmaxHeartbeats=0"], "sources": [], "compiled": null, "compiledText": null, "changed": [],
             "fresh": false, "distrusted": [], "recordings": [], "origins": [], "packageOrigins": [],
             "limitMilliseconds": 60000, "key": format!("made:{id}"),

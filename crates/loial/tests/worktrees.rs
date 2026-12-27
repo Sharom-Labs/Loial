@@ -105,7 +105,9 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.loial("one", &["stop", "--all"]).output();
+        for arguments in [&["stop", "../one"][..], &["stop", "../two"], &["stop", "--all"]] {
+            let _ = self.loial("one", arguments).output();
+        }
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.folder);
         }
@@ -147,6 +149,8 @@ fn differ(name: &str, common: Files, one: Files, two: Files) -> Server {
         let (found, output) = server.check(tree, "C", &["--fresh"]);
         assert_eq!(found, code, "{tree}:\n{output}");
     }
+    // These have used a worker for each worktree, and not the one in common.
+    server.workers.set(server.workers.get() - 2);
     server.expect_of_lake("one", "C", false);
     server
 }

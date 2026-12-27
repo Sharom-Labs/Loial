@@ -193,3 +193,31 @@ fn a_build_outlives_the_server() {
     assert!(server().is_empty());
     assert!(alone(&["stop"]));
 }
+
+/// A server of another version takes over, for the answers and for the account of cores.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_new_version_replaces_the_server() {
+    let folder = Path::new("/tmp").join(format!("loial-newer-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = Folder(folder.canonicalize().unwrap());
+    let settings = json!({"worker": worker_path(), "store": "off", "server": "on", "cores": 2});
+    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    let root = folder.add("one", 1);
+    let other = folder.0.join("loial");
+    std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
+    let servers = |program: &str| pgrep(&["-f", &format!("^{program} serve$")]).len();
+    let (old, new) = (env!("CARGO_BIN_EXE_loial"), other.to_str().unwrap());
+    assert!(folder.loial(&root, &["check", "P/F0.lean"]).status().unwrap().success());
+    assert_eq!((servers(old), servers(new)), (1, 0));
+    let mut command = Command::new(&other);
+    command.args(["check", "P/F0.lean"]).current_dir(&root).env("TMPDIR", &folder.0);
+    command.env("LOIAL_SETTINGS", folder.0.join("settings.json")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
+    assert!(command.output().unwrap().status.success());
+    let start = Instant::now();
+    while servers(old) > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the old server is still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(servers(new), 1);
+}
