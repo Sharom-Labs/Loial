@@ -1049,6 +1049,10 @@ moments is 7 ms, and the processor time shows that they don't add up to more cor
 0.3 cores above the limit, or if less than 70% of the limit is used. Counting threads for the second question was a mistake: it hid
 that each build left one core alone, because the thread that counted took itself for work.
 
+The second bound needs a quiet machine. With other work beside them (load 18 to 25), the same tests failed because the commands got too
+little: at most 2.6 cores of 4, 2.1 of 3, and 1.6 of 2. They had at most 5.0, 3.6, and 3.1 threads that ran or were ready to run, so
+about as many as in the table or fewer. But single moments above the limit were longer, up to 0.64 s.
+
 Considered instead: files with locks, as for the memory of builds. They would need no server, but everybody would have to count
 everybody's threads, and nobody could make sure that one has stopped before another one starts.
 
