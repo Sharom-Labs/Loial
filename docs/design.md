@@ -961,6 +961,10 @@ last turn was the earliest comes first. If both workers are free, a worktree get
   name and the same content as the file's import.
 - What it knows by the name of a module of the project is replaced as a whole when the worktree changes, together with the working
   directory. The new tables have places of their own, so that nothing from before can still write into them.
+- **Nothing of an earlier check runs anymore when a worker turns to another worktree.** A check that is stopped, by its time limit or
+  because nobody waits for it, only answers when all of its tasks have ended. If that takes more than 3 s, the worker is ended. At
+  first, the answer came at once, and an elaborator that was still running then wrote a file into the other worktree. The price is a new
+  worker, 5 to 11 s with our library, after a stopped check whose tactic doesn't notice in time that it is to stop.
 - An open file belongs to its worktree. For it to count, the header, the options, the content of all imports, and the files read by
   `include_str` have to be the same, as before.
 - Modules of packages count by name. So worktrees share a worker only if they use the same folders of packages, and if every module
@@ -971,7 +975,8 @@ last turn was the earliest comes first. If both workers are free, a worktree get
 What the kernel checks doesn't change. `crates/loial/tests/worktrees.rs` has two worktrees with the same names that differ in a
 lemma, a wrong proof, the `simp` set, a notation, an attribute, an instance, a function that a macro uses, an option, an included
 file, the working directory, an initializer, and a removed file. They take turns on one worker, and each verdict has to be that of a
-clean build by Lake. With the separation taken out, 10 of the 14 tests fail.
+clean build by Lake. With the separation taken out, 10 of
+the first 14 tests fail. Two more leave a check in the middle, and fail without the wait.
 
 **`loial check --fresh` has a process of its own**, which no other worktree uses. It ends after `rest_seconds`. `loial build` without
 files runs by itself, as before, and `loial build FILE` runs in the server with a worker for each worktree.
@@ -1017,6 +1022,14 @@ builds of all worktrees. By default, it is one less than the machine has. `-j` i
   core, but at most 5 s. A paused build says so. It keeps its worker and its states. Checks never pause.
 - If checks and builds of chosen files fill the limit, a full build has a turn after 30 s. One of the builds of chosen files pauses for
   it. **If checks alone fill the limit, the total is one core above it for this turn**, because otherwise the build could wait forever.
+- **Files that a separate `lean` process checks can't pause.** Such a process ends its file, and only the next one waits. So during turns, the
+  total can be above the limit, by one process for each paused build and for as long as its file takes. Three builds with nothing
+  but such files, at a limit of 1, used 1.35 cores on average and at most 1.7 over any 5 seconds, on a busy machine. Their files took
+  a few seconds each; longer ones would overlap for longer. Stopping these processes with signals was rejected: whatever they hold would stay held.
+- A share counts as told only after the whole line was written. Otherwise, the connection ends, and the build connects again and hears its
+  share anew. Until it knows that there is no server anymore, it goes on with the last one.
+- A change of the settings file counts within a second or a few, for the server and for builds that run. If the file has a mistake, the
+  earlier settings go on to count.
 - A paused build keeps the lock of its folder. Only another build of the same folder waits for that, and it would wait for the end of
   the first one anyway. Checks don't use this lock.
 

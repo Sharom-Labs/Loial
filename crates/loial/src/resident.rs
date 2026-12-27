@@ -12,7 +12,7 @@ use crate::memory::{Pressure, own_bytes, pressure, set_spare};
 use crate::pool::Pool;
 use crate::project::{Cache, stamp};
 use crate::service::{Asker, CheckRequest, Service};
-use crate::settings::{DEFAULT_IDLE_MINUTES, DEFAULT_REST_SECONDS, SERVER_VARIABLE, Settings, project_root};
+use crate::settings::{DEFAULT_IDLE_MINUTES, DEFAULT_REST_SECONDS, SERVER_VARIABLE, Settings, Watched, project_root};
 use crate::share::Share;
 use crate::store::StoreMode;
 use crate::summary::{summary_to_json, summary_to_text};
@@ -382,6 +382,37 @@ impl Project {
     }
 }
 
+/// What the settings say about a resident process. The file can change while it runs.
+struct Limits {
+    /// After this time, workers forget what only saves time.
+    rest: Duration,
+    /// After this time without a request, workers end, and then the process.
+    worker: Duration,
+    idle: Duration,
+    cores: usize,
+    /// In bytes.
+    memory: u64,
+    share_folder: Option<PathBuf>,
+}
+
+impl Limits {
+    fn of(settings: Option<&Settings>, is_for_one: bool) -> Limits {
+        let rest = Duration::from_secs(settings.map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
+        // Beside a server, the process of a folder is only for `--fresh`.
+        let is_extra = is_for_one && settings.is_some_and(|settings| settings.has_server);
+        let minutes = settings.map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes);
+        let idle = if is_extra { rest } else { Duration::from_secs(60 * minutes) };
+        Limits {
+            rest,
+            worker: idle.min(WORKER_IDLE_LIMIT),
+            idle,
+            cores: settings.map_or_else(all_cores, |settings| settings.cores),
+            memory: settings.map_or(0, |settings| settings.memory_megabytes << 20),
+            share_folder: settings.and_then(|settings| settings.share_folder.clone()),
+        }
+    }
+}
+
 /// What all connections share.
 struct Shared {
     place: Place,
@@ -435,21 +466,13 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let mut last_care = Instant::now().checked_sub(2 * CARE_INTERVAL).unwrap_or_else(Instant::now);
     let is_caring = AtomicBool::new(false);
     let settings_root = root.unwrap_or(&shared.place.folder);
-    let settings = Settings::read(settings_root, None);
-    let rest = Duration::from_secs(settings.as_ref().map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
-    // Beside a server, the process of a folder is only for `--fresh`.
-    let is_extra = root.is_some() && settings.as_ref().is_ok_and(|settings| settings.has_server);
-    let idle_limit = settings.as_ref().map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes);
-    let idle_limit = if is_extra { rest } else { Duration::from_secs(60 * idle_limit) };
-    let worker_limit = idle_limit.min(WORKER_IDLE_LIMIT);
-    // Without a server, everybody has their own limit.
-    let account = Mutex::new((settings.as_ref().ok().filter(|_| root.is_none())).and_then(|settings| {
-        let total = settings.memory_megabytes << 20;
-        Some((total, Share::claim(settings.share_folder.as_ref()?, total).ok()?))
-    }));
+    let mut watched = Watched::new(settings_root);
+    let mut limits = Limits::of(Settings::read(settings_root, None).ok().as_ref(), root.is_some());
+    // Without a server, everybody has their own limit on memory.
+    let share = limits.share_folder.as_ref().filter(|_| root.is_none());
+    let account = Mutex::new(share.and_then(|folder| Share::claim(folder, limits.memory).ok()));
     let program = std::env::current_exe().ok();
     let own_stamp = program.as_ref().map(|program| stamp(program));
-    let cores = settings.map_or_else(|_| all_cores(), |settings| settings.cores);
     // One server keeps the account of cores for all, also if there are several versions or environments.
     let keeper = OnceLock::new();
     std::thread::scope(|scope| {
@@ -471,7 +494,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                 last_care = Instant::now();
                 if root.is_none()
                     && keeper.get().is_none()
-                    && let Some(new) = Keeper::new(&shared.place.folder, cores)
+                    && let Some(new) = Keeper::new(&shared.place.folder, limits.cores)
                 {
                     let (keeper, shared) = (keeper.get_or_init(|| new), &shared);
                     scope.spawn(move || keeper.run(&|| shared.stopping.load(Ordering::SeqCst)));
@@ -480,13 +503,24 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                 if program.as_ref().map(|program| stamp(program)) != own_stamp {
                     shared.leaving.store(true, Ordering::SeqCst);
                 }
+                if let Some(settings) = watched.changed() {
+                    limits = Limits::of(Some(&settings), root.is_some());
+                    if let Some(keeper) = keeper.get() {
+                        keeper.set_cores(limits.cores);
+                    }
+                    if root.is_none() && !settings.has_server {
+                        shared.leaving.store(true, Ordering::SeqCst);
+                    }
+                }
                 let (shared, is_caring, account) = (&shared, &is_caring, &account);
+                let Limits { rest, worker, memory, .. } = limits;
                 scope.spawn(move || {
-                    shared.pool.rest(rest, worker_limit);
+                    shared.pool.rest(rest, worker);
                     if let Ok(mut account) = account.lock()
-                        && let Some((total, share)) = &mut *account
+                        && let Some(share) = &mut *account
                     {
-                        shared.keep_to_memory(*total, share);
+                        share.set_total(memory);
+                        shared.keep_to_memory(memory, share);
                     }
                     shared.care_for_projects(rest);
                     is_caring.store(false, Ordering::SeqCst);
@@ -496,7 +530,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
             let is_busy = shared.connections.load(Ordering::SeqCst) > 0;
             let is_left = shared.leaving.load(Ordering::SeqCst) && !is_busy;
             let is_gone = root.is_some_and(|root| !root.is_dir());
-            if shared.stopping.load(Ordering::SeqCst) || last_use.elapsed() > idle_limit || is_left || is_gone {
+            if shared.stopping.load(Ordering::SeqCst) || last_use.elapsed() > limits.idle || is_left || is_gone {
                 break;
             }
             std::thread::sleep(LOOK_INTERVAL);

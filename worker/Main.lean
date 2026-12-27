@@ -127,6 +127,9 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
     | "axioms", some worker => run do axioms worker request
     | "state", some worker => run do listState worker request
     | "facts", some worker => run do facts worker (← IO.ofExcept (fromJson? request))
+    | "test numbers", _ =>
+      answer (withId id (json% { "numbers": $(← numbersOfModules 2000 8) }))
+      return worker?
     | command, _ => throw <| IO.userError s!"can't do '{command}' now"
   catch problem =>
     -- The state can be broken now. The driver starts a new worker.

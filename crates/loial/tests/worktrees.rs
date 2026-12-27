@@ -360,3 +360,68 @@ fn edits_in_turns() {
     server.expect("one", "C", true);
     assert_eq!(server.workers.get(), 1);
 }
+
+/// A check that ended without a result still runs an elaborator, which then reads and writes files by relative paths. When the
+/// worker turns to the other worktree, nothing of that may be left.
+fn leave_in_the_middle(name: &str, is_killed: bool) {
+    let server = Server::new(name);
+    let slow = |milliseconds: usize, number: usize| {
+        format!(
+            "import Lean\nrun_elab\n  IO.FS.writeFile \"begun{number}\" \"\"\n  IO.sleep {milliseconds}\n  \
+             IO.FS.writeFile \"late{number}\" \"\"\n  \
+             if (← IO.FS.readFile \"value.txt\") != \"yes\" then throwError \"no\"\n\
+             def text := include_str \"../value.txt\"\ntheorem c{number} : text = \"yes\" := by decide +kernel\n"
+        )
+    };
+    let quick = "def text := include_str \"../value.txt\"\ntheorem c : text = \"yes\" := by decide +kernel\n";
+    server.add("one", &[("C", quick), ("value.txt", "yes")]);
+    server.add("two", &[("C", quick), ("value.txt", "no")]);
+    server.expect("one", "C", true);
+    server.expect("two", "C", false);
+    // The first one ends soon enough for the worker to stay, and the second one doesn't.
+    for (number, milliseconds) in [(1, 2500), (2, 7000)] {
+        let text = slow(milliseconds, number);
+        server.write("one", &[("C", &text)]);
+        if is_killed {
+            let mut check = server.loial("one", &["check", "P/C.lean"]).spawn().unwrap();
+            let start = std::time::Instant::now();
+            while !server.folder.join(format!("one/begun{number}")).exists() {
+                assert!(start.elapsed().as_secs() < 60, "it hasn't begun");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            check.kill().unwrap();
+            check.wait().unwrap();
+        } else {
+            let (code, output) = server.check("one", "C", &["--limit", "1"]);
+            assert_eq!(code, 2, "{output}");
+            assert!(output.contains("within 1 s"), "{output}");
+        }
+        // The same path has another content here.
+        server.write("two", &[("C", &format!("{quick}theorem other{number} : True := trivial\n"))]);
+        server.expect("two", "C", false);
+        std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
+        assert!(
+            !server.folder.join(format!("two/late{number}")).exists(),
+            "the check of the other worktree went on here"
+        );
+        server.expect("one", "C", true);
+        server.expect("two", "C", false);
+        // And what is wrong in the first one is still found.
+        server.write("one", &[("value.txt", "no")]);
+        server.expect("one", "C", false);
+        server.write("one", &[("value.txt", "yes")]);
+        server.expect("one", "C", true);
+    }
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_check_whose_command_was_killed() {
+    leave_in_the_middle("killed", true);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_check_that_ran_out_of_time() {
+    leave_in_the_middle("late", false);
+}

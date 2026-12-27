@@ -241,6 +241,33 @@ public def ReadModules.readAhead (modules : ReadModules) (tasks : Nat) : IO Unit
             seen := seen.insert module
             names := names.push module
 
+/--
+Gives a module its `id`, or returns what is known by now. This is one step: with the same number for two modules, a state could
+count as one with other modules. Today, requests are worked on one after the other, but nothing here relies on that.
+-/
+private def addFacts (all : IO.Ref (Std.HashMap (Name × String) ModuleFacts)) (name : Name) (facts : ModuleFacts) :
+    BaseIO ModuleFacts :=
+  all.modifyGet fun known => match known[(name, facts.key)]? with
+    | some facts => (facts, known)
+    | none =>
+      let facts := { facts with id := known.size }
+      (facts, known.insert (name, facts.key) facts)
+
+/-- For a test: adds the same modules from many tasks at once, and returns how many different numbers there are for them. -/
+public def numbersOfModules (count tasks : Nat) : IO Nat := do
+  let all ← IO.mkRef {}
+  let running ← (List.range tasks).mapM fun task => IO.asTask (prio := .dedicated) do
+    (List.range count).mapM fun number => do
+      let number := (number + task * 7) % count
+      let facts ← addFacts all (.num `module number)
+        { id := 0, key := "", print := fingerprintText "", initializes := false, definesSyntax := false }
+      return (number, facts.id)
+  let found ← running.flatMapM fun task => IO.ofExcept task.get
+  let ids := found.foldl (init := ({} : Std.HashMap Nat Nat)) fun ids (number, id) => ids.insert number id
+  unless found.all fun (number, id) => ids[number]? == some id do
+    throw <| IO.userError "one module has two numbers"
+  return (Std.HashSet.ofList (ids.toList.map (·.2))).size
+
 private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO ModuleFacts := do
   let source := (← modules.sources.get)[name]?
   if let some known := (← modules.facts.get)[name]? then
@@ -257,10 +284,8 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
     | none =>
       let read ← modules.get name
       let (initializes, definesSyntax) := read.traits?.getD (traitsOf read)
-      let id := (← modules.factsOfAll.get).size
-      let facts := { id, key, print := fingerprintText s!"{name} {key}", initializes, definesSyntax }
-      modules.factsOfAll.modify (·.insert (name, key) facts)
-      pure facts
+      addFacts modules.factsOfAll name
+        { id := 0, key, print := fingerprintText s!"{name} {key}", initializes, definesSyntax }
   modules.facts.modify (·.insert name facts)
   return facts
 

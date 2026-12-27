@@ -187,6 +187,19 @@ struct Member {
 }
 
 impl Member {
+    /// If it doesn't take the whole line, for example because it was stopped for a while, the connection ends. Then it connects
+    /// again and hears everything anew. Otherwise it would go on with an old share, or pause for ever.
+    fn tell(&mut self) {
+        if self.told == Some(self.share) {
+            return;
+        }
+        let line = format!("{}\n", json!({"cores": self.share}));
+        self.told = self.stream.write_all(line.as_bytes()).is_ok().then_some(self.share);
+        if self.told.is_none() {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn is_paused(&self) -> bool {
         self.gives_way || self.turn.is_some_and(|turn| turn.started.is_none())
     }
@@ -232,7 +245,8 @@ fn shares_of(cores: usize, own: usize, members: &mut [Member], now: Instant) -> 
 
 /// Keeps the account.
 pub struct Keeper {
-    cores: usize,
+    /// It can change while somebody works.
+    cores: AtomicUsize,
     socket: PathBuf,
     /// The lock lasts as long as the file is open.
     _lock: File,
@@ -261,13 +275,17 @@ impl Keeper {
         let listener = UnixListener::bind(&socket).ok()?;
         listener.set_nonblocking(true).ok()?;
         Some(Keeper {
-            cores: cores.max(1),
+            cores: AtomicUsize::new(cores.max(1)),
             socket,
             _lock: lock,
             listener,
             members: Mutex::default(),
             own_counts: Mutex::default(),
         })
+    }
+
+    pub fn set_cores(&self, cores: usize) {
+        self.cores.store(cores.max(1), Ordering::SeqCst);
     }
 
     pub fn has_members(&self) -> bool {
@@ -315,7 +333,7 @@ impl Keeper {
                     Some("files") => Rank::Files,
                     _ => Rank::Build,
                 };
-                let most = message["most"].as_u64().map_or(1, |most| (most as usize).clamp(1, self.cores));
+                let most = message["most"].as_u64().map_or(1, |most| (most as usize).max(1));
                 // As if it had used everything already, so that it gets that at the beginning.
                 members.push(Member {
                     number,
@@ -323,7 +341,7 @@ impl Keeper {
                     rank,
                     most,
                     processes,
-                    counts: VecDeque::from([most]),
+                    counts: VecDeque::from([most.min(self.cores.load(Ordering::SeqCst))]),
                     share: 0,
                     told: None,
                     turn: (rank == Rank::Build).then(|| Turn::new(Instant::now())),
@@ -358,13 +376,10 @@ impl Keeper {
             }
             counts.iter().copied().min().unwrap_or(0)
         };
-        let shares = shares_of(self.cores, own, &mut members, Instant::now());
+        let shares = shares_of(self.cores.load(Ordering::SeqCst), own, &mut members, Instant::now());
         for (member, share) in members.iter_mut().zip(shares) {
             member.share = share;
-            if member.told.replace(share) != Some(share) {
-                // If nobody listens anymore, the other thread notices.
-                let _ = writeln!(member.stream, "{}", json!({"cores": share}));
-            }
+            member.tell();
         }
     }
 }
@@ -431,8 +446,10 @@ impl Cores {
                         self.has_answer.1.notify_all();
                     }
                 }
+                // Until it is clear whether there still is a keeper, the last share counts. Otherwise, a build that pauses
+                // would go on for a moment.
                 *lock(&self.connection) = None;
-                // The keeper is gone.
+            } else {
                 self.now.store(self.most, Ordering::SeqCst);
             }
             std::thread::sleep(RETRY_INTERVAL);
@@ -634,16 +651,11 @@ mod tests {
             let mut members: Vec<Member> = (ranks.iter().enumerate())
                 .map(|(number, &rank)| Member {
                     number: number as u64,
-                    stream: UnixStream::pair().unwrap().0,
                     rank,
                     most: 1,
-                    processes: Vec::new(),
                     counts: VecDeque::from([1]),
-                    share: 0,
-                    told: None,
                     turn: (rank == Rank::Build).then(|| Turn::new(start)),
-                    gives_way: false,
-                    gave_way: None,
+                    ..build(UnixStream::pair().unwrap().0)
                 })
                 .collect();
             let (mut largest, mut worked) = (0, vec![0; ranks.len()]);
@@ -662,6 +674,75 @@ mod tests {
             assert!(worked[3] > 600, "{worked:?}");
             assert!(worked[1..3].iter().all(|time| *time > 10_000), "{worked:?}");
         }
+    }
+
+    fn build(stream: UnixStream) -> Member {
+        Member {
+            number: 0,
+            stream,
+            rank: Rank::Build,
+            most: 8,
+            processes: Vec::new(),
+            counts: VecDeque::new(),
+            share: 0,
+            told: None,
+            turn: None,
+            gives_way: false,
+            gave_way: None,
+        }
+    }
+
+    /// Someone who doesn't read for a while loses the connection, and never keeps an old share.
+    #[test]
+    fn a_share_counts_as_told_only_after_the_whole_line() {
+        let (stream, mut other) = UnixStream::pair().unwrap();
+        stream.set_write_timeout(Some(INTERVAL)).unwrap();
+        let mut member = build(stream);
+        let mut lines = 0;
+        while {
+            member.tell();
+            member.told.is_some()
+        } {
+            lines += 1;
+            member.share = lines % 9;
+            assert!(lines < 1_000_000, "it is never full");
+        }
+        let mut text = String::new();
+        // This ends, so the connection has ended.
+        std::io::Read::read_to_string(&mut other, &mut text).unwrap();
+        assert_eq!(text.matches('\n').count(), lines);
+    }
+
+    /// A lost connection isn't the end of a pause, as long as there is a keeper.
+    #[test]
+    fn a_new_connection_goes_on_with_the_last_share() {
+        let folder = PathBuf::from(format!("/tmp/loial-again-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let socket = socket_in(&folder);
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let (mut first, _) = listener.accept().unwrap();
+                first.write_all(b"{\"cores\":0}\n{\"cor").unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().unwrap();
+                receiver.recv().unwrap();
+                second.write_all(b"{\"cores\":2}\n").unwrap();
+                receiver.recv().unwrap();
+            });
+            let build = Cores::join(socket.clone(), Rank::Build, 8);
+            for _ in 0..100 {
+                assert!(build.is_paused(), "{}", build.now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            sender.send(()).unwrap();
+            wait_for("the new share", || build.now() == 2);
+            std::fs::remove_file(&socket).unwrap();
+            sender.send(()).unwrap();
+            wait_for("there is no keeper", || build.now() == 8);
+        });
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

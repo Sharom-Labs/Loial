@@ -898,9 +898,7 @@ impl Service {
             return Err(Problem::Failed(Some(problem.into())));
         }
         if answer["stopped"] == true {
-            let limit = check.request.limit.as_secs();
-            let reason = check.report.reason.take().unwrap_or_else(|| "a command has no result".into());
-            return Err(Problem::Stopped(format!("{reason} within {limit} s (--limit SECONDS allows more)")));
+            return Err(Problem::Stopped(no_result(check)));
         }
         if let Some(running) = &mut self.running {
             running.note_open(&self.root, &name, seen);
@@ -1001,6 +999,10 @@ impl Service {
                     allowed = check.request.limit + STOP_LIMIT;
                     if stopping.is_none() {
                         note(&command, path, is_target, check.report);
+                        if command["stopped"] == true {
+                            // The worker has stopped it by itself, and answers when all of its tasks have ended.
+                            stopping = Some((Instant::now(), no_result(check)));
+                        }
                     }
                 }
                 Some(Event::Printed(_) | Event::Ready) | None => {}
@@ -1126,6 +1128,13 @@ fn texts_in(list: &Value) -> Vec<String> {
 
 fn milliseconds_since_1970() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Why there is no result, after a time limit.
+fn no_result(check: &mut Check) -> String {
+    let limit = check.request.limit.as_secs();
+    let reason = check.report.reason.take().unwrap_or_else(|| "a command has no result".into());
+    format!("{reason} within {limit} s (--limit SECONDS allows more)")
 }
 
 /// Adds what the worker says about one command. Errors always count, everything else only for commands of the file that

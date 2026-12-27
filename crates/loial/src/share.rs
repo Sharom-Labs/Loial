@@ -51,6 +51,11 @@ impl Share {
         }
     }
 
+    /// The limit for all together can change while somebody works.
+    pub fn set_total(&mut self, total: u64) {
+        self.total = total;
+    }
+
     /// What the build may have now, given what it uses: an equal part, or more if the others leave more.
     pub fn limit(&mut self, used: u64) -> u64 {
         self.write(used);

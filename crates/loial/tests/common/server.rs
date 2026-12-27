@@ -42,6 +42,17 @@ impl Folder {
         root
     }
 
+    /// The files need `lean` processes: they see an initializer with a state that code can change.
+    pub fn add_for_lean(&self, name: &str, files: usize) -> PathBuf {
+        let root = self.add(name, files);
+        std::fs::write(root.join("P/State.lean"), "initialize state : IO.Ref Nat ← IO.mkRef 0\n").unwrap();
+        for number in 0..files {
+            let text = slow_file(number).replacen("module\n", "import P.State\n", 1);
+            std::fs::write(root.join(format!("P/F{number}.lean")), text).unwrap();
+        }
+        root
+    }
+
     pub fn loial(&self, root: &Path, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.args(arguments).current_dir(root).env("TMPDIR", &self.0);

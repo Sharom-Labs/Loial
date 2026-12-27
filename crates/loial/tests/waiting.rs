@@ -154,6 +154,17 @@ fn a_stop_counts_for_the_requests_before_it() {
     }
 }
 
+/// If two modules had the same number, a state could count as one with other modules.
+#[test]
+#[ignore = "needs the built worker"]
+fn modules_have_numbers_of_their_own() {
+    let mut worker = Worker::start(command()).unwrap();
+    for _ in 0..20 {
+        let answer = worker.ask(&json!({"command": "test numbers"}), SOON).unwrap();
+        assert_eq!(answer.value["numbers"], 2000, "{}", answer.value);
+    }
+}
+
 /// If Loial is killed, nobody stops its worker. Lean's usual end of a program waits for tasks, and in the middle of an import
 /// it once waited forever.
 #[test]

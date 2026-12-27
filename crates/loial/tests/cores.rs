@@ -152,6 +152,18 @@ impl Seen {
 
 /// Starts builds side by side, and a check when they are busy.
 fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
+    watch_and(name, builds, cores, has_check, |folder, name| folder.add(name, 10), |_, _, _| {})
+}
+
+/// `event` runs after each count, with the time and the commands.
+fn watch_and(
+    name: &str,
+    builds: usize,
+    cores: usize,
+    has_check: bool,
+    add: impl Fn(&Folder, &str) -> std::path::PathBuf,
+    mut event: impl FnMut(&Folder, Duration, &[(String, Child)]),
+) -> Seen {
     let folder = Folder::new(name);
     let settings = json!({
         "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on",
@@ -161,7 +173,7 @@ fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
     let checked = folder.add("checked", 1);
     let mut commands: Vec<(String, Child)> = Vec::new();
     for number in 0..builds {
-        let root = folder.add(&format!("built{number}"), 10);
+        let root = add(&folder, &format!("built{number}"));
         let output = File::create(folder.0.join(format!("output{number}"))).unwrap();
         let build = folder.loial(&root, &["build", "-j", "4"]).stderr(output).spawn().unwrap();
         commands.push((format!("build {number}"), build));
@@ -211,6 +223,7 @@ fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
             }
         }
         seen.counts.push((now, busy, running));
+        event(&folder, now, &commands);
         if running >= 2 {
             seen.end = now;
         }
@@ -276,6 +289,63 @@ fn four_builds_take_turns_on_two_cores() {
     // One turn of the others, and steps that can't stop before their end.
     assert!(pauses.iter().all(|pause| *pause <= Duration::from_secs(9)), "{pauses:.1?}");
     assert!(seen.outputs.iter().all(|output| output.contains("paused: other commands")), "{:?}", seen.outputs);
+}
+
+/// A new limit in the settings counts for builds that run already.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_lower_limit_counts_at_once() {
+    let change = Duration::from_secs(15);
+    let mut is_changed = false;
+    let add = |folder: &Folder, name: &str| folder.add(name, 14);
+    let seen = watch_and("lower", 2, 4, false, add, |folder, now, _| {
+        if now > change && !std::mem::replace(&mut is_changed, true) {
+            let path = folder.0.join("settings.json");
+            let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            settings["cores"] = 2.into();
+            std::fs::write(&path, settings.to_string()).unwrap();
+        }
+    });
+    let processors = seen.processors();
+    let (before, after) = (&processors[3..10], &processors[18..]);
+    assert!(before.iter().sum::<f64>() / before.len() as f64 > 2.5, "{processors:.1?}");
+    assert!(!after.is_empty() && most(after) <= 2.3, "{processors:.1?}");
+}
+
+/// The command of a build is stopped for a while, so it doesn't hear of its shares, and then goes on.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_build_that_did_not_listen_goes_on() {
+    let signal = |commands: &[(String, Child)], signal| {
+        // SAFETY: this only sends a signal to a process that this test has started, and that wasn't collected yet.
+        assert_eq!(unsafe { libc::kill(commands[0].1.id() as i32, signal) }, 0);
+    };
+    let mut state = 0;
+    let add = |folder: &Folder, name: &str| folder.add(name, 6);
+    let seen = watch_and("deaf", 3, 1, false, add, |_, now, commands| {
+        if state == 0 && now > Duration::from_secs(8) {
+            signal(commands, libc::SIGSTOP);
+            state = 1;
+        } else if state == 1 && now > Duration::from_secs(20) {
+            signal(commands, libc::SIGCONT);
+            state = 2;
+        }
+    });
+    // All of them have ended with success, or this wouldn't be reached.
+    assert_eq!((state, seen.outputs.len()), (2, 3));
+}
+
+/// `lean` processes can't pause. So with turns, the total can be above the limit, by one of them for each paused build.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_lean_process_ends_its_file_before_a_pause() {
+    let add = |folder: &Folder, name: &str| folder.add_for_lean(name, 5);
+    let seen = watch_and("lean", 3, 1, false, add, |_, _, _| {});
+    let processors = seen.processors();
+    let average = processors.iter().sum::<f64>() / processors.len() as f64;
+    eprintln!("  cores on average: {average:.2}");
+    assert!(seen.outputs.iter().all(|output| output.contains("lean checks each file")), "{:?}", seen.outputs);
+    assert!(most(&processors) <= 3.3, "{processors:.1?}");
 }
 
 /// Without the server, a build goes on by itself, and the next command starts a new one.

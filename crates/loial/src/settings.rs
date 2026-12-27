@@ -2,7 +2,7 @@
 
 use crate::install::{EarlierWorkers, cache_folder, worker_for, worker_version};
 use crate::jobs::{Jobs, VARIABLE, all_cores};
-use crate::project::stamp;
+use crate::project::{Stamp, stamp};
 use crate::setup::read_setup;
 use crate::share::half_of_memory;
 use crate::store::StoreMode;
@@ -170,6 +170,38 @@ impl Settings {
         command.args(arguments).arg(program);
         command
     }
+}
+
+/// The settings of the machine for something that runs for hours, so that a change of the file counts.
+pub struct Watched {
+    root: PathBuf,
+    path: Option<PathBuf>,
+    stamp: Option<Stamp>,
+}
+
+impl Watched {
+    pub fn new(root: &Path) -> Watched {
+        let path = machine_file();
+        Watched { root: root.into(), stamp: path.as_deref().and_then(stamp), path }
+    }
+
+    /// The settings, if the file has changed since the last call. With a mistake in it, the earlier ones go on to count.
+    pub fn changed(&mut self) -> Option<Settings> {
+        let now = self.path.as_deref().and_then(stamp);
+        if now == self.stamp {
+            return None;
+        }
+        self.stamp = now;
+        Settings::read(&self.root, None).ok()
+    }
+}
+
+/// Where the settings of the machine are, whether or not there is a file.
+fn machine_file() -> Option<PathBuf> {
+    std::env::var_os(MACHINE_FILE_VARIABLE).map(PathBuf::from).or_else(|| {
+        let home = std::env::var_os("HOME")?;
+        Some(Path::new(&home).join(".config/loial/settings.json"))
+    })
 }
 
 fn read_optional(path: &Path) -> Result<Value, String> {

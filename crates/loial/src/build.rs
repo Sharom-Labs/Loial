@@ -18,7 +18,7 @@ use crate::plan::{Plan, Plans, in_parallel, in_parallel_on};
 use crate::project::{Cache, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::resident::join_cores;
-use crate::settings::Settings;
+use crate::settings::{Settings, Watched};
 use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
 use crate::usage::{Usage, usage_of, wait_with_usage};
@@ -305,6 +305,7 @@ struct Build<'request> {
     /// Since the first worker of this build. Without it, the build has only its own limit.
     share: Option<Share>,
     /// Whether the user knows that other builds take some of the memory.
+    watched: Watched,
     has_told_limit: bool,
     has_told_excess: bool,
     has_told_pause: bool,
@@ -474,6 +475,7 @@ fn build_with(
         cache,
         store: open_store(request),
         share: None,
+        watched: Watched::new(&request.root),
         has_told_limit: false,
         has_told_excess: false,
         has_told_pause: cores.is_paused(),
@@ -1407,6 +1409,12 @@ impl Build<'_> {
 
     /// How much private memory this build may have at the moment.
     fn memory_limit(&mut self, used: u64) -> u64 {
+        if let Some(settings) = self.watched.changed()
+            && settings.has_server
+            && let Some(share) = &mut self.share
+        {
+            share.set_total(settings.memory_megabytes << 20);
+        }
         let own = self.request.settings.build_megabytes << 20;
         let limit = self.share.as_mut().map_or(own, |share| share.limit(used).min(own));
         let limit = match memory::pressure() {

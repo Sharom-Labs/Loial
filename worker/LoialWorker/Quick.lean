@@ -130,6 +130,10 @@ private def reportCommands (input : Parser.InputContext) (first : Language.Lean.
         "event": "command",
         "line": $(line), "name": $(name), "stopped": true, "milliseconds": $(← since start),
         "ownMilliseconds": $(← since began) })
+      -- A tactic can go on for a while. After the answer, the worker can turn to another worktree, and what still ran would find
+      -- another working directory and other modules under the same names. It could also write to what the next check uses. So
+      -- there is no answer before everything has ended. The driver ends a worker for which that takes too long.
+      discard <| IO.wait (← (Language.toSnapshotTree first).waitAll)
       return .stopped
     let some _ ← waitFor (← tree.waitAll) deadline | return ← stop
     let next? ← match command.nextCmdSnap? with
@@ -293,6 +297,11 @@ public def Worker.limit (worker : Worker) (keptStates openFiles : Nat) : BaseIO 
 /--
 Turns to another worktree. The working directory belongs to the process, so a worker serves one worktree at a time. States and
 open files stay: they say themselves what they were made from.
+
+Nothing of an earlier check runs anymore. Requests are worked on one after the other, and `reportCommands` waits for all
+tasks of a check, with linters and the kernel, before there is an answer, also if the check was stopped. Only a thread that
+code in a file has started by itself could go on, and Lean doesn't wait for such a thread either. Its result can't get into
+another check: for that, it would need a reference that outlives the check, and a file that sees one is refused.
 -/
 private def Worker.moveTo (worker : Worker) (folder : System.FilePath) : IO Worker := do
   if worker.folder == folder then
