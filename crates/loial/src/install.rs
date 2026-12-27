@@ -36,11 +36,16 @@ const SOURCES: [(&str, &str); 17] = sources![
 /// The version of Lean that the worker was written for.
 const TOOLCHAIN: &str = include_str!("../../../worker/lean-toolchain");
 
-/// Every compiled worker is in a folder of its own below this one.
-fn cache_folder() -> Result<PathBuf, String> {
+/// The version of the worker, for whatever depends on what it does. It doesn't contain the version of Lean.
+pub fn worker_version() -> String {
+    format!("{:016x}", hash_of_text(&json!(SOURCES).to_string()))
+}
+
+/// Everything that Loial keeps for all projects of a user is below this folder.
+pub fn cache_folder() -> Result<PathBuf, String> {
     let of = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
     let folder = of("XDG_CACHE_HOME").or_else(|| Some(of("HOME")?.join(".cache")));
-    Ok(folder.ok_or("there is no home folder for the worker")?.join("loial/workers"))
+    Ok(folder.ok_or("there is no home folder for the worker")?.join("loial"))
 }
 
 /// Finds the worker for the project, and builds it if it isn't there.
@@ -50,7 +55,8 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let is_fixed = toolchain.starts_with("leanprover/lean4:") && std::env::var_os("ELAN_TOOLCHAIN").is_none();
     let version = if is_fixed { toolchain.clone() } else { version_of_lean(root)? };
     let key = format!("{:016x}", hash_of_text(&json!([version, SOURCES]).to_string()));
-    let cache = cache_folder()?;
+    // Every compiled worker has a folder of its own.
+    let cache = cache_folder()?.join("workers");
     let folder = cache.join(&key);
     let worker = folder.join(".lake/build/bin/loial-worker");
     let done = folder.join("done");

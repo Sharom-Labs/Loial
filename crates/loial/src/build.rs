@@ -16,6 +16,7 @@ use crate::plan::{Plan, Plans, in_parallel};
 use crate::project::{Cache, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::settings::Settings;
+use crate::store::{Entry, Store, StoreMode, file_name};
 use crate::usage::wait_with_usage;
 use crate::worker::{Answer, Event, Worker};
 use crate::workspace::{LeanArguments, Workspace};
@@ -80,6 +81,8 @@ pub struct Summary {
     pub files: usize,
     pub finished_before: usize,
     pub built: usize,
+    /// Files that another worktree has built from the same content.
+    pub from_store: usize,
     pub unfinished: Vec<Unfinished>,
     /// Proofs that were replayed instead of searched.
     pub replayed: u64,
@@ -128,6 +131,13 @@ struct Kind {
     /// By name, as JSON.
     options: String,
     arguments: Vec<String>,
+}
+
+impl Kind {
+    /// As a text, for comparing two worktrees.
+    fn describe(&self) -> String {
+        json!([self.is_module, self.options, self.arguments]).to_string()
+    }
 }
 
 /// What a resident process keeps from one build to the next. Without one, a build starts with nothing.
@@ -225,6 +235,7 @@ struct Build<'request> {
     /// The files that this build has checked.
     built: HashSet<String>,
     cache: Arc<Cache>,
+    store: Option<Store>,
     ready: Vec<usize>,
     /// Files that a worker has refused because of what other files have left in the process.
     refused: HashSet<usize>,
@@ -292,6 +303,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         (summary, more) = build_with(request, &exact, kept, asker)?;
         summary.finished_before = last.finished_before;
         summary.built += last.built;
+        summary.from_store += last.from_store;
         summary.elapsed += last.elapsed;
         summary.processor_time += last.processor_time;
         summary.peak_private_bytes = summary.peak_private_bytes.max(last.peak_private_bytes);
@@ -360,6 +372,7 @@ fn build_with(
         finished: Vec::new(),
         built: HashSet::new(),
         cache,
+        store: open_store(request),
         ready: Vec::new(),
         refused: HashSet::new(),
         unknown_state: Vec::new(),
@@ -386,6 +399,9 @@ fn build_with(
     build.find_moved_recordings()?;
     let result = build.run();
     write_notes(&request.root, &build.notes)?;
+    if let Some(store) = &build.store {
+        store.sweep();
+    }
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
     result?;
     build.look_for_axioms()?;
@@ -455,7 +471,7 @@ impl Build<'_> {
     fn say_progress(&mut self) {
         if self.said.elapsed() > Duration::from_secs(10) {
             self.said = Instant::now();
-            let done = self.summary.finished_before + self.summary.built;
+            let done = self.summary.finished_before + self.summary.from_store + self.summary.built;
             let failed = self.summary.unfinished.len();
             let failed = if failed == 0 { String::new() } else { format!(", {failed} failed") };
             (self.say)(&format!("{done} of {} files are finished{failed}", self.summary.files));
@@ -507,9 +523,12 @@ impl Build<'_> {
             self.open_imports.push(open.len());
         }
         self.find_chains();
-        for module in modules {
-            if self.interfaces[module].is_none() && self.open_imports[module] == 0 {
-                self.add_ready(module);
+        let is_ready = |&module: &usize| self.interfaces[module].is_none() && self.open_imports[module] == 0;
+        let ready: Vec<usize> = modules.into_iter().filter(is_ready).collect();
+        for module in ready {
+            match self.take_from_store(module)? {
+                Some(interface) => self.finish(module, interface)?,
+                None => self.add_ready(module),
             }
         }
         Ok(())
@@ -676,11 +695,69 @@ impl Build<'_> {
                         self.summary.finished_before += 1;
                         open.push((importer, inputs.interface(record.outputs.parts.clone())));
                     }
-                    _ => self.add_ready(importer),
+                    _ => match self.take_from_store(importer)? {
+                        Some(interface) => open.push((importer, interface)),
+                        None => self.add_ready(importer),
+                    },
                 }
             }
+            self.say_progress();
         }
         Ok(())
+    }
+
+    /// Takes the compiled files of a module from the store, if another worktree has built it from the same content.
+    fn take_from_store(&mut self, module: usize) -> Result<Option<Interface>, String> {
+        let Some(store) = self.store.as_ref().filter(|_| self.request.settings.store == StoreMode::On) else {
+            return Ok(None);
+        };
+        if self.is_fresh(module) || !self.plan.is_open(module) || self.plan.only_lake(module).is_some() {
+            return Ok(None);
+        }
+        let inputs = self.inputs(module)?;
+        let new = self.new_folder(module)?;
+        let entry = match store.take(self.name(module), &inputs, &self.kind(module).describe(), &new) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(None),
+            Err(problem) => {
+                (self.say)(&problem);
+                self.write_log(&json!({"step": "damaged entry", "problem": problem}))?;
+                return Ok(None);
+            }
+        };
+        let name = self.name(module).to_string();
+        add_note(&self.request.root, &name, &entry.note)?;
+        self.place_files(module, &inputs, &entry.outputs, &entry.log)?;
+        let path = self.recording_path(module);
+        if entry.has_recordings {
+            create_parent(&path)?;
+            at(std::fs::rename(new.join(file_name("cbor")), &path), &path)?;
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        self.notes.insert(name.clone(), entry.note);
+        self.built.insert(name);
+        self.summary.from_store += 1;
+        self.write_log(&json!({"step": "from the store", "module": self.name(module)}))?;
+        Ok(Some(inputs.interface(entry.outputs.parts)))
+    }
+
+    /// Lets other worktrees use what this build has made of a module. `outputs` are the hashes of its files, which are in
+    /// their places by now. A problem is no reason to stop.
+    fn put_into_store(&mut self, module: usize, inputs: &Inputs, entry: &Entry) -> Result<(), String> {
+        let Some(store) = &self.store else { return Ok(()) };
+        // Another worktree can have other versions of the files that this one has read.
+        if !entry.note.files_read.is_empty() || !self.plan.is_open(module) {
+            return Ok(());
+        }
+        let files = |extension: &str| match extension {
+            "c" => self.plan.code_path(module),
+            "cbor" => self.recording_path(module),
+            other => self.plan.compiled_path(module, other),
+        };
+        let result = store.put(self.name(module), inputs, &self.kind(module).describe(), entry, &files);
+        result.or_else(|problem| self.write_log(&json!({"step": "no entry for the store", "problem": problem})))
     }
 
     fn fail(&mut self, module: usize, reason: Option<String>, messages: Vec<Value>) {
@@ -1341,85 +1418,88 @@ impl Build<'_> {
         if details["ok"] == true {
             add_note(&self.request.root, self.name(module), &note)?;
         }
-        if !self.take_files(module, inputs, details["ok"] == true, messages)? {
-            return Ok(());
-        }
+        let is_accepted = details["ok"] == true;
+        let Some((outputs, log)) = self.take_files(module, &inputs, is_accepted, messages)? else { return Ok(()) };
         self.summary.replayed += note.replayed;
         self.built.insert(self.name(module).to_string());
-        self.notes.insert(self.name(module).to_string(), note);
+        self.notes.insert(self.name(module).to_string(), note.clone());
         let path = self.recording_path(module);
-        if recordings.is_empty() {
+        let has_recordings = !recordings.is_empty();
+        if has_recordings {
+            let lean_version = self.plan.workspace.lean_version.clone();
+            at(RecordingFile::new(lean_version, recordings).write(&path), &path)?;
+        } else {
             let _ = std::fs::remove_file(&path);
-            return Ok(());
         }
-        let lean_version = self.plan.workspace.lean_version.clone();
-        at(RecordingFile::new(lean_version, recordings).write(&path), &path)
+        self.put_into_store(module, &inputs, &Entry { outputs, log, note, has_recordings })
     }
 
-    /// Puts the new files of a module where Lake wants them. Returns whether the module is finished.
+    /// Puts the new files of a module where Lake wants them, and goes on with its importers. Returns the hashes of the files and
+    /// what Lean has said, or nothing if the module isn't finished.
     fn take_files(
         &mut self,
         module: usize,
-        inputs: Inputs,
+        inputs: &Inputs,
         is_accepted: bool,
         messages: Vec<Value>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<(Outputs, Vec<Value>)>, String> {
         let new = self.new_folder(module)?;
-        let source = &self.plan.modules[module];
-        if std::fs::read_to_string(&source.source.path).ok().map(|text| source_hash(&text)) != Some(source.source.hash)
-        {
+        let source = self.plan.modules[module].source.clone();
+        if std::fs::read_to_string(&source.path).ok().map(|text| source_hash(&text)) != Some(source.hash) {
             self.fail(module, Some("the file has changed during the build".into()), Vec::new());
-            return Ok(false);
+            return Ok(None);
         }
-        let extensions = if source.source.header.is_module { &PARTS[..] } else { &PARTS[..1] };
-        let is_written = extensions.iter().chain(&["ilean", "c"]).all(|part| new.join(format!("M.{part}")).is_file());
+        let extensions = if source.header.is_module { &PARTS[..] } else { &PARTS[..1] };
+        let is_written = extensions.iter().chain(&["ilean", "c"]).all(|part| new.join(file_name(part)).is_file());
         if !is_accepted || !is_written {
             let is_error = |message: &Value| message["severity"] == "error";
             let reason = (!messages.iter().any(is_error)).then(|| "Lean ended without a result".to_string());
             self.fail(module, reason, messages);
-            return Ok(false);
+            return Ok(None);
         }
         self.summary.warnings += messages.iter().filter(|message| message["severity"] == "warning").count();
+        let hash = |extension: &&str| {
+            let path = new.join(file_name(extension));
+            at(std::fs::read(&path), &path).map(|content| hash_of_bytes(&content))
+        };
+        let parts = extensions.iter().map(hash).collect::<Result<Vec<u64>, _>>()?;
+        let outputs = Outputs { parts, ilean: hash(&"ilean")?, c: hash(&"c")? };
+        let file = source.path.strip_prefix(&self.plan.package(module).folder).unwrap_or(&source.path);
+        let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, file)).collect();
+        self.place_files(module, inputs, &outputs, &log)?;
+        let _ = std::fs::remove_dir_all(&new);
+        self.summary.built += 1;
+        self.finish(module, inputs.interface(outputs.parts.clone()))?;
+        self.say_progress();
+        Ok(Some((outputs, log)))
+    }
+
+    /// Moves the files of a module from its new folder to where Lake wants them, and writes the record.
+    fn place_files(&mut self, module: usize, inputs: &Inputs, outputs: &Outputs, log: &[Value]) -> Result<(), String> {
+        let new = self.new_folder(module)?;
         // As long as there is no record, the module isn't finished.
         let record = self.plan.compiled_path(module, "trace");
         if record.exists() {
             at(std::fs::remove_file(&record), &record)?;
         }
-        let place = |extension: &str, path: PathBuf| -> Result<u64, String> {
-            let from = new.join(format!("M.{extension}"));
-            let hash = hash_of_bytes(&at(std::fs::read(&from), &from)?);
+        let place = |extension: &str, hash: u64, path: PathBuf| -> Result<(), String> {
             create_parent(&path)?;
-            at(std::fs::rename(&from, &path), &path)?;
-            write_hash(&path, hash)?;
-            Ok(hash)
+            at(std::fs::rename(new.join(file_name(extension)), &path), &path)?;
+            write_hash(&path, hash)
         };
-        let mut parts = Vec::new();
-        for part in extensions {
-            parts.push(place(part, self.plan.compiled_path(module, part))?);
+        for (hash, part) in outputs.parts.iter().zip(PARTS) {
+            place(part, *hash, self.plan.compiled_path(module, part))?;
         }
-        let ilean = place("ilean", self.plan.compiled_path(module, "ilean"))?;
-        let c = place("c", self.plan.code_path(module))?;
-        let outputs = Outputs { parts, ilean, c };
-        let file = source
-            .source
-            .path
-            .strip_prefix(&self.plan.package(module).folder)
-            .unwrap_or(&source.source.path)
-            .to_path_buf();
-        let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, &file)).collect();
-        let text = Record::to_json(&inputs, &outputs, &log).to_string();
-        let unfinished = new.join("M.trace");
-        at(std::fs::write(&unfinished, text), &unfinished)?;
+        place("ilean", outputs.ilean, self.plan.compiled_path(module, "ilean"))?;
+        place("c", outputs.c, self.plan.code_path(module))?;
+        let unfinished = new.join(file_name("trace"));
+        at(std::fs::write(&unfinished, Record::to_json(inputs, outputs, log).to_string()), &unfinished)?;
         at(std::fs::rename(&unfinished, &record), &record)?;
-        let _ = std::fs::remove_dir_all(&new);
         if self.plan.faulty.contains_key(self.name(module)) {
             let name = self.name(module).to_string();
             Arc::make_mut(&mut self.plan).faulty.remove(&name);
         }
-        self.summary.built += 1;
-        self.finish(module, inputs.interface(outputs.parts))?;
-        self.say_progress();
-        Ok(true)
+        Ok(())
     }
 
     fn start_empty_worker(&self, jobs: usize) -> Result<Worker, String> {
@@ -1503,7 +1583,8 @@ impl Build<'_> {
             let name = self.name(module).to_string();
             let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);
             let note = Note { inputs: inputs.hash, made_by: FORMAT, milliseconds, ..Note::default() };
-            if self.take_files(module, inputs, is_accepted, messages)? {
+            // The store doesn't get these, because nobody knows which other files `lean` has read.
+            if self.take_files(module, &inputs, is_accepted, messages)?.is_some() {
                 self.notes.insert(name, note);
             }
         }
@@ -1541,6 +1622,14 @@ impl Build<'_> {
         let messages = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
         Ok((status.success(), messages, usage))
     }
+}
+
+fn open_store(request: &BuildRequest) -> Option<Store> {
+    let settings = &request.settings;
+    let folder = settings.store_folder.as_ref().filter(|_| settings.store != StoreMode::Off)?;
+    let has_proofs = request.recordings == Recorded::Proofs;
+    let version = json!([settings.worker_version(), settings.arguments, has_proofs]);
+    Some(Store::new(folder, &version, settings.store_megabytes * 1_000_000))
 }
 
 fn create_parent(path: &Path) -> Result<(), String> {

@@ -9,6 +9,7 @@ use crate::experiment::Recorded;
 use crate::project::Cache;
 use crate::service::{Asker, CheckRequest, Service};
 use crate::settings::{Settings, project_root};
+use crate::store::StoreMode;
 use crate::summary::{summary_to_json, summary_to_text};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -153,6 +154,7 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
     let question = json!({
         "command": "build", "targets": files, "since": since, "importers": request.importers, "fresh": request.fresh,
         "recordings": recordings, "recordingsFrom": request.recordings_from, "jobs": request.settings.jobs.count(), "here": here, "json": json,
+        "store": request.settings.store.name(),
     });
     let answers = talk(connect(&Place::of(&request.root)?, &request.root)?, &question)?;
     let (Some(text), Some(code)) = (answers[0]["text"].as_str(), answers[0]["code"].as_u64()) else {
@@ -455,7 +457,11 @@ fn build_for(shared: &Shared, request: &Value, connection: &Mutex<Connection>) -
         recordings: Recorded::choose(request["recordings"].as_str())?,
         recordings_from: request["recordingsFrom"].as_str().map(PathBuf::from),
         fresh: request["fresh"] == true,
-        settings: Settings::read(&shared.root, Some(&jobs.to_string()))?,
+        settings: Settings {
+            // The process that asks has read its own environment, and this one may have another.
+            store: StoreMode::from_name(request["store"].as_str().unwrap_or_default())?,
+            ..Settings::read(&shared.root, Some(&jobs.to_string()))?
+        },
     };
     let say = |line: &str| {
         if let Ok(mut connection) = connection.lock() {

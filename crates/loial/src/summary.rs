@@ -24,6 +24,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "files": summary.files,
         "finishedBefore": summary.finished_before,
         "built": summary.built,
+        "fromStore": summary.from_store,
         "replayed": summary.replayed,
         "incompleteUses": summary.incomplete_uses,
         "recordingsProblem": summary.recordings_problem,
@@ -83,8 +84,10 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
         0 => String::new(),
         count => format!("; {count} proofs replayed, checked by the kernel (--fresh runs their texts)"),
     };
+    let shared =
+        if summary.from_store == 0 { String::new() } else { format!(", {} from the store", summary.from_store) };
     lines.push(format!(
-        "{state}: {} files, {} built, {} up to date{warnings}{replayed}; {:.1} s, {:.1} s of processor time ({:.1} cores), {:.1} GB",
+        "{state}: {} files, {} built{shared}, {} up to date{warnings}{replayed}; {:.1} s, {:.1} s of processor time ({:.1} cores), {:.1} GB",
         summary.files,
         summary.built,
         summary.finished_before,

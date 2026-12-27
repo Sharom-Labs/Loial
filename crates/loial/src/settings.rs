@@ -1,8 +1,10 @@
 //! What a project and a machine set for `loial check`.
 
-use crate::install::worker_for;
+use crate::install::{cache_folder, worker_for, worker_version};
 use crate::jobs::{Jobs, VARIABLE};
+use crate::project::stamp;
 use crate::setup::read_setup;
+use crate::store::StoreMode;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +14,12 @@ pub const PROJECT_FILE: &str = "loial.json";
 
 /// Names a file with settings for this machine. Otherwise, `.config/loial/settings.json` in the home folder is read.
 pub const MACHINE_FILE_VARIABLE: &str = "LOIAL_SETTINGS";
+
+/// What builds do with the store, if it isn't what the settings say: `on`, `write`, or `off`.
+pub const STORE_VARIABLE: &str = "LOIAL_STORE";
+
+/// The files of an entry share their blocks with those in the worktrees, so less than this is taken from the disk.
+const DEFAULT_STORE_MEGABYTES: u64 = 40_000;
 
 const DEFAULT_MEGABYTES: u64 = 2000;
 
@@ -40,6 +48,11 @@ pub struct Settings {
     pub still_seconds: u64,
     /// How many workers of this user may be busy at the same time. Zero means any number.
     pub busy_workers: u64,
+    /// What builds do with the files that all worktrees share.
+    pub store: StoreMode,
+    pub store_folder: Option<PathBuf>,
+    /// Beyond this, the entries that weren't used for longest are removed.
+    pub store_megabytes: u64,
 }
 
 impl Settings {
@@ -61,7 +74,17 @@ impl Settings {
             None => Ok(default),
             Some(value) => value.as_u64().ok_or_else(|| format!("\"{key}\" has to be a number")),
         };
+        let store = std::env::var(STORE_VARIABLE).ok().filter(|name| !name.is_empty());
+        let store = StoreMode::from_name(store.as_deref().or(machine["store"].as_str()).unwrap_or("on"))?;
+        // A project whose files are to be checked in its own folder stays one, whatever the variable says.
+        let only_writes = texts(&machine, "store_only_write")?;
+        let is_this = |folder: &String| Path::new(folder).canonicalize().is_ok_and(|folder| folder == root);
+        let only_writes = store == StoreMode::On && only_writes.iter().any(is_this);
         Ok(Settings {
+            store: if only_writes { StoreMode::Write } else { store },
+            store_folder: (machine["store_folder"].as_str().map(PathBuf::from))
+                .or_else(|| Some(cache_folder().ok()?.join("store"))),
+            store_megabytes: number(&machine, "store_megabytes", DEFAULT_STORE_MEGABYTES)?,
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &project["jobs"])?,
             arguments: texts(&project, "arguments")?,
             axioms: texts(&project, "axioms")?,
@@ -81,6 +104,11 @@ impl Settings {
 
     pub fn worker(&self, root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
         self.worker.clone().map_or_else(|| worker_for(root, say), Ok)
+    }
+
+    /// Which worker makes the compiled files. A chosen one can change without a change of Loial.
+    pub fn worker_version(&self) -> String {
+        self.worker.as_ref().map_or_else(worker_version, |path| format!("{path:?} {:?}", stamp(path)))
     }
 
     /// A command that is started as this machine wants it.

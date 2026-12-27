@@ -142,6 +142,16 @@ impl Inputs {
         self.parts.iter().map(Tree::to_json).collect()
     }
 
+    /// The same without the place of the source file, for comparing two folders.
+    pub fn content(&self) -> Value {
+        let is_source = |place: usize| place == 3;
+        let part = |(place, part): (usize, &Tree)| match part {
+            Tree::Leaf((_, hash)) if is_source(place) => Tree::Leaf(("source".into(), *hash)).to_json(),
+            part => part.to_json(),
+        };
+        self.parts.iter().enumerate().map(part).collect()
+    }
+
     /// What importers see after the module was made.
     pub fn interface(&self, parts: Vec<u64>) -> Interface {
         Interface { parts, imports: self.imported }
