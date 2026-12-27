@@ -599,6 +599,13 @@ replay, too. A small project showed three different losses:
   replay makes none. Modules that only such helpers use are recorded and noted like the others. So a replayed file can have more
   entries in `extraModUses` than one built from its text, but they stand for modules that the other file uses, too.
 
+- **Equation theorems with two names.** A replay derives the theorems again that the search had derived, such as `f.eq_1`. Lean
+  makes them private where the file imports `f` without passing it on. If another import already had the public `f.eq_1`, a
+  replay took that one, and the private ones were missing, also in the public part of the compiled file. So two worktrees
+  could have different public parts from the same sources, in 176 of 5,551 files that both had built, and then everything
+  above was built again. Now a replay derives what this file would have. 30 of those files gave the same public part, byte
+  for byte, after a replay as after a search.
+
 Recorded short forms have the same line. A test compares the three lists of a replayed file with those after `--fresh`. We also
 compared 20 files of a library with 293 recorded blocks, in all extensions. The names and their places were the same, and no use
 was missing. What else differed is about the helpers, which a replay doesn't make, and linter warnings from inside of the blocks. The

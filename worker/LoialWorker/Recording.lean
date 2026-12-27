@@ -598,14 +598,18 @@ private partial def renameConstants (rename : Name → Name) (e : Expr) : Expr :
 private def toRecordedName (env : Environment) (name : Name) : Name :=
   if privateTo env.mainModule name then mkPrivateNameCore thisFile (privateToUserName name) else name
 
-/-- What was private in the file of the recording can have become public when it moved. -/
+/--
+What was private in the file of the recording can have become public when it moved. Not so theorems that Lean derives, such as
+`f.eq_1`: whether they are private depends on how this file sees `f`, and Lean makes its own ones even if an import has
+the public ones.
+-/
 private def ofRecordedName (env : Environment) (name : Name) : Name :=
   if !privateTo thisFile name then
     name
   else
     let known := privateToUserName name
     let here := mkPrivateNameCore env.mainModule known
-    if !env.contains here && env.contains known then known else here
+    if !env.contains here && !isReservedName env here && env.contains known then known else here
 
 /-- A closed proof for these variables. A value of `let` in it is that of the variable, since the statements are the same. -/
 private def applyClosed? (proof : Expr) (locals : Array Expr) : Option Expr := do

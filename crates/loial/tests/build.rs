@@ -1882,3 +1882,29 @@ fn proofs_in_a_goal_count_by_their_statements() {
         assert!(replayed == 0 || before == pair, "{name}");
     }
 }
+
+/// Where a file doesn't pass an import on, Lean derives private equation theorems for the functions from there, even if
+/// another import already has public ones.
+#[test]
+#[ignore = "needs a built worker"]
+fn a_replay_derives_the_same_equations() {
+    let project = Project::new("equations");
+    let function = "\n@[expose] def total : List Nat → Nat\n  | [] => 0\n  | first :: rest => first + total rest\n";
+    project.write_module("Base", &format!("{BASE}{function}"));
+    // The proof can name the function, but the statement can't.
+    let theorem = "theorem NAME (a : Nat) : ∃ n, n = a := ⟨total [a], by simp [total]⟩\n";
+    project.write_module("Middle", &format!("{MIDDLE}\n{}", theorem.replace("NAME", "one")));
+    let leaf = theorem.replace("NAME", "other");
+    project
+        .write_module("Leaf", &format!("module\n\nimport Small.Middle\nimport Small.Base\n\npublic section\n\n{leaf}"));
+    assert_eq!(project.loial(&[]).0, 0);
+    let compiled = |name: &str| project.folder.join(".lake/build/lib/lean/Small").join(name);
+    for name in ["Middle", "Leaf"] {
+        let searched = std::fs::read(compiled(&format!("{name}.olean"))).unwrap();
+        std::fs::remove_file(compiled(&format!("{name}.trace"))).unwrap();
+        let (code, answer) = project.loial(&[&format!("Small/{name}.lean")]);
+        assert_eq!((code, &answer["built"]), (0, &Value::from(1)));
+        assert_ne!(answer["replayed"], 0);
+        assert!(std::fs::read(compiled(&format!("{name}.olean"))).unwrap() == searched, "{name} differs");
+    }
+}
