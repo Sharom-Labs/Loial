@@ -87,8 +87,9 @@ public structure ReadModules where
   private known : IO.Ref (Std.HashMap String ReadModule)
   /-- The modules that Lean's search path finds, again by name. Every import looks here. -/
   private byName : IO.Ref (Std.HashMap Name ReadModule)
-  /-- What is known about the modules with the keys that are in use. -/
-  private ids : IO.Ref (Std.HashMap (Name × String) Nat)
+  /-- What is known about all modules with the keys that were in use. It takes a look at every entry of a module. -/
+  private factsOfAll : IO.Ref (Std.HashMap (Name × String) ModuleFacts)
+  /-- Those with the keys that are in use now. -/
   private facts : IO.Ref (Std.HashMap Name ModuleFacts)
   /-- For the current request. Modules that aren't listed are found by Lean's search path. -/
   private sources : IO.Ref (Std.HashMap Name ModuleSource)
@@ -121,8 +122,8 @@ public def ReadModules.withArtifacts (modules : ReadModules) (artifacts : NameMa
 
 public def ReadModules.new (artifacts : NameMap ImportArtifacts) : IO ReadModules :=
   return {
-    artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, ids := ← IO.mkRef {}, facts := ← IO.mkRef {}
-    sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxOfOwn := ← IO.mkRef {}
+    artifacts, known := ← IO.mkRef {}, byName := ← IO.mkRef {}, factsOfAll := ← IO.mkRef {}
+    facts := ← IO.mkRef {}, sources := ← IO.mkRef {}, origins := ← IO.mkRef {}, syntaxOfOwn := ← IO.mkRef {}
     ownModules := ← IO.mkRef {} }
 
 /--
@@ -251,11 +252,15 @@ private def ReadModules.factsOf (modules : ReadModules) (name : Name) : IO Modul
     | none =>
       let origin := (← modules.origins.get).getD name ""
       pure <| if (← modules.ownModules.get).contains name then s!"{name}@{origin}" else name.toString
-  let read ← modules.get name
-  let (initializes, definesSyntax) := read.traits?.getD (traitsOf read)
-  let id := (← modules.ids.get)[(name, key)]?.getD (← modules.ids.get).size
-  modules.ids.modify (·.insert (name, key) id)
-  let facts := { id, key, print := fingerprintText s!"{name} {key}", initializes, definesSyntax }
+  let facts ← match (← modules.factsOfAll.get)[(name, key)]? with
+    | some known => pure known
+    | none =>
+      let read ← modules.get name
+      let (initializes, definesSyntax) := read.traits?.getD (traitsOf read)
+      let id := (← modules.factsOfAll.get).size
+      let facts := { id, key, print := fingerprintText s!"{name} {key}", initializes, definesSyntax }
+      modules.factsOfAll.modify (·.insert (name, key) facts)
+      pure facts
   modules.facts.modify (·.insert name facts)
   return facts
 
