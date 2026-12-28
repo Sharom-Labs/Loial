@@ -100,15 +100,18 @@ fn files_that_import_mathlib_share_a_process() {
             let head = if is_module { "module\n\n" } else { "" };
             // The linter for overlapping instances looks at these.
             let text = "theorem same {G : Type} [Group G] [CommGroup G] (g : G) : g = g := rfl\n";
-            std::fs::write(path("lean"), format!("{head}import Mathlib\n\n{text}")).unwrap();
-            let request = json!({
-                "command": "check", "id": 1, "source": path("lean"), "setup": setup(name, is_module),
+            let file = format!("{head}import Mathlib\n\n{text}");
+            std::fs::write(path("lean"), &file).unwrap();
+            let mut request = json!({
+                "command": "check", "id": 1, "source": path("lean"), "text": file, "setup": setup(name, is_module),
                 "olean": path("olean"), "ilean": path("ilean"), "c": path("c"), "recordings": [],
             });
             let answer = worker.ask(&request, LIMIT).unwrap();
             assert_eq!(answer.value["ok"], true, "{name}, {is_module}: {}", answer.value);
             for option in ["set_option warningAsError true in\n", "#guard_msgs in\n"] {
-                std::fs::write(path("lean"), format!("{head}import Mathlib\n\n{option}{text}")).unwrap();
+                let file = format!("{head}import Mathlib\n\n{option}{text}");
+                std::fs::write(path("lean"), &file).unwrap();
+                request["text"] = file.into();
                 let answer = worker.ask(&request, LIMIT).unwrap();
                 assert_eq!(answer.value["needsLean"], true, "{option}: {}", answer.value);
             }

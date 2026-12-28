@@ -107,8 +107,12 @@ impl Case {
         Experiment::run(&configuration, &runs[0], Method::Standard).unwrap();
         Experiment::run(&configuration, &runs[1], Method::Loial).unwrap();
         write_facts(&configuration, &runs).unwrap();
-        let results = |run: &String| read_results(&configuration.output.join(run).join("results.jsonl"));
-        let (lean, loial) = (results(&runs[0]), results(&runs[1]));
+        let path = |run: &String| configuration.output.join(run).join("results.jsonl");
+        let (lean, loial) = (read_results(&path(&runs[0])), read_results(&path(&runs[1])));
+        // Then `lean` has checked the file, and the answers agree whatever Loial would say.
+        let mut left_to_lean = lines_of(&path(&runs[1]), "fallback");
+        left_to_lean.retain(|line| !self.optional_list("left_to_lean").contains(&module_in(line)));
+        assert!(left_to_lean.is_empty(), "{}: Loial hasn't checked a file: {left_to_lean:?}", self.name);
         let mut different = Vec::new();
         for module in self.list("check").iter().filter(|module| lean[*module] && loial[*module]) {
             let facts = |run: &String| read_facts(&configuration.output, run, module).unwrap();
@@ -174,10 +178,17 @@ impl Drop for Case {
 }
 
 fn read_results(path: &Path) -> Results {
+    lines_of(path, "check").iter().map(|line| (module_in(line), line["ok"] == true)).collect()
+}
+
+fn lines_of(path: &Path, step: &str) -> Vec<Value> {
     let text = std::fs::read_to_string(path).unwrap();
     let lines = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
-    let checks = lines.filter(|line| line["step"] == "check");
-    checks.map(|line| (line["module"].as_str().unwrap().to_string(), line["ok"] == true)).collect()
+    lines.filter(|line| line["step"] == step).collect()
+}
+
+fn module_in(line: &Value) -> String {
+    line["module"].as_str().unwrap().into()
 }
 
 #[test]

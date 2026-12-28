@@ -530,10 +530,13 @@ impl Experiment<'_> {
     }
 
     fn request(&self, check: &Check) -> Result<Value, String> {
+        let source = &self.graph.modules[check.file].source;
+        let text = std::fs::read_to_string(source).map_err(|problem| format!("{}: {problem}", source.display()))?;
         Ok(json!({
             "command": "check",
             "id": check.file,
-            "source": self.graph.modules[check.file].source,
+            "source": source,
+            "text": text,
             "setup": check.setup,
             "olean": self.output_path(check.file, "olean")?,
             "ilean": self.output_path(check.file, "ilean")?,

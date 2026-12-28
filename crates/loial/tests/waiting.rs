@@ -80,9 +80,10 @@ fn command() -> Command {
 fn check(root: &Path, number: u64) -> Value {
     let path = |extension: &str| root.join(format!("A{number}.{extension}"));
     let theorems = (0..40).map(|theorem| format!("theorem t{theorem} (n : Nat) : n + 0 = n := by\n  simp\n"));
-    std::fs::write(path("lean"), format!("module\n{}", theorems.collect::<String>())).unwrap();
+    let text = format!("module\n{}", theorems.collect::<String>());
+    std::fs::write(path("lean"), &text).unwrap();
     json!({
-        "command": "check", "id": number, "source": path("lean"), "setup": setup(&format!("A{number}")),
+        "command": "check", "id": number, "source": path("lean"), "text": text, "setup": setup(&format!("A{number}")),
         "olean": path("olean"), "ilean": path("ilean"), "c": path("c"), "recordings": [],
     })
 }

@@ -6,5 +6,8 @@
  "check": [
   "F1"
  ],
+ "left_to_lean": [
+  "F1"
+ ],
  "jobs": 1
 }

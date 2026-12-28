@@ -168,7 +168,7 @@ fn a_worker_keeps_below_the_size_of_its_pool() {
             let path = |extension: &str| root.join(format!("Slow{number}.{extension}"));
             std::fs::write(path("lean"), slow_file()).unwrap();
             let request = json!({
-                "command": "check", "id": number, "source": path("lean"), "setup": setup(&format!("Slow{number}")),
+                "command": "check", "id": number, "source": path("lean"), "text": slow_file(), "setup": setup(&format!("Slow{number}")),
                 "olean": path("olean"), "ilean": path("ilean"), "c": path("c"), "recordings": [],
             });
             worker.send(&request).unwrap();

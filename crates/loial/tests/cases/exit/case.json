@@ -4,5 +4,8 @@
  "check": [
   "F"
  ],
+ "left_to_lean": [
+  "F"
+ ],
  "jobs": 1
 }
