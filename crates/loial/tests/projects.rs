@@ -179,6 +179,12 @@ fn names_that_differ_in_upper_and_lower_case() {
     assert!(!project.lake(&["build"]));
     project.expect("build", 2, &["no package has the module x"]);
     project.expect("check P.lean", 1, &["no package has the module x"]);
+    // Both names are modules, of two libraries.
+    let both = format!("defaultTargets = [\"P\"]\n{}{}{}", library("P", ""), library("X", ""), library("x", ""));
+    project.write("lakefile.toml", &format!("name = \"p\"\n{both}"));
+    project.write("P.lean", "import x\nimport X\ntheorem p : 1 + 1 = 2 := sum\n");
+    project.expect("build", 2, &["differ only in upper and lower case"]);
+    project.expect("check P.lean", 2, &["differ only in upper and lower case"]);
 }
 
 /// As Lake does, for files and folders.

@@ -194,8 +194,31 @@ impl Plan {
         for target in targets {
             plan.add(target, &mut found)?;
         }
+        plan.check_case()?;
         plan.find_includes();
         Ok(plan)
+    }
+
+    /// If the file system doesn't tell `x` from `X`, two modules with these names can have the same source, and always have the same
+    /// compiled files.
+    fn check_case(&self) -> Result<(), String> {
+        let mut known = HashMap::new();
+        for (number, module) in self.modules.iter().enumerate().filter(|&(number, _)| self.is_own(number)) {
+            let name = (self.library(number).package, module.name.to_lowercase());
+            let Some(&other) = known.get(&name) else {
+                known.insert(name, number);
+                continue;
+            };
+            let other = &self.modules[other];
+            if cfg!(target_os = "macos") || other.source.stamp == module.source.stamp {
+                return Err(format!(
+                    "the modules {} and {} differ only in upper and lower case, so their compiled files are the same for the file \
+                     system. Give one of them another name",
+                    other.name, module.name
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The plan for the files as they are now, or `None` if it has to be made again because an import has changed or a

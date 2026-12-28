@@ -59,6 +59,7 @@ These are the changes since the last published commit, ce88282:
 - An answer names both `sorry` and additional axioms, not only the first kind. `debug.skipKernelTC` counts as not proved, too.
 - If a compiled file was damaged, `loial check` says "not checked", and which one it is. It said "rejected".
 - `loial check` could say "was initialized for another file" although nothing was wrong, if several projects shared the server.
+- Modules of two libraries whose names differ only in upper and lower case are refused on macOS, where their compiled files are the same.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,
