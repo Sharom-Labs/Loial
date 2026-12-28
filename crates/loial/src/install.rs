@@ -4,7 +4,8 @@
 //! project needs it for the first time. All projects and worktrees of a user share the result.
 
 use crate::lake::hash_of_text;
-use crate::resident::private_folder;
+use crate::resident::{folder_of_user, private_folder};
+use crate::workspace::toolchain_of;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -82,7 +83,7 @@ fn finished(folder: &Path) -> Option<PathBuf> {
 
 /// Finds the worker for the project, and builds it if it isn't there.
 pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
-    let toolchain = std::fs::read_to_string(root.join("lean-toolchain")).unwrap_or_default().trim().to_string();
+    let toolchain = toolchain_of(root);
     // The name of a release always means the same, and asking Lean takes longer than reading a file.
     let is_fixed = toolchain.starts_with("leanprover/lean4:") && std::env::var_os("ELAN_TOOLCHAIN").is_none();
     let version = if is_fixed { toolchain.clone() } else { version_of_lean(root)? };
@@ -102,7 +103,7 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     });
     // For example in a container that can't write there. Then the worker stays as long as other temporary files.
     let (cache, lock) = opened.or_else(|reason| {
-        let cache = private_folder(&std::env::temp_dir()).map(|folder| folder.join("workers"));
+        let cache = private_folder(&folder_of_user(&std::env::temp_dir())).map(|folder| folder.join("workers"));
         let opened = cache.ok().and_then(|cache| Some((open(&cache).ok()?, cache)));
         opened.map(|(lock, cache)| (cache, lock)).ok_or(format!("there is no folder for the worker: {reason}"))
     })?;

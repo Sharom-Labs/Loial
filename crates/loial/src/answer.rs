@@ -118,7 +118,7 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
     let count = |severity: &str| messages.iter().filter(|message| message["severity"] == severity).count();
     let mut parts = Vec::new();
     if let Some(reason) = report["reason"].as_str() {
-        parts.push(reason.to_string());
+        parts.push(reason.trim_end().to_string());
     }
     let gaps = |list: &Value| {
         let entries = list.as_array().into_iter().flatten();

@@ -120,6 +120,13 @@ impl Plan {
                 let path = workspace.libraries[library].source.join(relative_module_path(module, "lean"));
                 if !path.is_file() {
                     let by = importer.as_ref().map(|importer| format!(", imported by {importer}")).unwrap_or_default();
+                    let package = workspace.libraries[library].package;
+                    if package != 0 {
+                        return Err(format!(
+                            "the package {} has no module {module}{by}",
+                            workspace.packages[package].name
+                        ));
+                    }
                     // After a merge that removes files, that is often a generated list of all files.
                     let advice =
                         if by.is_empty() { "" } else { "; if the file was removed, the importing file is out of date" };
@@ -323,7 +330,7 @@ impl Plan {
             format!("`lake build @{package}`")
         };
         let name = &self.modules[module].name;
-        format!("{name} from the package {package} {problem}. Get it with {command}.")
+        format!("{name} from the package {package} {problem}. Get it with {command}")
     }
 }
 

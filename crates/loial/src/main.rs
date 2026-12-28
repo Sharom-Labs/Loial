@@ -16,45 +16,71 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
+Loial checks and builds Lean 4 projects that use Lake.
+
 usage:
-  loial build [OPTIONS] [FILE...]              build a Lake project from any of its folders, or only these files and what
-                                               they import. Lake accepts the result.
-      --since COMMIT                           build the files that differ from a commit, and what they import
-      --importers                              also build what imports the files
-      --fresh                                  replay no proofs, and build files again that have replayed ones
-      --recordings proofs | searches           as for `experiment`
-      --recordings-from FOLDER                 also replay what another checkout of the project has recorded
-      --json                                   for programs
-                                               Exit code: 0 finished, 1 rejected by Lean, 2 not checked
-  loial check [OPTIONS] [FILE...]              check files that are being edited, and everything that they import.
-                                               Without files: all that differ from the last commit.
-      --limit SECONDS                          for each command of a file (default 60)
-      --fresh                                  run the text of every proof, and reuse none
-      --importers                              also check the files that import the given ones and see a change
-      --full                                   show long messages completely, and warnings
-      --json                                   for programs
-                                               Exit code: 0 checked, 1 rejected by Lean, 2 not checked
-  loial stop [FOLDER | --all]                  end the resident process of a project, or the one for all projects
-  loial settings                               print the settings of the machine that count, as a file with comments
-  loial limits CONFIGURATION COSTS CORES MEGABYTES
-                                               show how long a build takes at least, and what limits it
-  loial experiment CONFIGURATION RUN standard | loial
-                                               check the files, and write the results to OUTPUT/RUN
-      --recordings proofs | searches           record finished proofs (default), which replay fastest, or only what
-                                               searches found, which takes little room. Without the option,
-                                               \"recordings\" in the configuration counts.
-  loial facts CONFIGURATION RUN...             write down what the compiled files of runs say
-  loial report CONFIGURATION REFERENCE RUN...  compare what runs cost and, after `facts`, what they have proved
-                                               Exit code: 1 if that isn't the same
-  loial show FILE                              print a file of recordings
+  loial check [OPTIONS] [FILE...]    check files that are being edited, and everything that they import.
+                                     Without files: all that differ from the last commit.
+      --importers                    also check the files that import the given ones and see a change
+      --fresh                        run the text of every proof, and reuse none
+      --strict                       reject `sorry` and axioms that aren't allowed
+      --limit SECONDS                for each command of a file (default 60)
+      --full                         show long messages completely, and warnings
+      --json                         for programs
+  loial build [OPTIONS] [FILE...]    build the project, or only these files and what they import.
+                                     It writes the compiled files that Lake expects.
+      --since COMMIT                 build the files that differ from a commit, and what they import
+      --importers                    also build what imports the files
+      --fresh                        replay no proofs, and build files again that have replayed ones
+      --strict                       fail if anything has `sorry` or an axiom that isn't allowed
+      --recordings proofs|searches   record finished proofs (default), which replay fastest, or only what searches
+                                     found, which takes little room
+      --recordings-from FOLDER       also replay what another checkout of the project has recorded
+      --json                         for programs
+  loial stop [FOLDER | --all]        end what runs in the background for a project, or everything
+  loial settings                     print the settings that count, as a file with comments
+  loial help development             show the commands for work on Loial itself
 options:
-  -j N, --jobs N                               use at most N cores in total. Otherwise the variable LOIAL_JOBS counts,
-                                               then `jobs` in the project's loial.toml, and then the machine's cores
-  -V, --version                                show the version of Loial, and the commit that it was built from";
+  -j N, --jobs N                     use at most N cores. Otherwise the variable LOIAL_JOBS counts, then `jobs` in the
+                                     project's loial.toml, and then the machine's cores
+  -V, --version                      show the version of Loial, and the commit that it was built from
+  -h, --help                         show this
+exit codes:
+  0  no errors. Only with --strict does this also mean proved. Otherwise, the output names what has `sorry` or an axiom
+     that isn't allowed
+  1  rejected by Lean, or, with --strict, not proved
+  2  not checked";
+
+const DEVELOPMENT_USAGE: &str = "\
+Commands for work on Loial itself. They can change at any time.
+
+usage:
+  loial experiment CONFIGURATION RUN standard | loial [--recordings proofs | searches]
+                                     check the files, and write the results to OUTPUT/RUN. Without the option,
+                                     \"recordings\" in the configuration counts.
+  loial facts CONFIGURATION RUN...   write down what the compiled files of runs say
+  loial report CONFIGURATION REFERENCE RUN...
+                                     compare what runs cost and, after `facts`, what they have proved.
+                                     Exit code: 1 if that isn't the same
+  loial limits CONFIGURATION COSTS CORES MEGABYTES
+                                     show how long a build takes at least, and what limits it
+  loial show FILE                    print a file of recordings";
+
+/// What to say about a command that isn't there.
+fn unknown(arguments: &[&str]) -> String {
+    let command =
+        arguments.first().map_or(String::new(), |command| format!("there is no command {command} of this form. "));
+    format!("{command}`loial --help` shows all commands")
+}
 
 fn main() -> ExitCode {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.iter().any(|argument| ["-h", "--help"].contains(&argument.as_str())) {
+    if arguments == ["help", "development"] {
+        println!("{DEVELOPMENT_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let asks_for_help = |argument: &String| ["-h", "--help"].contains(&argument.as_str());
+    if arguments.iter().any(asks_for_help) || arguments.is_empty() || arguments == ["help"] {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -97,7 +123,9 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
             "--fresh" => fresh = true,
             "--strict" => strict = true,
             "--json" => json = true,
-            _ if argument.starts_with('-') => return Err(format!("unknown option {argument}")),
+            _ if argument.starts_with('-') => {
+                return Err(format!("unknown option {argument}. `loial --help` shows all"));
+            }
             _ => files.push(PathBuf::from(argument)),
         }
     }
@@ -188,7 +216,9 @@ fn question(arguments: &[&str], jobs: Option<&str>) -> Result<Question, String> 
                 let seconds = arguments.next().and_then(|text| text.parse().ok()).filter(|seconds| *seconds > 0);
                 question.limit = Duration::from_secs(seconds.ok_or("--limit needs a number of seconds")?);
             }
-            _ if argument.starts_with('-') => return Err(format!("there is no option {argument}\n{USAGE}")),
+            _ if argument.starts_with('-') => {
+                return Err(format!("unknown option {argument}. `loial --help` shows all"));
+            }
             file => question.files.push(file.into()),
         }
     }
@@ -206,9 +236,10 @@ fn report_on(arguments: &[&str], jobs: Option<&str>) -> Result<String, String> {
             let recordings = match options {
                 [] => None,
                 ["--recordings", recordings] => Some(*recordings),
-                _ => return Err(USAGE.into()),
+                _ => return Err(DEVELOPMENT_USAGE.into()),
             };
-            let method = Method::from_name(method).ok_or_else(|| format!("there is no method {method}\n{USAGE}"))?;
+            let method =
+                Method::from_name(method).ok_or_else(|| format!("there is no method {method}\n{DEVELOPMENT_USAGE}"))?;
             Experiment::run(&Configuration::read(Path::new(configuration), jobs, recordings)?, name, method)?;
             Ok(String::new())
         }
@@ -218,6 +249,6 @@ fn report_on(arguments: &[&str], jobs: Option<&str>) -> Result<String, String> {
             Ok(String::new())
         }
         ["show", file] => Ok(RecordingFile::read(Path::new(file))?.to_string()),
-        _ => Err(USAGE.into()),
+        _ => Err(unknown(arguments)),
     }
 }

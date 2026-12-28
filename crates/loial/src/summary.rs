@@ -80,6 +80,7 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     let state = match (failed, summary.unproved.len()) {
         (0, 0) => "finished".to_string(),
         (0, count) if summary.strict => format!("built, but {count} not proved"),
+        (0, 1) => "built, but 1 file has `sorry` or an axiom that isn't allowed (--strict rejects that)".to_string(),
         (0, count) => {
             format!("built, but {count} files have `sorry` or axioms that aren't allowed (--strict rejects that)")
         }

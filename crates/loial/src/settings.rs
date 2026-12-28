@@ -161,6 +161,10 @@ pub fn project_root(file: &Path) -> Result<PathBuf, String> {
     let root = file.ancestors().skip(1).find(is_root);
     root.map(Path::to_path_buf).ok_or_else(|| {
         let folder = file.parent().unwrap_or(file);
-        format!("{} is in no Lake project: there is no lakefile there or above", folder.display())
+        format!(
+            "{} is in no Lake project: neither it nor a folder above has a lakefile. Go to the project's folder, or name a file \
+             in it",
+            folder.display()
+        )
     })
 }

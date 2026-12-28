@@ -1101,7 +1101,10 @@ impl Service {
             running.packages.extend(seen);
             return Ok(());
         }
-        check.asker.say(&format!("starting a worker for up to {jobs} cores"));
+        let own = settings.jobs.count();
+        let limit =
+            if own < jobs { format!(", which later checks share; this one uses at most {own}") } else { String::new() };
+        check.asker.say(&format!("starting a worker for up to {jobs} cores{limit}"));
         let mut command = Command::new(&worker);
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);

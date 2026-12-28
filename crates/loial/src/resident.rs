@@ -7,6 +7,7 @@ use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
+use crate::lake::hash_of_text;
 use crate::machine_settings::{SERVER_VARIABLE, STORE_VARIABLE};
 use crate::memory::{Pressure, own_bytes, pressure, set_spare};
 use crate::pool::Pool;
@@ -65,7 +66,7 @@ impl Place {
     /// The place of the process that serves a project, or of the one for all projects.
     fn of(root: Option<&Path>) -> Result<Place, String> {
         let problem = |problem: std::io::Error| format!("can't name its socket: {problem}");
-        let folder = private_folder(folder_for_sockets(&std::env::temp_dir()))?;
+        let folder = private_folder(&folder_for_sockets(&std::env::temp_dir()))?;
         // A new version of `loial` starts a new process, and so does a command that would find other programs.
         let program = std::env::current_exe().map_err(problem)?;
         let hash = |value: &dyn Fn(&mut DefaultHasher)| {
@@ -124,28 +125,38 @@ impl Place {
     }
 }
 
-/// A folder below that for temporary files, for everything of this user. Nobody else can open it.
-pub fn private_folder(temporary: &Path) -> Result<PathBuf, String> {
+/// Below the folder for temporary files, for everything of this user.
+pub fn folder_of_user(temporary: &Path) -> PathBuf {
     // SAFETY: this only reads a number of the process.
-    let user = unsafe { libc::getuid() };
-    let folder = temporary.join(format!("loial-{user}"));
+    temporary.join(format!("loial-{}", unsafe { libc::getuid() }))
+}
+
+/// Makes a folder that nobody else can open.
+pub fn private_folder(folder: &Path) -> Result<PathBuf, String> {
     let problem = |problem: std::io::Error| format!("can't prepare {}: {problem}", folder.display());
-    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+    match std::fs::DirBuilder::new().mode(0o700).create(folder) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(problem(error)),
         _ => {}
     }
-    let data = std::fs::symlink_metadata(&folder).map_err(problem)?;
-    if !data.is_dir() || data.uid() != user || data.mode() & 0o077 != 0 {
+    let data = std::fs::symlink_metadata(folder).map_err(problem)?;
+    // SAFETY: as above.
+    if !data.is_dir() || data.uid() != unsafe { libc::getuid() } || data.mode() & 0o077 != 0 {
         return Err(format!("{} isn't a private folder of this user", folder.display()));
     }
-    Ok(folder)
+    Ok(folder.into())
 }
 
-/// The system refuses long paths of sockets.
-fn folder_for_sockets(temporary: &Path) -> &Path {
-    let longest = format!("loial-{0}/{SERVER}{1:016x}-{1:016x}.sock", u32::MAX, 0);
-    let is_short = temporary.join(longest).as_os_str().len() < LONGEST_SOCKET_PATH;
-    if is_short { temporary } else { Path::new("/tmp") }
+/// The system refuses long paths of sockets. Then the folder is in `/tmp`, but it isn't that of commands which have their
+/// temporary files there: whoever chose another folder wants to be apart from them, also for `loial stop --all`.
+fn folder_for_sockets(temporary: &Path) -> PathBuf {
+    let folder = folder_of_user(temporary);
+    let longest = format!("{SERVER}{0:016x}-{0:016x}.sock", 0);
+    if folder.join(longest).as_os_str().len() < LONGEST_SOCKET_PATH {
+        return folder;
+    }
+    let mut name = folder_of_user(Path::new("/tmp")).into_os_string();
+    name.push(format!("-{:016x}", hash_of_text(&temporary.to_string_lossy())));
+    name.into()
 }
 
 fn milliseconds_since_1970() -> u64 {
@@ -175,8 +186,7 @@ pub fn check(question: &Question) -> u8 {
 
 fn ask(question: &Question) -> Result<Value, String> {
     let started = milliseconds_since_1970();
-    let find = |file: &PathBuf| file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()));
-    let mut files = question.files.iter().map(find).collect::<Result<Vec<_>, _>>()?;
+    let mut files = question.files.iter().map(|file| find_file(file)).collect::<Result<Vec<_>, _>>()?;
     let here = std::env::current_dir().and_then(|here| here.canonicalize()).map_err(|problem| problem.to_string())?;
     let root = project_root(files.first().unwrap_or(&here.join("file")))?;
     if files.is_empty() {
@@ -203,10 +213,9 @@ fn ask(question: &Question) -> Result<Value, String> {
 
 /// Lets the process of the project build some files, and prints what comes out. Returns the exit code.
 pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json: bool) -> Result<u8, String> {
-    let find = |file: &PathBuf| file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()));
     let (files, since) = match &request.targets {
         Targets::Default => (Vec::new(), None),
-        Targets::Files(files) => (files.iter().map(find).collect::<Result<Vec<_>, _>>()?, None),
+        Targets::Files(files) => (files.iter().map(|file| find_file(file)).collect::<Result<Vec<_>, _>>()?, None),
         Targets::Since(commit) => (Vec::new(), Some(commit)),
     };
     let question = json!({
@@ -223,6 +232,15 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
     u8::try_from(code).map_err(|problem| problem.to_string())
 }
 
+/// A file that a command names.
+pub fn find_file(file: &Path) -> Result<PathBuf, String> {
+    let found = file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()))?;
+    if found.is_dir() {
+        return Err(format!("{} is a folder. Name the files", file.display()));
+    }
+    Ok(found)
+}
+
 /// The Lean files of a project that differ from the last commit, or that Git doesn't know.
 fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     let git = |arguments: &[&str]| -> Result<Vec<PathBuf>, String> {
@@ -235,8 +253,19 @@ fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
         let names = String::from_utf8(output.stdout).map_err(|problem| problem.to_string())?;
         Ok(names.split('\0').filter(|name| !name.is_empty()).map(|name| root.join(name)).collect())
     };
-    let mut files = git(&["diff", "HEAD", "--name-only", "--diff-filter=d", "--relative", "-z", "--", "*.lean"])?;
+    if git(&["rev-parse", "--git-dir"]).is_err() {
+        let advice = "Name the files: `loial check FILE...`. `loial build` builds the whole project";
+        return Err(format!(
+            "{} isn't in a Git repository, so it isn't known what has changed. {advice}",
+            root.display()
+        ));
+    }
+    // Before the first commit, everything is new.
+    let has_commit = git(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+    let changed = ["diff", "HEAD", "--name-only", "--diff-filter=d", "--relative", "-z", "--", "*.lean"];
+    let mut files = git(if has_commit { &changed } else { &["ls-files", "-z", "--", "*.lean"] })?;
     files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z", "--", "*.lean"])?);
+    files.retain(|file| file.is_file());
     files.retain(|file| project_root(file).is_ok_and(|other| other == root) && !file.ends_with("lakefile.lean"));
     files.sort_unstable();
     files.dedup();
@@ -384,10 +413,10 @@ fn connect(served: Option<&Path>) -> Result<UnixStream, String> {
     };
     match UnixStream::connect(&socket) {
         Ok(stream) => return Ok(stream),
-        Err(problem) if is_there(&problem) => return Err(format!("can't connect to it: {problem}")),
+        Err(problem) if is_there(&problem) => return Err(format!("can't connect to {}: {problem}", socket.display())),
         Err(_) => {}
     }
-    let problem = |problem: std::io::Error| format!("can't start it: {problem}");
+    let problem = |problem: std::io::Error| format!("can't start it in {}: {problem}", place.folder.display());
     let log_path = place.path("log");
     let log = File::create(&log_path).map_err(problem)?;
     let mut process = Command::new(std::env::current_exe().map_err(problem)?)
@@ -1030,7 +1059,8 @@ mod tests {
         for (length, is_kept) in [(4, true), (20, true), (200, false)] {
             let temporary = PathBuf::from(format!("/{}", "a".repeat(length)));
             let folder = folder_for_sockets(&temporary);
-            assert_eq!(folder == temporary, is_kept, "{length}");
+            assert_eq!(folder.starts_with(&temporary), is_kept, "{length}");
+            assert_ne!(folder, folder_of_user(Path::new("/tmp")));
         }
         let folder = std::env::temp_dir().join(format!("loial-socket-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();

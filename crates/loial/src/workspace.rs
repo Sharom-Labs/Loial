@@ -98,6 +98,8 @@ impl Glob {
 #[derive(Clone)]
 pub struct Library {
     pub name: String,
+    /// The main file of a program, which is like a library with one module.
+    pub is_program: bool,
     /// The number of its package.
     pub package: usize,
     pub source: PathBuf,
@@ -128,7 +130,9 @@ impl Library {
 
     fn has(&self, module: &str) -> bool {
         let is_chosen = |module: &str| self.globs.iter().any(|glob| glob.matches(module));
-        is_chosen(module) || self.roots.iter().any(|root| (root == module || is_below(root, module)) && is_chosen(root))
+        is_chosen(module)
+            || !self.is_program
+                && self.roots.iter().any(|root| (root == module || is_below(root, module)) && is_chosen(root))
     }
 
     /// The modules that Lake builds for the library itself.
@@ -183,16 +187,24 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn read(root: &Path, say: &dyn Fn(&str)) -> Result<Workspace, String> {
-        let packages = package_folders(root)?;
-        if let Some((name, folder)) = packages.iter().find(|(_, folder)| !folder.is_dir()) {
-            let command = if packages.iter().any(|(name, _)| name == "mathlib") {
-                "lake exe cache get"
-            } else {
-                "lake update --keep-toolchain"
-            };
-            return Err(format!("the package {name} isn't in {}. Get it with `{command}`.", folder.display()));
+        let toolchain = toolchain_of(root);
+        // Before Lean is asked anything, because `elan` would download a version first that is of no use here.
+        if std::env::var_os("ELAN_TOOLCHAIN").is_none()
+            && let Some(version) = toolchain.strip_prefix("leanprover/lean4:v")
+        {
+            check_version(version)?;
         }
-        let key = key_of(root, packages.iter().map(|(_, folder)| folder.as_path()));
+        let packages = package_folders(root)?;
+        if let Some((name, folder, is_local)) = packages.iter().find(|(_, folder, _)| is_empty(folder)) {
+            let place = folder.display();
+            if *is_local {
+                return Err(format!("the package {name} should be in {place}, but there is nothing"));
+            }
+            let command =
+                if packages.iter().any(|(name, ..)| name == "mathlib") { "lake exe cache get" } else { "lake build" };
+            return Err(format!("the package {name} isn't in {place}. Get it with `{command}`"));
+        }
+        let key = key_of(root, packages.iter().map(|(_, folder, _)| folder.as_path()));
         let path = root.join(".lake/build/loial/project.json");
         let known: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
         let mut known = known.and_then(|known| known["answers"].as_array().cloned()).unwrap_or_default();
@@ -201,9 +213,14 @@ impl Workspace {
         {
             return Ok(workspace);
         }
-        say("asking Lake about the project");
+        let requires =
+            |name: &&str| std::fs::read_to_string(root.join(name)).is_ok_and(|text| text.contains("require"));
+        let is_first = !root.join("lake-manifest.json").is_file() && CONFIGURATION_FILES[..2].iter().any(requires);
+        let downloads = if is_first { ". It first downloads the packages that the project requires" } else { "" };
+        say(&format!("asking Lake about the project{downloads}"));
         let description = ask_lake(root)?;
         let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
+        check_version(&workspace.lean_version)?;
         known.retain(|answer| answer["key"] != key);
         known.push(json!({"key": key, "description": description}));
         known.drain(..known.len().saturating_sub(ANSWERS_KEPT));
@@ -225,15 +242,23 @@ impl Workspace {
         (0..self.packages.len()).find_map(find)
     }
 
-    /// Whether an import can only mean the module that `library_of` finds. Lake would build that of each package, and then
-    /// refuse the import unless they are the same.
+    /// Whether an import can mean the module that `library_of` finds.
     pub fn check_import(&self, module: &str) -> Result<(), String> {
-        let having = self.libraries.iter().filter(|library| library.has(module));
-        let mut packages: Vec<usize> = having.map(|library| library.package).collect();
+        let mut having = self.libraries.iter().filter(|library| library.has(module)).peekable();
+        if having.peek().is_some() && having.clone().all(|library| library.is_program) {
+            return Err(format!("{module}, but nothing can import the main file of a program"));
+        }
+        // Lake would build the module of each package, and then refuse the import unless they are the same.
+        let mut packages: Vec<usize> =
+            having.filter(|library| !library.is_program).map(|library| library.package).collect();
         packages.dedup();
-        let [first, second, ..] = packages[..] else { return Ok(()) };
-        let [first, second] = [first, second].map(|number| &self.packages[number].name);
-        Err(format!("{module}, which the packages {first} and {second} both have. Loial can't tell them apart"))
+        if let [first, second, ..] = packages[..] {
+            let [first, second] = [first, second].map(|number| &self.packages[number].name);
+            return Err(format!(
+                "{module}, which the packages {first} and {second} both have. Loial can't tell them apart"
+            ));
+        }
+        Ok(())
     }
 
     /// What `lake build` builds without arguments.
@@ -245,10 +270,14 @@ impl Workspace {
         let mut modules = Vec::new();
         for target in targets {
             let library = self.libraries.iter().find(|library| library.package == 0 && library.name == *target);
-            let library =
-                library.ok_or_else(|| format!("the default target {target} isn't a library of Lean files"))?;
+            let library = library.ok_or_else(|| {
+                format!(
+                    "the default target {target} is neither a library nor a program of Lean files. `lake build {target}` \
+                     builds it, and `loial build FILE...` builds Lean files that don't need it"
+                )
+            })?;
             let own = library.modules();
-            // Otherwise the other file would be built, and this one would seem to be.
+            // Otherwise, the other file would be built, and this one would seem to be.
             if let Some(module) = own.iter().find(|module| !self.is_source_in(module, library)) {
                 return Err(format!(
                     "the module {module} of the default target {target} is also the name of another file. Loial can't tell \
@@ -257,7 +286,20 @@ impl Workspace {
             }
             modules.extend(own);
         }
+        modules.sort_unstable();
+        modules.dedup();
+        // Nothing to do would look as if everything was right.
+        if modules.is_empty() {
+            return Err(format!("there are no Lean files in the default targets: {}", targets.join(", ")));
+        }
         Ok(modules)
+    }
+
+    /// The programs that `lake build` links, which Loial doesn't.
+    pub fn default_programs(&self) -> Vec<&str> {
+        let is_default = |library: &&Library| self.packages[0].default_targets.contains(&library.name);
+        let own = self.libraries.iter().filter(|library| library.package == 0 && library.is_program);
+        own.filter(is_default).map(|library| library.name.as_str()).collect()
     }
 
     /// Whether the module's name stands for the file that this library has. Two libraries can have a module of the same name, in
@@ -300,10 +342,11 @@ impl Workspace {
         if path.starts_with(".lake") {
             return None;
         }
-        let own = || self.libraries.iter().filter(|library| library.package == 0);
+        let own = || self.libraries.iter().filter(|library| library.package == 0 && !library.is_program);
         let is_default = |library: &&Library| self.packages[0].default_targets.contains(&library.name);
-        let mut library = own().find(is_default).or_else(|| own().next())?.clone();
+        let mut library = own().find(is_default).or_else(|| own().next()).or(self.libraries.first())?.clone();
         let module = module_name(path);
+        library.is_program = false;
         library.source.clone_from(&self.root);
         library.roots = Vec::new();
         library.globs = vec![Glob::One(module.clone())];
@@ -318,8 +361,33 @@ impl Workspace {
     }
 }
 
-/// The folders of all packages that the manifest names.
-fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+/// Lake makes the folder of a package before it has downloaded anything.
+fn is_empty(folder: &Path) -> bool {
+    !std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The name of the project's version of Lean, as `elan` finds it: also in a folder above. Empty if there is none.
+pub fn toolchain_of(root: &Path) -> String {
+    let found = root.ancestors().find_map(|folder| std::fs::read_to_string(folder.join("lean-toolchain")).ok());
+    found.unwrap_or_default().trim().to_string()
+}
+
+/// Which versions of Lean the worker is written and tested for.
+const SUPPORTED: [&str; 2] = ["4.35.0", "4.36.0"];
+
+fn check_version(version: &str) -> Result<(), String> {
+    if SUPPORTED.contains(&version) {
+        return Ok(());
+    }
+    let supported = SUPPORTED.join(" and ");
+    Err(format!(
+        "the project uses Lean {version}, and this version of Loial supports only {supported}. The file lean-toolchain says which \
+         version a project uses. `lake build` works with any"
+    ))
+}
+
+/// The folders of all packages that the manifest names, and whether each is a folder of the user.
+fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
     let path = root.join("lake-manifest.json");
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
     let manifest: Value = serde_json::from_str(&text).map_err(|problem| format!("{}: {problem}", path.display()))?;
@@ -330,7 +398,7 @@ fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             Some("path") => root.join(package["dir"].as_str()?),
             _ => packages.join(name),
         };
-        Some((name.to_string(), folder))
+        Some((name.to_string(), folder, package["type"] == "path"))
     };
     Ok(manifest["packages"].as_array().into_iter().flatten().filter_map(folder).collect())
 }
@@ -360,7 +428,7 @@ fn ask_lake(root: &Path) -> Result<Value, String> {
         let program = command.get_program().to_string_lossy().into_owned();
         let output = command.current_dir(root).stdin(std::process::Stdio::null()).output();
         let output = output.map_err(|problem| {
-            format!("can't run {program}: {problem}. Lean is installed with https://lean-lang.org/install.")
+            format!("can't run {program}: {problem}. https://lean-lang.org/install says how to install Lean")
         })?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if output.status.success() {
@@ -416,6 +484,7 @@ fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
             let option = |option: &Value| Some((text(&option[0])?, option[1].clone(), text(&option[2])?));
             libraries.push(Library {
                 name: text(&library["name"])?,
+                is_program: library["isProgram"].as_bool()?,
                 package: number,
                 source: if number == 0 {
                     // It can be `src/..`, and then no file would seem to be below it.

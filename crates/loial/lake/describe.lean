@@ -1,19 +1,20 @@
 import Lake
 import Lake.Load.Workspace
 /-!
-Prints what Lake knows about a project, as JSON: packages, libraries with their files and options, default targets, and
-the hashes that Lake makes of the Lean version and of package names. `loial build` runs this in the project's folder
+Prints what Lake knows about a project, as JSON: packages, libraries with their files and options, the programs of the
+project itself, default targets, and the hashes that Lake makes of the Lean version and of package names. `loial build` runs this in the project's folder
 and keeps the answer until the project's configuration changes.
 -/
 open Lean Lake
 
 def names (names : Array Name) : Json := toJson (names.map toString)
 
-def describeLibrary (package : Package) (library : LeanLib) : Json := Json.mkObj [
+def describeLibrary (package : Package) (library : LeanLib) (main? : Option Name := none) : Json := Json.mkObj [
+  ("isProgram", main?.isSome),
   ("name", toString library.name),
   ("source", toString library.srcDir),
-  ("roots", names library.roots),
-  ("globs", toJson (library.config.globs.map toString)),
+  ("roots", names (main?.elim library.roots (#[·]))),
+  ("globs", main?.elim (toJson (library.config.globs.map toString)) (names #[·])),
   -- In Lake's order, which counts for the hash.
   ("options", toJson (library.leanOptions.values.foldl (init := #[]) fun all name value =>
     all.push (Json.arr #[toString name, toJson value, value.asCliFlagValue]))),
@@ -25,7 +26,11 @@ def describeLibrary (package : Package) (library : LeanLib) : Json := Json.mkObj
   ("hasTargets", !(library.extraDepTargets.isEmpty && library.config.needs.isEmpty && package.extraDepTargets.isEmpty
     && library.dynlibs.isEmpty && library.plugins.isEmpty))]
 
-def describePackage (package : Package) : Json := Json.mkObj [
+/-- For Lake, the main file `main?` of a program is a library with one module, which has no list of modules itself. Nothing can import it, so that of another package is
+never needed. A library comes later in the list, because it wins if both have the module. -/
+def describePackage (isRoot : Bool) (package : Package) : Json :=
+  let programs := if isRoot then package.leanExes.map fun program => describeLibrary package program.toLeanLib program.root.name else #[]
+  Json.mkObj [
   ("name", toString package.baseName),
   ("id", toJson package.id?),
   ("idText", s!"{package.id?}"),
@@ -34,7 +39,7 @@ def describePackage (package : Package) : Json := Json.mkObj [
   ("compiled", toString package.leanLibDir),
   ("code", toString package.irDir),
   ("defaultTargets", names package.defaultTargets),
-  ("libraries", toJson (package.leanLibs.map (describeLibrary package)))]
+  ("libraries", toJson (programs ++ package.leanLibs.map (describeLibrary package ·)))]
 
 def main : IO UInt32 := do
   let (elan?, lean?, lake?) ← findInstall?
@@ -50,5 +55,5 @@ def main : IO UInt32 := do
     ("sysroot", toString lean.sysroot),
     ("leanPath", toString workspace.augmentedLeanPath),
     ("artifacts", toString workspace.lakeCache.artifactDir),
-    ("packages", toJson (workspace.packages.map describePackage))]
+    ("packages", toJson (workspace.packages.mapIdx fun number => describePackage (number == 0)))]
   return 0

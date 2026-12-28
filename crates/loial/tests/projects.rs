@@ -1,4 +1,5 @@
-//! Projects of unusual kinds. What Lake rejects is never checked.
+//! Projects of all kinds, as somebody finds them who tries Loial for the first time: what is right has to work, and where
+//! Loial can't help, the message has to say what to do. What Lake rejects is never checked.
 //!
 //! This needs a built worker, and `lean` and `lake` on the path: `cargo test --test projects -- --ignored`.
 
@@ -126,5 +127,78 @@ fn packages_with_the_same_module() {
         project.expect("check P.lean", 1, &["the packages p and dep both have"]);
         assert!(!project.lake(&["build"]));
         project.expect("check Utils.lean", 0, &[]);
+        // The version of Lean is that of the folder above.
+        project.expect("check dep/Utils.lean", 1, &["error in sum"]);
     }
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_project_of_lake_new() {
+    let program = "defaultTargets = [\"p\"]\n[[lean_exe]]\nname = \"p\"\nroot = \"Main\"\n";
+    let project = Project::new("new", &format!("{program}{}", library("P", "")));
+    project.write("P.lean", "import P.Basic\n");
+    project.write("P/Basic.lean", "def hello := \"world\"\n");
+    let main = "import P\n\ndef main : IO Unit :=\n  IO.println s!\"Hello, {hello}!\"\n";
+    project.write("Main.lean", main);
+    project.expect("check Main.lean", 0, &["checked Main.lean"]);
+    project.expect("build", 0, &["3 built", "`lake build p` links the program"]);
+    assert!(project.lake(&["build", "--no-build", "Main"]));
+    assert!(project.lake(&["build"]));
+    project.expect("build", 0, &["0 built, 3 up to date"]);
+    project.write("Main.lean", &format!("{main}{WRONG}"));
+    project.expect("check Main.lean", 1, &["rejected Main.lean", "error in sum"]);
+    project.expect("build", 1, &["1 failed"]);
+    // Lean finds the compiled file if there is one, but Lake doesn't know that it is needed.
+    project.write("Main.lean", main);
+    project.write("P/Uses.lean", "import Main\n");
+    project.expect("check P/Uses.lean", 1, &["nothing can import the main file of a program"]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn before_the_first_commit() {
+    let project = Project::new("commit", &library("P", ""));
+    project.write("P.lean", RIGHT);
+    project.expect("check", 2, &["isn't in a Git repository", "loial check FILE"]);
+    assert_eq!(project.run("git", &["init", "-q"]).0, 0);
+    project.expect("check", 0, &["checked P.lean"]);
+    project.write("P/More.lean", WRONG);
+    assert_eq!(project.run("git", &["add", "P.lean"]).0, 0);
+    project.expect("check", 1, &["checked P.lean", "rejected P/More.lean"]);
+    std::fs::remove_file(project.0.join("P.lean")).unwrap();
+    project.expect("check", 1, &["rejected P/More.lean"]);
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn messages_say_what_to_do() {
+    let targets = |target: &str, more: &str| format!("defaultTargets = [\"{target}\"]\n{}", library("P", more));
+    let project = Project::new("messages", &targets("P", "globs = [\"P.+\"]\n"));
+    project.expect("build", 2, &["there are no Lean files in the default targets: P"]);
+    project.expect("bulid", 2, &["there is no command bulid", "loial --help"]);
+    project.expect("check --foo", 2, &["unknown option --foo"]);
+    project.write("P/A.lean", RIGHT);
+    project.expect("build P", 2, &["P is a folder"]);
+    project.expect("check P", 2, &["P is a folder"]);
+    project.write("lakefile.toml", &format!("name = \"p\"\n{}", targets("Q", "")));
+    project.expect("build", 2, &["the default target Q is neither", "`lake build Q`"]);
+    // Nothing of this version is downloaded.
+    project.write("lean-toolchain", "leanprover/lean4:v4.19.0\n");
+    for command in ["build", "check P/A.lean"] {
+        project.expect(command, 2, &["uses Lean 4.19.0", "supports only 4.35.0 and 4.36.0"]);
+    }
+    std::fs::copy(worker_folder().join("lean-toolchain"), project.0.join("lean-toolchain")).unwrap();
+    // Lake has made the folder of a package, and then the download was stopped.
+    std::fs::create_dir_all(project.0.join(".lake/packages/mathlib")).unwrap();
+    let package = json!({"type": "git", "name": "mathlib", "url": "https://example.org", "rev": "0", "configFile":
+        "lakefile.lean", "manifestFile": "lake-manifest.json", "inherited": false, "inputRev": "main", "subDir": null});
+    let manifest = json!({"version": "1.1.0", "packagesDir": ".lake/packages", "name": "p", "lakeDir": ".lake",
+        "packages": [package]});
+    project.write("lake-manifest.json", &manifest.to_string());
+    for command in ["build", "check P/A.lean"] {
+        project.expect(command, 2, &["the package mathlib isn't in", "`lake exe cache get`"]);
+    }
+    std::fs::remove_file(project.0.join("lakefile.toml")).unwrap();
+    project.expect("check P/A.lean", 2, &["is in no Lake project", "Go to the project's folder"]);
 }

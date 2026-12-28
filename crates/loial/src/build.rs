@@ -17,7 +17,7 @@ use crate::places::Processes;
 use crate::plan::{Plan, Plans, in_parallel, in_parallel_on};
 use crate::project::{Cache, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
-use crate::resident::join_cores;
+use crate::resident::{find_file, join_cores};
 use crate::settings::{Settings, Watched};
 use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
@@ -443,6 +443,10 @@ fn build_with(
         say(PAUSED);
     }
     let targets = find_targets(&workspace, request, &cache)?;
+    let programs = workspace.default_programs().join(" ");
+    if matches!(request.targets, Targets::Default) && !programs.is_empty() {
+        say(&format!("only Lean files are built here. `lake build {programs}` links the program"));
+    }
     if targets.is_empty() {
         return Ok((Summary { elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
@@ -536,8 +540,7 @@ fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) ->
         Targets::Default => workspace.default_modules()?,
         Targets::Files(files) => {
             let find = |file: &PathBuf| {
-                let path = file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()))?;
-                let module = workspace.module_to_build(&path)?;
+                let module = workspace.module_to_build(&find_file(file)?)?;
                 module.ok_or_else(|| format!("{} belongs to no library of the project", file.display()))
             };
             files.iter().map(find).collect::<Result<_, _>>()?
