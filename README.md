@@ -19,7 +19,7 @@ which a whole team gets the same one.
 
 **What it runs on:**
 
-- Lean 4.35.0 and 4.36.0, and no other versions yet. The project's `lean-toolchain` says which one a project uses.
+- <!-- GAP: supported versions of Lean. --> Lean **[to be filled in]**, and no other versions yet. The project's `lean-toolchain` says which one a project uses.
 - macOS on Apple silicon, where it is developed and tested.
 - <!-- GAP: Linux. Fill in the result of the Linux test. --> Linux: **[to be filled in]**
 
@@ -95,14 +95,24 @@ Loial is good at:
 
 It isn't the right tool for:
 
-- **A single build from nothing.** That takes more memory than with Lake, and isn't clearly faster.
+- **A single build from nothing.** In our measurements below, that was only a little faster than with Lake, and took more memory with 4 cores.
 - **Editors.** There is only the command line. Your editor goes on working with Lake as before.
 - **Other versions of Lean** than those above.
 - **A last, independent check.** Lake takes over the files that Loial has built, without checking them. If you want Lake to check
   everything itself, see [below](#lake-and-loial-in-one-folder).
 
-<!-- GAP: numbers. Fill in after the measurements on a quiet machine: machine, project, versions, and the date. -->
-**Measurements: [to be filled in]**
+**Measurements.** An M2 with 8 cores, Lean 4.36.0, files of a project that uses Mathlib, December 2026, commit ce88282. These are
+medians; memory is the peak.
+
+| | Runs of each | Lake | Loial |
+|:--|--:|--:|--:|
+| One changed proof | 12 | 4.36 s, 0.6 GB | 0.67 s, 0.9 GB |
+| The same, first change with no server running | 5 | | 2.5 s, 0.6 GB |
+| 98 files from nothing, 4 cores | 4 | 64 s, 1.7 GB | 54 s, 2.6 GB |
+| 98 files from nothing, 8 cores | 2 | 50 s, 2.9 GB | 42 s, 2.7 GB |
+
+From nothing, Lake used 240 s of processor time with 4 cores, and Loial 124 s. The waits varied much there: 53 to 72 s with Lake,
+and 47 to 60 s with Loial.
 
 ## `sorry`, exit codes, and `--strict`
 
