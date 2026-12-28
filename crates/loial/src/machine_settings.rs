@@ -391,11 +391,11 @@ mod tests {
         }
     }
 
-    /// The example in the README has all names, with the meanings that Loial prints, and the defaults that aren't different for
+    /// The example in docs/usage.md has all names, with the meanings that Loial prints, and the defaults that aren't different for
     /// each machine.
     #[test]
     fn the_readme_has_the_printed_file() {
-        let readme = include_str!("../../../README.md");
+        let readme = include_str!("../../../docs/usage.md");
         let mut examples = readme.split("```toml\n").skip(1).filter_map(|rest| rest.split("```").next());
         let example = examples.find(|text| text.contains("[ready_files]")).unwrap();
         let printed = machine("", &[]).unwrap().to_string();

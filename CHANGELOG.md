@@ -1,6 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (unreleased)
+
+The first release. It has `loial check` for files that are being edited, `loial build` for files and whole projects, recorded
+proofs that are replayed instead of searched, a store of built files for all worktrees, and one server that keeps to a number of
+cores and an amount of memory. It supports Lean 4.35.0 and 4.36.0.
+
+These are the changes since the last published commit, ce88282:
+
+### Changed
+
+- `sorry`, and axioms that aren't allowed, don't fail a command anymore. The files are built, the output names them, and the exit code
+  is 0. `--strict`, or `strict = true` in the project's `loial.toml`, makes them errors, as before. **So exit code 0 alone no longer
+  means proved.** Use `--strict` in CI and for agents.
+- `loial --help` is shorter. `loial help development` has the commands for work on Loial itself.
+
+### Added
+
+- `loial build` works in projects whose default target is a program, such as those from `lake new`. It builds the Lean files and leaves
+  linking to `lake build`.
+- On file systems that can't clone files, such as ext4, the store has copies. Before, there was no store.
+- `loial check` without files works before the first commit.
 
 ### Fixed
 
@@ -12,4 +32,10 @@
   a module of the same name, `lake build` refuses the import unless they are the same. Loial took the first of them. Now it always
   refuses the import.
 
-Projects in which every module name belongs to one file weren't affected.
+  Projects in which every module name belongs to one file weren't affected by these two mistakes.
+- **`loial stop --all` could end the servers of other work.** If `TMPDIR` was too long for a socket, Loial used the place of commands
+  with `TMPDIR=/tmp`. Now it has a place of its own.
+- A build without any files in its default targets said "finished". It is an error now.
+- A missing package made `loial check` say "rejected" instead of "not checked".
+- Unsupported versions of Lean, projects without Git, folders in place of files, and misspelled commands have messages that say what
+  to do.

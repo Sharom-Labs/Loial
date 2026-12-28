@@ -2,9 +2,9 @@
 
 Loial is a command line tool, made for AI agents first. It doesn't support editors or language servers; Lake does.
 
-What exists: checking a list of files with one resident worker (`loial experiment`), recorded proofs, and a comparison
-with Lean's standard build. `loial check`, for one file while it is being edited, is written but not finished.
-Everything else here is a plan.
+What exists: `loial check` for files that are being edited, `loial build` for files and whole projects, recorded proofs, a store of
+built files, and one server for all worktrees. [usage.md](usage.md) says how to use them. This page says why they are made as they
+are. Sections that begin with "Idea", and those at the end, are plans.
 
 Statements about Lean and Lake come from the sources of v4.36.0; paths are relative to `src/lean` of the toolchain,
 with Lake below `lake/`. Numbers about "our library" are from a library of about 3,600 files that builds on Mathlib
@@ -20,7 +20,7 @@ The question is "Did we prove what we wanted to prove?" So a result counts as eq
 
 Steps of a proof search, the finished proofs, the order of modules, and the bytes of compiled files may differ.
 
-**Loial never calls something checked that Lean would reject.** There is one exception, and Loial says when it applies:
+**Loial never calls something checked that Lean would reject.** There is one kind of exception, and Loial says when it applies:
 a proof that is reused or replayed is checked by the kernel, now or earlier on the same content, but whether its search
 would still succeed today isn't tested. The answer counts these proofs. `--fresh` and every release run without that.
 This covers only what a search looks up by itself, such as the list of `simp` lemmas. If the goal or something that the
@@ -905,7 +905,13 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
   worker loads imports, it can't stop. It is left to finish them, because the next request needs them as well.
 - **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
   checked". Lean gives no message for a command that is stopped, so nothing of a stopped check is used.
-- `sorry` and additional axioms are never passed, wherever they are among the imports.
+- **`sorry` and additional axioms are always named**, wherever they are among the imports, and such a file is never called
+  "checked". Whether they are errors is a choice: they are with `--strict`, or with `strict = true` in the project's `loial.toml`.
+  Lake accepts them, and a project with open ends has to be built somehow, so that isn't the default. At first, they were
+  always errors.
+- **Strictness is a part of the question, not of the results.** What a worker, the store, or the notes say about a file is only
+  which axioms it rests on. Each answer decides anew what follows from that. The project's file is read for each request, and a
+  command can add strictness, but not remove it. So no earlier request and no other worktree can change an answer.
 
 For agents:
 
@@ -914,8 +920,8 @@ For agents:
 - The output is short, and its form doesn't change. Success is one line with the number of declarations, the proofs that
   were replayed and searched, and the time. A failure has the place, the declaration, Lean's message, and the
   remaining goals. Long ones are cut, with a note on how to see all. `--json` is for programs.
-- The exit code is 0 for "checked", 1 for "rejected by Lean", and 2 for "not checked", and the output of the last one
-  begins with these words.
+- The exit code is 0 for "checked" and "accepted", 1 for "rejected", and 2 for "not checked", and the output begins with these
+  words. "Accepted" means that Lean has no errors, but that something isn't proved.
 - Still to come: a message says what to do next: similar names for an unknown one, the missing import, the declaration with `sorry`.
 
 Leaf edits in our library, with a new line at the start of one proof, ten times for each place. The worker had four
@@ -954,6 +960,21 @@ In 12 pairs of runs that alternated between both versions, on a machine that was
 file with 135 lines took 12.9 s before and 7.0 s after this change and the list of records above (medians). Both used the
 same processor time, 7.8 and 7.7 s. `.lake/build/loial/checks.jsonl` has the parts of every check.
 
+## First contact
+
+Someone who tries Loial has a project that `lake new` or a Mathlib template has made, and knows nothing of this page.
+
+- **Programs.** The default target of a project from `lake new` can be a program. For Lake, its main file is a library with
+  one module that nothing can import. Loial builds that file and what it imports, and says that `lake build` links the
+  program. If some other file imports the main file, it is refused, as Lake would do in a clean folder.
+- **An unsupported version of Lean** is refused before Lean or Lake is asked anything. `elan` would first download that version,
+  and the worker would fail with pages of errors.
+- **No files is an error.** A build of default targets without any file would otherwise end with "finished".
+- **Without a commit**, `loial check` takes all Lean files that Git doesn't ignore. Outside of a Git repository, it asks for names.
+- **Places for sockets.** The system refuses long paths of sockets. If the folder for temporary files has one, the sockets
+  are in `/tmp`, in a folder whose name has a hash of the other path. At first, they were in the same place as those of commands
+  that have their temporary files in `/tmp`, so `loial stop --all` in a test ended the server of the user's own work.
+
 ## Settings
 
 A machine has `settings.toml`, and a project can have `loial.toml`. They were JSON files at first. TOML has comments, and its tables say
@@ -962,7 +983,7 @@ what a name belongs to. A unit is a part of the value, so that no name has to en
 - **Nothing is ignored.** An unknown table or name is an error with the file, the line, and the nearest name, and so are a wrong type and
   a missing or unknown unit. The JSON files were read name by name, so a wrong name had no effect, and nobody heard of it.
 - **One table in the code** (`machine_settings.rs`) has each name with its kind, its default, and its meaning. Reading, messages, and
-  `loial settings` all use it, and a test compares it with the example in the README. Another one reads back what is printed.
+  `loial settings` all use it, and a test compares it with the example in usage.md. Another one reads back what is printed.
 - **One limit on memory**, `memory`, with and without a server. Before, there were two names of which only one counted.
 - The old JSON files aren't read, but if there is one and no new file, the error has its content in the new form.
 - Two settings are gone. `busy_workers` limited how many projects checked at once, and `run_with` named a command that starts the worker,
@@ -1065,7 +1086,7 @@ builds of all worktrees. By default, it is one less than the machine has. `-j` i
   it. **If checks alone fill the limit, the total is one core above it for this turn**, because otherwise the build could wait forever.
 - **Files that a separate `lean` process checks can't pause.** Such a process ends its file, and only the next one waits. So during turns, the
   total can be above the limit, by one process for each paused build and for as long as its file takes. Three builds with nothing
-  but such files, at a limit of 1, used 1.35 cores on average and at most 1.7 over any 5 seconds, on a busy machine. Their files took
+  but such files, at a limit of 1, used 1.35 cores on average and at most 1.7 over any 5 seconds, on a busy machine (later, with 4.35.0, 1.9). Their files took
   a few seconds each; longer ones would overlap for longer. Stopping these processes with signals was rejected: whatever they hold would stay held.
 - A share counts as told only after the whole line was written. Otherwise, the connection ends, and the build connects again and hears its
   share anew. Until it knows that there is no server anymore, it goes on with the last one.
@@ -1286,8 +1307,8 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 
 ## Next steps
 
-1. Full builds of a whole library, compared with those of Lake.
-2. Installation in one step.
+1. More versions of Lean.
+2. Installation without a Rust compiler.
 3. `loial check`: faster first answers, and messages that say what to do next.
 4. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.
 5. Imports, found and written automatically.
@@ -1306,9 +1327,6 @@ know about it:
   modules, and Lake called them up to date. So a test of whether Lake accepts Loial's files needs an empty cache folder
   (`LAKE_CACHE_DIR`), as the tests here have it.
 - Open: whether `.olean.private` can be left out. Checking proofs again, `import all`, and `#print axioms` need it.
-
-**One process for several working copies** would load Mathlib only once. But a mistake in telling their versions apart
-would give wrong answers, and one endless proof could hold up everyone. Finished files can be shared without that.
 
 ## Open questions
 

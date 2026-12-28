@@ -9,7 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 libc = "0.2"
-loial-decide = { path = "../loial-decide", version = "0.0.1" }
+loial-decide = { path = "../loial-decide", version = "0.1.0" }
 memchr = "2"
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "std"] }
