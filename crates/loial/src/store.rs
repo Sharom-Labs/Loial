@@ -145,7 +145,7 @@ impl Store {
 
     /// Where worktrees share what they have found out about axioms and `sorry` in compiled files.
     pub fn findings(&self) -> PathBuf {
-        self.folder.join(format!("axioms-{:016x}.json", hash_of_text(&self.version.key)))
+        self.folder.join(format!("findings-{:016x}.json", hash_of_text(&self.version.key)))
     }
 
     /// `more` is what is special about the file, besides Lake's key.

@@ -61,8 +61,17 @@ private def facts (worker : Worker) (request : Json) : IO (Worker × Json) := do
 
 /-- Looks for axioms and `sorry` in compiled files. -/
 private def axioms (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  let foreign ← IO.ofExcept ((request.getObjVal? "foreign").bind foreignOfJson)
   let files ← IO.ofExcept (request.getObjValAs? (Array (Array System.FilePath × Bool)) "files")
-  return (worker, json% { "axioms": $(← files.mapM fun (parts, findSorry) => axiomsOfFile parts findSorry) })
+  return (worker, json% { "axioms": $(← files.mapM fun (parts, looksAtTerms) => axiomsOfFile foreign parts looksAtTerms) })
+
+/-- Looks which declarations of packages rest on axioms or `sorry`. -/
+private def axiomsOfPackages (worker : Worker) (request : Json) : IO (Worker × Json) := do
+  if let .ok whole := request.getObjValAs? (Array System.FilePath) "wholeFile" then
+    let foreign ← IO.ofExcept ((request.getObjVal? "foreign").bind foreignOfJson)
+    return (worker, json% { "axioms": $(#[← axiomsOfWholeFile foreign whole]) })
+  let files ← IO.ofExcept (request.getObjValAs? (Array System.FilePath) "files")
+  return (worker, json% { "axioms": $(← files.mapM axiomsOfPackageFile) })
 
 /-- Lists the unknown state that comes with some imports, so that somebody can review it. -/
 private def listState (worker : Worker) (request : Json) : IO (Worker × Json) := do
@@ -125,6 +134,7 @@ private def handle (options : Options) (number : Nat) (request : Json) (command 
       returnMemory
       return (worker, json% {})
     | "axioms", some worker => run do axioms worker request
+    | "axiomsOfPackages", some worker => run do axiomsOfPackages worker request
     | "state", some worker => run do listState worker request
     | "facts", some worker => run do facts worker (← IO.ofExcept (fromJson? request))
     | "test numbers", _ =>

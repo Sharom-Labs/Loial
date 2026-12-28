@@ -3,7 +3,10 @@
 //! An answer is about the sources as they were when the check began. Nothing is taken from memory or from a build unless
 //! it was made from the same text, with the same options, and with imports that show the same. See `versions`.
 
-use crate::axioms::{KnownFindings, findings_from_json, refusal, request_for};
+use crate::axioms::{
+    self, CompiledFile, InFile, KnownFindings, axioms_in, findings_from_json, found_in, refusal, request_for,
+    request_for_packages,
+};
 use crate::build::{find_recordings, last_part, recordings_folder, theorem_names};
 use crate::cores::{Rank, SharedCores};
 use crate::experiment::recording_to_json;
@@ -559,14 +562,15 @@ impl Service {
     /// The modules in which something isn't proved, with the reasons.
     fn refusals(&self, check: &Check) -> Vec<(usize, String)> {
         let allowed = &check.request.settings.axioms;
-        let reason = |number: usize| match check.seen.versions[number].as_ref()? {
-            Version::Made(made) => refusal(&made.findings, allowed),
-            Version::Compiled { parts, .. } if check.seen.plan.is_own(number) => {
-                refusal(&self.findings.as_ref()?.get(parts)?, allowed)
-            }
+        let found = |number: usize| match check.seen.versions[number].as_ref()? {
+            Version::Made(made) => Some(InFile { own: made.findings.clone(), ..InFile::default() }),
+            Version::Compiled { parts, .. } if check.seen.plan.is_own(number) => self.findings.as_ref()?.get(parts),
             Version::Compiled { .. } => None,
         };
-        (0..check.seen.versions.len()).filter_map(|number| Some((number, reason(number)?))).collect()
+        let found: Vec<Option<InFile>> = (0..check.seen.versions.len()).map(found).collect();
+        let explained = axioms_in(found.iter().flatten().map(|found| &found.own));
+        let reasons = found.into_iter().enumerate();
+        reasons.filter_map(|(number, found)| Some((number, refusal(&found?.settled(&explained), allowed)?))).collect()
     }
 
     /// Finds or makes a version of a module whose imports are known. Returns whether it was checked now.
@@ -658,37 +662,85 @@ impl Service {
 
     /// Makes sure that it is known for each compiled file of the project whether something in it isn't proved.
     fn look_for_axioms(&mut self, check: &mut Check, target: usize) -> Result<(), Problem> {
-        let path = self.root.join(".lake/build/loial/axioms.json");
-        let findings = self.findings.get_or_insert_with(|| KnownFindings::read(path));
-        let mut open = Vec::new();
-        for (number, version) in check.seen.versions.iter().enumerate() {
-            if let Some(Version::Compiled { paths, parts, .. }) = version
-                && check.seen.plan.is_own(number)
-                && findings.get(parts).is_none()
-            {
-                let data = paths.iter().take(3).cloned().collect::<Vec<_>>();
-                open.push((parts.clone(), data));
+        let path = self.root.join(axioms::FILE);
+        let mut findings = self.findings.take().unwrap_or_else(|| KnownFindings::read(path));
+        let result = self.find_axioms(check, target, &mut findings);
+        self.findings = Some(findings);
+        result
+    }
+
+    fn find_axioms(&mut self, check: &mut Check, target: usize, findings: &mut KnownFindings) -> Result<(), Problem> {
+        let (mut files, mut packages, mut paths_of) = (Vec::new(), Vec::new(), HashMap::new());
+        for (module, version) in check.seen.versions.iter().enumerate() {
+            let Some(Version::Compiled { paths, parts, .. }) = version else { continue };
+            let file = CompiledFile { module, parts: parts.clone() };
+            if check.seen.plan.is_own(module) {
+                paths_of.insert(module, paths.iter().take(3).cloned().collect::<Vec<_>>());
+                files.push(file);
+            } else {
+                packages.push(file);
             }
         }
-        if open.is_empty() {
-            return Ok(());
+        let open = findings.unknown_packages(&packages);
+        if !open.is_empty() {
+            let plan = &check.seen.plan;
+            let first_part = |file: &CompiledFile| {
+                let record = plan.record(file.module, None, &self.cache)?;
+                plan.locate(file.module, None, &record, &self.cache)?.into_iter().next()
+            };
+            let paths: Option<Vec<PathBuf>> = open.iter().map(first_part).collect();
+            let request = request_for_packages(&paths.ok_or("a package has no compiled file")?);
+            for (file, found) in open.iter().zip(self.ask_for_axioms(check, target, &request, open.len())?) {
+                findings.add_package(file, found);
+            }
+            findings.write();
         }
-        self.start_worker(check, target)?;
-        let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
-        let request = request_for(&files, self.cores.now());
-        let Some(running) = &mut self.running else { return Err("there is no worker".to_string().into()) };
-        let answer = running.worker.ask(&request, LOAD_LIMIT)?;
-        let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
-        if found.len() != open.len() {
-            return Err("the worker's answer about axioms is incomplete".to_string().into());
+        findings.set_packages(&packages);
+        let opened = check.seen.plan.opened_packages();
+        for file in &packages {
+            if !opened.contains(&file.module) && !findings.is_incomplete(file) {
+                continue;
+            }
+            let plan = &check.seen.plan;
+            let record = plan.record(file.module, None, &self.cache);
+            let paths = record.and_then(|record| plan.locate(file.module, None, &record, &self.cache));
+            let paths = || Ok(paths.ok_or("a package has no compiled file")?.into_iter().take(3).collect());
+            let mut problem = None;
+            let mut ask = |request: &Value| match self.ask_for_axioms(check, target, request, 1) {
+                Ok(mut found) => found.pop().ok_or_else(|| "no answer about a package".to_string()),
+                Err(other) => {
+                    problem = Some(other);
+                    Err(String::new())
+                }
+            };
+            let result = findings.add_whole(file, &mut ask, paths);
+            if let Some(problem) = problem {
+                return Err(problem);
+            }
+            result?;
         }
-        if let Some(findings) = &mut self.findings {
-            for ((parts, _), found) in open.iter().zip(found) {
-                findings.add(parts, found);
+        let open = findings.unknown(&files);
+        if !open.is_empty() {
+            let paths: Vec<Vec<PathBuf>> = open.iter().map(|file| paths_of[&file.module].clone()).collect();
+            let request = request_for(&paths, findings, self.cores.now());
+            for (file, found) in open.iter().zip(self.ask_for_axioms(check, target, &request, open.len())?) {
+                findings.add(file, found);
             }
             findings.write();
         }
         Ok(())
+    }
+
+    fn ask_for_axioms(
+        &mut self,
+        check: &mut Check,
+        target: usize,
+        request: &Value,
+        count: usize,
+    ) -> Result<Vec<Value>, Problem> {
+        self.start_worker(check, target)?;
+        let Some(running) = &mut self.running else { return Err("there is no worker".to_string().into()) };
+        Ok(found_in(&running.worker.ask(request, LOAD_LIMIT)?.value, count)?)
     }
 
     /// Looks which files import `target`, directly or not, and aren't up to date with it. With `importers`, these are

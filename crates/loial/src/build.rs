@@ -4,7 +4,9 @@
 //! with the longest chain of work behind them come first. Finished files are written where Lake wants them, with Lake's
 //! records, so a build can be stopped at any time, and Lake or the next build goes on from there.
 
-use crate::axioms::{KnownFindings, refusal, request_for};
+use crate::axioms::{
+    self, CompiledFile, InFile, KnownFindings, axioms_in, found_in, refusal, request_for, request_for_packages,
+};
 use crate::cores::{Cores, Rank, SharedCores};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
@@ -55,6 +57,9 @@ const MEMORY_OF_LEAN: u64 = 1500 << 20;
 const STILL: Duration = Duration::from_secs(1);
 /// How many files the worker looks at to find out what most of them import.
 const SAMPLE: usize = 60;
+const CHANGED: &str = "the file has changed during the build";
+/// Files of packages are read fast. Until the answer, the worker can't say anything.
+const PACKAGE_FILES_AT_ONCE: usize = 1000;
 /// Without any known costs: milliseconds for each kilobyte of source.
 const GUESS: u64 = 300;
 
@@ -255,9 +260,6 @@ struct Running {
     other_fingerprints: Option<u64>,
     sent: Instant,
 }
-
-/// The hashes and paths of the parts of a compiled file that have data.
-type DataParts = (Vec<u64>, Vec<PathBuf>);
 
 /// What is known about a module whose imports are finished.
 enum State {
@@ -475,7 +477,7 @@ fn build_with(
         importers,
         chains: Vec::new(),
         notes,
-        findings: KnownFindings::read(folder.join("axioms.json")),
+        findings: KnownFindings::read(request.root.join(axioms::FILE)),
         finished: Vec::new(),
         built: HashSet::new(),
         cache,
@@ -1810,31 +1812,28 @@ impl Build<'_> {
 
     /// Looks at all finished files of the project, whoever has built them.
     fn look_for_axioms(&mut self) -> Result<(), String> {
-        let open = self.files_without_findings()?;
-        let shared = self.store.as_ref().map(Store::findings).filter(|_| !open.is_empty());
-        if self.request.settings.store == StoreMode::On
-            && let Some(shared) = &shared
-        {
-            let parts: Vec<Vec<u64>> = open.iter().map(|(parts, _)| parts.clone()).collect();
-            self.findings.add_known(&parts, &KnownFindings::read_shared(shared.clone()));
+        let mut files = Vec::new();
+        for &module in &self.finished {
+            let record = self.plan.record(module, None, &self.cache);
+            let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
+            files.push(CompiledFile { module, parts: record.outputs.parts.clone() });
         }
-        let still_open: Vec<_> = open.iter().filter(|(parts, _)| self.findings.get(parts).is_none()).cloned().collect();
-        self.ask_for_axioms(&still_open)?;
-        if !open.is_empty() {
-            self.findings.write();
-        }
-        if let Some(shared) = shared.filter(|_| !still_open.is_empty()) {
-            // Read again, because looking for them takes long.
-            let mut shared = KnownFindings::read_shared(shared);
-            let parts: Vec<Vec<u64>> = still_open.into_iter().map(|(parts, _)| parts).collect();
-            shared.add_known(&parts, &self.findings);
-            shared.write_shared();
-        }
-        for module in self.finished.clone() {
-            let Some(record) = self.plan.record(module, None, &self.cache) else { continue };
-            let findings = self.findings.get(&record.outputs.parts).unwrap_or_default();
-            let reason = refusal(&findings, &self.request.settings.axioms);
-            let unnamed = || record.has_sorry.then(|| "`sorry` in a command without a name".to_string());
+        let is_package = |module: &usize| !self.plan.is_own(*module);
+        let file =
+            |module: usize| Some(CompiledFile { module, parts: self.interfaces[module].as_ref()?.parts.clone() });
+        let packages: Vec<CompiledFile> = (0..self.plan.modules.len()).filter(is_package).filter_map(file).collect();
+
+        let mut findings = std::mem::take(&mut self.findings);
+        let result = self.find_axioms(&mut findings, &files, &packages);
+        self.findings = findings;
+        result?;
+        let found: Option<Vec<InFile>> = files.iter().map(|file| self.findings.get(&file.parts)).collect();
+        let found = found.ok_or("there are files without findings")?;
+        let explained = axioms_in(found.iter().map(|found| &found.own));
+        for (CompiledFile { module, .. }, found) in files.into_iter().zip(found) {
+            let reason = refusal(&found.settled(&explained), &self.request.settings.axioms);
+            let has_sorry = self.plan.record(module, None, &self.cache).is_some_and(|record| record.has_sorry);
+            let unnamed = || has_sorry.then(|| "`sorry` in a command without a name".to_string());
             if let Some(reason) = reason.or_else(unnamed) {
                 let file = self.plan.modules[module].source.path.clone();
                 self.summary.unproved.push((file, reason));
@@ -1843,22 +1842,79 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// The finished files of which nobody knows yet whether they are proved.
-    fn files_without_findings(&self) -> Result<Vec<DataParts>, String> {
-        let mut open = Vec::new();
-        for &module in &self.finished {
-            let record = self.plan.record(module, None, &self.cache);
-            let record = record.ok_or_else(|| format!("{} has no record", self.name(module)))?;
-            if self.findings.get(&record.outputs.parts).is_none() {
-                let paths = self.plan.locate(module, None, &record, &self.cache);
-                let paths = paths.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
-                open.push((record.outputs.parts.clone(), paths.into_iter().take(3).collect()));
+    fn find_axioms(
+        &mut self,
+        findings: &mut KnownFindings,
+        files: &[CompiledFile],
+        packages: &[CompiledFile],
+    ) -> Result<(), String> {
+        let open_packages = findings.unknown_packages(packages);
+        if open_packages.is_empty() {
+            self.set_packages(findings, packages)?;
+            if findings.unknown(files).is_empty() {
+                return Ok(());
             }
         }
-        Ok(open)
+        let shared = self.store.as_ref().map(Store::findings);
+        if self.request.settings.store == StoreMode::On
+            && let Some(shared) = &shared
+        {
+            let shared = KnownFindings::read_shared(shared.clone());
+            findings.add_known(&[], &open_packages, &shared);
+        }
+        let new_packages = findings.unknown_packages(packages);
+        self.ask_for_axioms(findings, &new_packages, true)?;
+        self.set_packages(findings, packages)?;
+        if self.request.settings.store == StoreMode::On
+            && let Some(shared) = &shared
+        {
+            findings.add_known(&findings.unknown(files), &[], &KnownFindings::read_shared(shared.clone()));
+        }
+        let new_files = findings.unknown(files);
+        self.ask_for_axioms(findings, &new_files, false)?;
+        findings.write();
+        if let Some(shared) = shared.filter(|_| !new_files.is_empty() || !new_packages.is_empty()) {
+            // Read again, because looking for them takes long.
+            let mut shared = KnownFindings::read_shared(shared);
+            findings.copy_to(&mut shared, &new_files, &new_packages);
+            shared.write_shared();
+        }
+        Ok(())
     }
 
-    fn ask_for_axioms(&mut self, open: &[DataParts]) -> Result<(), String> {
+    /// Says which files of packages count, and reads those as a whole for which what Lean has written down isn't enough.
+    fn set_packages(&self, findings: &mut KnownFindings, packages: &[CompiledFile]) -> Result<(), String> {
+        findings.set_packages(packages);
+        let opened = self.plan.opened_packages();
+        for file in packages {
+            if !opened.contains(&file.module) && !findings.is_incomplete(file) {
+                continue;
+            }
+            let mut ask = |request: &Value| {
+                let mut worker = self.start_empty_worker()?;
+                let answer = worker.ask(request, LOAD_LIMIT);
+                worker.stop();
+                found_in(&answer?.value, 1)?.pop().ok_or_else(|| "no answer about a package".to_string())
+            };
+            findings.add_whole(file, &mut ask, || self.data_of(file.module))?;
+        }
+        Ok(())
+    }
+
+    /// The parts with data of a compiled file.
+    fn data_of(&self, module: usize) -> Result<Vec<PathBuf>, String> {
+        let record = self.plan.record(module, None, &self.cache);
+        let found = record.and_then(|record| self.plan.locate(module, None, &record, &self.cache));
+        let found = found.ok_or_else(|| format!("{} has no compiled files", self.name(module)))?;
+        Ok(found.into_iter().take(3).collect())
+    }
+
+    fn ask_for_axioms(
+        &mut self,
+        findings: &mut KnownFindings,
+        open: &[CompiledFile],
+        in_packages: bool,
+    ) -> Result<(), String> {
         if open.is_empty() {
             return Ok(());
         }
@@ -1866,15 +1922,19 @@ impl Build<'_> {
         let mut kept = self.kept_worker.take();
         let mut started = if kept.is_none() { Some(self.start_empty_worker()?) } else { None };
         let worker = kept.as_mut().map(|kept| &mut kept.worker).or(started.as_mut()).ok_or("there is no worker")?;
-        for open in open.chunks(SAMPLE) {
-            let files: Vec<Vec<PathBuf>> = open.iter().map(|(_, paths)| paths.clone()).collect();
-            let answer = worker.ask(&request_for(&files, self.cores.now().max(1)), LOAD_LIMIT)?;
-            let found = answer.value["axioms"].as_array().cloned().unwrap_or_default();
-            if found.len() != open.len() {
-                return Err("the worker's answer about axioms is incomplete".into());
+        for open in open.chunks(if in_packages { PACKAGE_FILES_AT_ONCE } else { SAMPLE }) {
+            let mut paths = Vec::new();
+            for CompiledFile { module, .. } in open {
+                paths.push(self.data_of(*module)?);
             }
-            for ((parts, _), found) in open.iter().zip(found) {
-                self.findings.add(parts, found);
+            let request = if in_packages {
+                request_for_packages(&paths.iter().filter_map(|paths| paths.first().cloned()).collect::<Vec<_>>())
+            } else {
+                request_for(&paths, findings, self.cores.now().max(1))
+            };
+            let found = found_in(&worker.ask(&request, LOAD_LIMIT)?.value, open.len())?;
+            for (file, found) in open.iter().zip(found) {
+                if in_packages { findings.add_package(file, found) } else { findings.add(file, found) }
             }
         }
         if let Some(worker) = started {

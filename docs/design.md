@@ -865,6 +865,28 @@ been tried.
 names gaps in it. It also assumes that the driver reports changes correctly and does what the crate decides. No proof
 about the crate replaces the comparison with a clean build.
 
+**`sorry` and axioms in compiled files.** `loial check` knows what each declaration rests on, because Lean has just made it. A build
+has to find out for all files of the project, whoever has built them. Its answer has to be the one of `#print axioms`.
+
+- For each declaration that others can see, Lean writes the axioms on which it rests into the compiled file, also those that come
+  through imports, private declarations, and proofs that aren't exported. So for a package's file, reading this list is enough. It is
+  done once for each content, and nearly all lists are empty: in Lean and in Mathlib, only marks of Lean's compiler are in them (`lcProof`
+  and seven others). These are `unsafe`, so the kernel lets no proof rest on them.
+- That the list is there isn't assumed: the worker compares its length with the number of visible declarations. In Lean's library,
+  Batteries, and `Mathlib.Algebra` (2,838 files), no entry was missing. For a file without a complete list, and for one whose private
+  declarations the project can use through `import all`, the worker finds the axioms from the terms.
+- Declarations of a file with `module` that others can't see aren't in the list. In the project's own files, the worker looks at all
+  terms for `sorryAx` and for names of package declarations that rest on an additional axiom. That is slow, so the driver first
+  searches the bytes for these names. Without any, there is certainly nothing. If one is there, only the terms count.
+- A build names the declarations of the project through which it comes in: those that contain `sorry`, declare an axiom, or use
+  something of a package that rests on one. What only rests on these isn't named, as they are in files of the project, too. If Lean has
+  written down an axiom that no file of the project explains in this way, the declaration that rests on it is named.
+- Nothing is left of an `example`. Lean's warning tells of `sorry` there, so the worker keeps the warning on for examples, and a file
+  that Lake has built is checked again if its text or its options mention `warn.sorry`.
+
+Until ce88282, builds didn't look at packages, and searched only the last of the three parts of a file with `module`. But a later part
+refers to names in an earlier one. The warning in Lean's log still showed that there was a `sorry`, but not if `warn.sorry` was off.
+
 **Files with the same module name.** A module's name has to lead back to the file that a command names. Two libraries of a
 project can have different source folders and a module of the same name, and until ce88282, `loial check` and `loial build` read the
 file that the name found, which could be the other one. So a false theorem was called checked. Now, a check reads the file that was

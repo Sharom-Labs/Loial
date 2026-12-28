@@ -1113,17 +1113,24 @@ fn what_isnt_proved_is_reported_each_time() {
     let unproved = |answer: &Value| answer["unproved"].as_array().unwrap().len();
     let texts = [
         "theorem open_end : 1 = 2 := sorry\n",
+        // Nothing but the compiled file shows these.
+        "set_option warn.sorry false in\ntheorem open_end : 1 = 2 := sorry\n",
+        "set_option warn.sorry false\n@[expose] def open_end : 1 = 2 := sorry\n",
         "example : 1 = 2 := sorry\n",
         "set_option warn.sorry false\nexample : 1 = 2 := sorry\n",
         "axiom wish : 1 = 2\n",
     ];
     for text in texts {
         project.write_module("Base", &format!("{BASE}\n{text}"));
-        // Lake accepts all of these.
-        assert!(project.run("lake", &["build", "Small.Base"]).status.success());
-        for _ in 0..2 {
+        for round in 0..3 {
+            if round == 1 {
+                // Lake accepts all of these.
+                std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
+                assert!(project.run("lake", &["build", "Small.Base"]).status.success());
+            }
             let (code, answer) = project.loial(&[]);
             assert_eq!((code, unproved(&answer)), (1, 1), "{text}");
+            assert!(!text.contains("open_end") || answer["unproved"][0][1] == "`sorry` in open_end", "{text}");
             assert_eq!(answer["unfinished"].as_array().unwrap().len(), 0, "{text}");
         }
         assert!(project.lake_agrees());

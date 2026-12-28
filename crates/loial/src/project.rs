@@ -65,6 +65,12 @@ fn keep<T>(all: &Known<T>, path: &Path, now: Stamp, value: T) {
     }
 }
 
+/// Whether the compiled file can be silent about another file that Lean has read, or about `sorry` in an `example`. In
+/// `warn.«sorry»`, the name of the option looks different.
+fn hides_something(text: &str) -> bool {
+    text.contains("include_str") || text.contains("warn.sorry") || text.contains("set_option") && text.contains('«')
+}
+
 impl Cache {
     pub fn source(&self, path: &Path) -> Result<Arc<Source>, String> {
         let problem = |problem: &dyn std::fmt::Display| format!("{}: {problem}", path.display());
@@ -80,7 +86,7 @@ impl Cache {
             hash: source_hash(&text),
             bytes: text.len() as u64,
             header,
-            hides_something: text.contains("include_str") || text.contains("warn.sorry"),
+            hides_something: hides_something(&text),
         });
         keep(&self.sources, path, now, source.clone());
         Ok(source)

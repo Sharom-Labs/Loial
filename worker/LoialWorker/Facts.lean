@@ -56,22 +56,49 @@ where
       found := found ∪ (← search.find used)
     return found
 
-/-- The axioms beyond those of Lean's library on which the declarations of the current file rest. `sorryAx` is one. -/
-public def additionalAxioms (env : Environment) : Array (Name × Array Name) := Id.run do
-  let env := env.setExporting false
-  let locals := env.checked.get.constants.map₂
-  let search : AxiomSearch := {
-    local? := locals.foldl (init := {}) fun map name info => map.insert name info
-    env, known := exportedAxiomsExt.getState (asyncMode := .sync) env }
+/--
+Axioms with which Lean's compiler marks code. They are `unsafe`, so the kernel accepts nothing that rests on them, except for
+declarations that are `unsafe` themselves.
+-/
+private def axiomsOfCompiler : List Name :=
+  [`lcErased, `lcAny, `lcVoid, `isScalarObj, `lcProof, `lcCast, `lcUnreachable, `Quot.lcInv]
+
+/-- Whether something that rests on this axiom isn't proved in the usual sense. -/
+private def isAdditional (axiomName : Name) : Bool :=
+  axiomName ∉ [``propext, ``Classical.choice, ``Quot.sound] && axiomName ∉ axiomsOfCompiler
+
+private def additionalAxiomsOf (search : AxiomSearch) : Array (Name × Array Name) := Id.run do
   let mut axioms : NameMap NameSet := {}
   let mut found := #[]
-  for (name, _) in locals.toList do
+  let mut ofMadeUp := #[]
+  for (name, _) in search.local? do
     let (used, newAxioms) := (search.find name).run axioms
     axioms := newAxioms
-    let used := used.toArray.filter (· ∉ [``propext, ``Classical.choice, ``Quot.sound])
-    if !used.isEmpty && !hasMadeUpName name then
-      found := found.push (name, used.qsort Name.lt)
+    let used := used.toArray.filter isAdditional
+    if !used.isEmpty then
+      if hasMadeUpName name then
+        ofMadeUp := ofMadeUp.push (name, used.qsort Name.lt)
+      else
+        found := found.push (name, used.qsort Name.lt)
+  -- A helper is named only if nothing else shows what it rests on.
+  for (name, used) in ofMadeUp do
+    unless used.all fun axiomName => found.any (·.2.contains axiomName) do
+      found := found.push (name, used)
   return found.qsort fun left right => Name.lt left.1 right.1
+
+/-- The axioms beyond those of Lean's library on which the declarations of the current file rest. `sorryAx` is one. -/
+public def additionalAxioms (env : Environment) : Array (Name × Array Name) :=
+  let env := env.setExporting false
+  additionalAxiomsOf {
+    local? := env.checked.get.constants.map₂.foldl (init := {}) fun map name info => map.insert name info
+    env, known := exportedAxiomsExt.getState (asyncMode := .sync) env }
+
+/-- The same if the file's declarations are in `data`, and `env` has only its imports. -/
+public def additionalAxiomsIn (env : Environment) (data : ModuleData) : Array (Name × Array Name) :=
+  let env := env.setExporting false
+  additionalAxiomsOf {
+    local? := data.constants.foldl (init := {}) fun map info => map.insert info.name info
+    env, known := exportedAxiomsExt.getState (asyncMode := .mainOnly) env }
 
 /--
 The declarations of a compiled file with their fingerprints and axioms, and how many entries each extension has.
@@ -173,35 +200,144 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
     if entries.isEmpty then none else some (name.toString, entries.size)
   return { declarations := facts, entries, leftOut }
 
+/-- What Lean has written into a compiled file about the axioms of its visible declarations, also about those of its imports. -/
+private def writtenAxioms (data : ModuleData) : Array (Name × Array Name) :=
+  match data.entries.find? (·.1 == exportedAxiomsExt.name) with
+  | some (_, entries) => (unsafe unsafeCast entries : Array (Name × Array Name)).filterMap fun (name, axioms) =>
+    let axioms := axioms.filter isAdditional
+    if axioms.isEmpty then none else some (name, axioms)
+  | none => #[]
+
+/-- The parts of a name. Its text can be ambiguous. -/
+private def nameToJson (name : Name) : Json :=
+  .arr <| name.components.toArray.map fun
+    | .num _ number => number
+    | .str _ text => text
+    | .anonymous => .null
+
+private def nameOfJson? (json : Json) : Except String Name := do
+  (← json.getArr?).foldlM (init := .anonymous) fun name part =>
+    match part with
+    | .str text => return .str name text
+    | part => return .num name (← part.getNat?)
+
 /-- The result is a new text, because everything that belongs to the file is gone soon. -/
-@[noinline] private def findAxioms (data : ModuleData) (findSorry : Bool) : BaseIO String := do
+@[noinline] private def findAxioms (foreign : Std.HashMap Name (Array String)) (looksAtTerms : Bool) (data : ModuleData) :
+    BaseIO String := do
+  let written := writtenAxioms data
   let mut found := #[]
+  let mut explained : Array String := #[]
   for info in data.constants do
     if info matches .axiomInfo _ then
       found := found.push (json% [ $(info.name.toString), $(#[info.name.toString]) ])
-    else if findSorry && info.getUsedConstantsAsSet.contains ``sorryAx then
-      found := found.push (json% [ $(info.name.toString), ["sorryAx"] ])
+      explained := explained.push info.name.toString
+    else if looksAtTerms || !written.isEmpty then
+      let mut axioms : Array String := #[]
+      for used in info.getUsedConstantsAsSet do
+        if used == ``sorryAx then
+          axioms := axioms.push "sorryAx"
+        else if let some others := foreign[used]? then
+          axioms := axioms ++ others
+      unless axioms.isEmpty do
+        found := found.push (json% [ $(info.name.toString), $(axioms.toList.eraseDups) ])
+        explained := explained ++ axioms
+  -- What comes from elsewhere is named in other files, but the driver has to see that it is. Once for each axiom is enough.
+  let mut named : Array String := explained
+  for (name, axioms) in written do
+    let others := axioms.map toString |>.filter (!named.contains ·)
+    unless others.isEmpty do
+      named := named ++ others
+      found := found.push (json% [ $(name.toString), $(others), true ])
   return (toJson found).compress
 
 /--
-Axioms that a compiled file declares, and declarations that contain `sorry` themselves. Looking for the latter takes
-longer, so it is done only on request.
+What a package's file says in its first part. For each declaration there, Lean has written down its axioms, also if there are none.
+If that isn't so, nobody knows, and the answer is `null`.
+-/
+@[noinline] private def findWrittenAxioms (data : ModuleData) : BaseIO String := do
+  let count := match data.entries.find? (·.1 == exportedAxiomsExt.name) with
+    | some (_, entries) => entries.size
+    | none => 0
+  if count < data.constNames.size then
+    return "null"
+  let found := (writtenAxioms data).map fun (name, axioms) => json% [ $(nameToJson name), $(axioms.map toString) ]
+  return (toJson found).compress
 
+private structure WholeSearch where
+  local? : Std.HashMap Name ConstantInfo
+  foreign : Std.HashMap Name (Array String)
+
+private partial def WholeSearch.find (search : WholeSearch) (name : Name) :
+    StateM (Std.HashMap Name (Array String)) (Array String) := do
+  if let some found := (← get)[name]? then
+    return found
+  modify (·.insert name #[])
+  let mut found := if name == ``sorryAx then #["sorryAx"] else search.foreign[name]?.getD #[]
+  if let some info := search.local?[name]? then
+    if info matches .axiomInfo _ then
+      found := found.push info.name.toString
+    for used in info.getUsedConstantsAsSet do
+      found := found ++ (← search.find used).filter (!found.contains ·)
+  modify (·.insert name found)
+  return found
+
+/-- The axioms of all declarations of a file, also of those that others can't see. This looks at all terms. -/
+@[noinline] private def findAllAxioms (foreign : Std.HashMap Name (Array String)) (data : ModuleData) : BaseIO String := do
+  let search := { local? := .ofList (data.constants.toList.map fun info => (info.name, info)), foreign }
+  let mut found := #[]
+  let mut known := {}
+  for info in data.constants do
+    let (axioms, newKnown) := (WholeSearch.find search info.name).run known
+    known := newKnown
+    unless axioms.isEmpty do
+      found := found.push (json% [ $(nameToJson info.name), $(axioms) ])
+  return (toJson found).compress
+
+/--
 A file has a fixed place in memory. If the worker has the module already, its place is taken, and Lean reads the file into
 memory that belongs to the process, for good. For all files of a large project, that was more than all else together. So the
 files are closed again.
 -/
-public def axiomsOfFile (parts : Array System.FilePath) (findSorry : Bool) : IO Json := do
+private def searchFile (parts : Array System.FilePath) (search : ModuleData → BaseIO String) : IO Json := do
   let read ← readModuleDataParts parts
   let regions := read.map (·.2)
   let found ← match read.back? with
-    | some (data, _) => some <$> findAxioms data findSorry
+    | some (data, _) => some <$> search data
     | none => pure none
   -- The later parts refer to the earlier ones.
   for region in regions.reverse do
     unsafe region.free
   let some found := found | throw <| IO.userError "a module without files"
   IO.ofExcept (Json.parse found)
+
+/--
+Axioms that a compiled file declares, and declarations that name `sorry` or something of another package that rests on an
+additional axiom. `foreign` has the latter, as `axiomsOfPackageFile` has found them. Whatever else rests on such an axiom does
+so through one of these declarations, in this file or in another one of the project. If Lean has written down an axiom that none
+of the file's own declarations explains, the entry for it ends with `true`.
+
+Looking at all terms takes long. Without `looksAtTerms`, it is done only if Lean has written down that some visible
+declaration rests on such an axiom.
+-/
+public def axiomsOfFile (foreign : Std.HashMap Name (Array String)) (parts : Array System.FilePath) (looksAtTerms : Bool) :
+    IO Json :=
+  searchFile parts (findAxioms foreign looksAtTerms)
+
+/--
+The visible declarations of a package's file that rest on `sorry` or an additional axiom. Lean has written them down. Only the
+first part of the file is needed.
+-/
+public def axiomsOfPackageFile (path : System.FilePath) : IO Json :=
+  searchFile #[path] findWrittenAxioms
+
+/-- The same for all declarations of a file whose private ones the project can use, or which has no complete list. -/
+public def axiomsOfWholeFile (foreign : Std.HashMap Name (Array String)) (parts : Array System.FilePath) : IO Json :=
+  searchFile parts (findAllAxioms foreign)
+
+public def foreignOfJson (json : Json) : Except String (Std.HashMap Name (Array String)) := do
+  (← json.getArr?).foldlM (init := {}) fun foreign entry => do
+    let (name, axioms) ← fromJson? (α := Json × Array String) entry
+    return foreign.insert (← nameOfJson? name) axioms
 
 /--
 The declaration to which an entry of some extensions belongs. If a replayed proof doesn't ask for `foo.match_1`,

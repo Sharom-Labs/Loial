@@ -216,11 +216,9 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
   let oldFacts := earlier.elim {} (factsOf state.env)
   let mut added := #[]
   let mut changed := #[]
-  let mut axioms := #[]
-  for (name, print, used) in nowFacts.declarations.toArray.qsort (Name.lt ·.1 ·.1) do
-    let additional := used.filter fun name => name ∉ [``propext, ``Classical.choice, ``Quot.sound]
-    if !additional.isEmpty then
-      axioms := axioms.push (json% [ $(name.toString), $(additional.map toString) ])
+  -- Also for what isn't counted as a declaration, such as the function for a default value.
+  let axioms := (additionalAxiomsIn state.env now).map fun (name, axioms) => (name.toString, axioms.map toString)
+  for (name, print, _) in nowFacts.declarations.toArray.qsort (Name.lt ·.1 ·.1) do
     match oldFacts.declarations[name]? with
     | none => added := added.push name.toString
     | some (oldPrint, _) => if oldPrint != print then changed := changed.push name.toString

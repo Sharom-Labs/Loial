@@ -24,6 +24,12 @@ These are the changes since the last published commit, ce88282:
 
 ### Fixed
 
+- **`loial build` could miss a `sorry`.** In a file with `module` in which `warn.sorry` is off, a declaration with `sorry` wasn't
+  reported, neither for the file nor for those that import it, so the build said "finished" with exit code 0, also with `--strict`.
+  `loial check` reported it. If the warning was on, `loial build` reported the file without the name of the declaration.
+- **`loial build` didn't see what comes from a package.** If a theorem of the project used something of a downloaded package that rests
+  on an axiom or on `sorry`, `loial build` said "finished", also with `--strict`. `loial check` reported it for the file itself, but not
+  for files that import it. Now both say what `#print axioms` says.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

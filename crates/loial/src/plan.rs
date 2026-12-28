@@ -301,8 +301,28 @@ impl Plan {
 
     /// Whether a compiled file says everything that its text says.
     pub fn is_open(&self, module: usize) -> bool {
-        let options = &self.library(module).options;
-        !self.modules[module].source.hides_something && !options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
+        let library = self.library(module);
+        !self.modules[module].source.hides_something
+            && !library.options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
+            && !library.all_arguments().iter().any(|argument| argument.contains("warn.sorry"))
+    }
+
+    /// Files of packages whose private declarations a file of the project can use: through `import all`, from file to file. Each
+    /// comes after those that it imports.
+    pub fn opened_packages(&self) -> Vec<usize> {
+        let mut is_opened = vec![false; self.modules.len()];
+        for number in (0..self.modules.len()).rev() {
+            if !self.is_own(number) && !is_opened[number] {
+                continue;
+            }
+            let module = &self.modules[number];
+            for (import, place) in module.source.header.imports.iter().zip(&module.imports) {
+                if let Some(place) = place.filter(|_| import.import_all) {
+                    is_opened[place] |= !self.is_own(place);
+                }
+            }
+        }
+        (0..self.modules.len()).filter(|&number| is_opened[number]).collect()
     }
 
     /// Why Loial can't check a module that Lake can build.

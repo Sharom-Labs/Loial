@@ -1,16 +1,46 @@
 //! What isn't proved: axioms besides those of Lean's library, and `sorry`.
 //!
-//! What a theorem rests on is known only where it is checked. For compiled files, it is enough to know which axioms each
-//! file declares, and where `sorry` stands itself: whatever rests on one of them has such a file among its imports.
+//! What a theorem rests on is known where it is checked. For compiled files, it is enough to know which axioms each file of the
+//! project declares, and which declarations name `sorry` themselves or something of a package that rests on an additional axiom.
+//! Whatever else in the project rests on one has such a file among its imports. For the visible declarations of a package, Lean
+//! has written down which axioms they rest on.
 
 use crate::lake::hash_of_text;
 use crate::plan::in_parallel;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Declarations with the additional axioms that they rest on.
 pub type Findings = Vec<(String, Vec<String>)>;
+
+/// What was found in a compiled file.
+#[derive(Clone, Default)]
+pub struct InFile {
+    /// Declarations that bring an axiom or `sorry` into the project.
+    pub own: Findings,
+    /// Declarations that rest on one that none of the file's own explains. Another file of the project should.
+    pub through_imports: Findings,
+}
+
+impl InFile {
+    /// With those of `through_imports` that no file of the project explains. `explained` has the axioms that some file names.
+    pub fn settled(self, explained: &BTreeSet<String>) -> Findings {
+        let InFile { mut own, through_imports } = self;
+        for (name, mut axioms) in through_imports {
+            axioms.retain(|axiom| !explained.contains(axiom));
+            if !axioms.is_empty() {
+                own.push((name, axioms));
+            }
+        }
+        own
+    }
+}
+
+/// All axioms in some findings.
+pub fn axioms_in<'a>(findings: impl Iterator<Item = &'a Findings>) -> BTreeSet<String> {
+    findings.flatten().flat_map(|(_, axioms)| axioms.iter().cloned()).collect()
+}
 
 pub fn findings_from_json(list: &Value) -> Findings {
     let texts = |list: &Value| -> Vec<String> {
@@ -54,38 +84,129 @@ fn some_of(names: &[&str]) -> String {
     format!("{}{rest}", names[..names.len().min(SHOWN)].join(", "))
 }
 
+/// The file in a project that has what is known. In `axioms.json`, versions up to ce88282 have lists without some `sorry`.
+pub const FILE: &str = ".lake/build/loial/findings.json";
+
+/// A compiled file: its module, and the hashes of its data parts.
+#[derive(Clone)]
+pub struct CompiledFile {
+    pub module: usize,
+    pub parts: Vec<u64>,
+}
+
 /// Findings in compiled files, by the hashes of their content. They are kept on disk.
+#[derive(Default)]
 pub struct KnownFindings {
     path: PathBuf,
     known: BTreeMap<String, Value>,
+    /// The declarations of packages that rest on `sorry` or an additional axiom. Mostly there are none.
+    foreign: Vec<Value>,
 }
 
 impl KnownFindings {
     pub fn read(path: PathBuf) -> KnownFindings {
         let known = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok());
-        KnownFindings { path, known: known.unwrap_or_default() }
+        KnownFindings { path, known: known.unwrap_or_default(), foreign: Vec::new() }
     }
 
-    fn key(parts: &[u64]) -> String {
-        // The last part with data has everything in it.
-        format!("{:016x}", parts.get(2).or(parts.first()).copied().unwrap_or_default())
+    fn key(&self, parts: &[u64]) -> String {
+        // The last part with data has everything in it, but it refers to names in the earlier ones.
+        let everything = if self.foreign.is_empty() { json!(parts) } else { json!([parts, self.foreign]) };
+        format!("{:016x}", hash_of_text(&everything.to_string()))
     }
 
-    pub fn get(&self, parts: &[u64]) -> Option<Findings> {
-        self.known.get(&KnownFindings::key(parts)).map(findings_from_json)
+    /// For files of packages of which all declarations count.
+    fn whole_key(&self, file: &CompiledFile) -> String {
+        format!("whole-{}", self.key(&file.parts))
     }
 
-    pub fn add(&mut self, parts: &[u64], findings: Value) {
-        self.known.insert(KnownFindings::key(parts), findings);
+    fn package_key(file: &CompiledFile) -> String {
+        format!("package-{:016x}", file.parts.first().copied().unwrap_or_default())
+    }
+
+    /// `None` if nobody has looked. This and all below it hold for the packages of the last `set_packages`.
+    pub fn get(&self, parts: &[u64]) -> Option<InFile> {
+        let list = self.known.get(&self.key(parts))?;
+        let (through_imports, own): (Vec<Value>, Vec<Value>) =
+            list.as_array()?.iter().cloned().partition(|entry| entry[2] == true);
+        let read = |list: Vec<Value>| findings_from_json(&list.into());
+        Some(InFile { own: read(own), through_imports: read(through_imports) })
+    }
+
+    pub fn unknown(&self, files: &[CompiledFile]) -> Vec<CompiledFile> {
+        files.iter().filter(|file| !self.known.contains_key(&self.key(&file.parts))).cloned().collect()
+    }
+
+    pub fn add(&mut self, file: &CompiledFile, findings: Value) {
+        self.known.insert(self.key(&file.parts), findings);
+    }
+
+    /// Those files of packages of which nobody knows yet whether something in them rests on an axiom.
+    pub fn unknown_packages(&self, files: &[CompiledFile]) -> Vec<CompiledFile> {
+        files.iter().filter(|file| !self.known.contains_key(&KnownFindings::package_key(file))).cloned().collect()
+    }
+
+    pub fn add_package(&mut self, file: &CompiledFile, findings: Value) {
+        self.known.insert(KnownFindings::package_key(file), findings);
+    }
+
+    /// Says which files of packages the project uses. `unknown_packages` has to be empty.
+    pub fn set_packages(&mut self, files: &[CompiledFile]) {
+        self.foreign.clear();
+        for file in files {
+            if let Some(Value::Array(found)) = self.known.get(&KnownFindings::package_key(file)) {
+                self.foreign.extend(found.iter().cloned());
+            }
+        }
+        self.sort();
+    }
+
+    fn sort(&mut self) {
+        self.foreign.sort_by_cached_key(Value::to_string);
+        self.foreign.dedup();
+    }
+
+    /// Whether Lean hasn't written down for all declarations of a package's file what they rest on.
+    pub fn is_incomplete(&self, file: &CompiledFile) -> bool {
+        self.known.get(&KnownFindings::package_key(file)).is_none_or(Value::is_null)
+    }
+
+    /// Adds all declarations of a package's file, after those of the files that it imports. If nobody has looked, `ask` does.
+    pub fn add_whole(
+        &mut self,
+        file: &CompiledFile,
+        ask: &mut dyn FnMut(&Value) -> Result<Value, String>,
+        paths: impl FnOnce() -> Result<Vec<PathBuf>, String>,
+    ) -> Result<(), String> {
+        let key = self.whole_key(file);
+        let found = match self.known.get(&key) {
+            Some(found) => found.clone(),
+            None => ask(&json!({"command": "axiomsOfPackages", "foreign": self.foreign, "wholeFile": paths()?}))?,
+        };
+        let list = found.as_array().ok_or("the worker's answer about a package is incomplete")?;
+        self.foreign.extend(list.iter().cloned());
+        self.known.insert(key, found);
+        self.sort();
+        Ok(())
     }
 
     /// Adds what is known elsewhere about these files.
-    pub fn add_known(&mut self, parts: &[Vec<u64>], others: &KnownFindings) {
-        for key in parts.iter().map(|parts| KnownFindings::key(parts)) {
+    pub fn add_known(&mut self, files: &[CompiledFile], packages: &[CompiledFile], others: &KnownFindings) {
+        let keys =
+            files.iter().map(|file| self.key(&file.parts)).chain(packages.iter().map(KnownFindings::package_key));
+        for key in keys.collect::<Vec<_>>() {
             if let Some(findings) = others.known.get(&key) {
                 self.known.insert(key, findings.clone());
             }
         }
+    }
+
+    pub fn copy_to(&self, others: &mut KnownFindings, files: &[CompiledFile], packages: &[CompiledFile]) {
+        let keys =
+            files.iter().map(|file| self.key(&file.parts)).chain(packages.iter().map(KnownFindings::package_key));
+        others.known.extend(
+            keys.filter_map(|key| self.known.get_key_value(&key)).map(|(key, found)| (key.clone(), found.clone())),
+        );
     }
 
     /// The findings that several worktrees share, in a file that begins with a checksum. Without a usable file, nothing is
@@ -94,7 +215,7 @@ impl KnownFindings {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let known = text.split_once('\n').filter(|(hash, text)| *hash == format!("{:016x}", hash_of_text(text)));
         let known = known.and_then(|(_, text)| serde_json::from_str(text).ok());
-        KnownFindings { path, known: known.unwrap_or_default() }
+        KnownFindings { path, known: known.unwrap_or_default(), foreign: Vec::new() }
     }
 
     /// If two processes do this at the same time, one of them is lost, and somebody looks again.
@@ -113,16 +234,43 @@ impl KnownFindings {
     }
 }
 
-/// The worker's request for the files with these data parts.
-pub fn request_for(files: &[Vec<PathBuf>], threads: usize) -> Value {
-    // An expression can contain it only if the name is in the file. Reading bytes is faster than looking at terms.
-    let has_sorry = |parts: &Vec<PathBuf>| {
-        let bytes = parts.last().and_then(|path: &PathBuf| std::fs::read::<&Path>(path).ok());
-        bytes.is_none_or(|bytes| memchr::memmem::find(&bytes, b"sorryAx").is_some())
+/// The worker's request for files of the project with these data parts.
+pub fn request_for(files: &[Vec<PathBuf>], known: &KnownFindings, threads: usize) -> Value {
+    // For visible declarations, the worker knows without a look at terms which axioms they rest on. Any other can rest on `sorry`,
+    // or on something in `foreign`, only if the name is in the file. Reading bytes is faster than looking at terms. A later part
+    // refers to what is in an earlier one, so the name can be in any of them.
+    let mut names: BTreeSet<&str> =
+        known.foreign.iter().filter_map(|entry| entry[0].as_array()?.last()?.as_str()).collect();
+    names.insert("sorryAx");
+    let has_all_names = known
+        .foreign
+        .iter()
+        .all(|entry| entry[0].as_array().is_some_and(|name| name.last().is_some_and(Value::is_string)));
+    let searches: Vec<_> = names.iter().map(|name| memchr::memmem::Finder::new(name.as_bytes())).collect();
+    let can_rest_on_one = |parts: &Vec<PathBuf>| {
+        let is_in = |path: &PathBuf| {
+            let bytes = std::fs::read::<&Path>(path);
+            bytes.map_or(true, |bytes| searches.iter().any(|search| search.find(&bytes).is_some()))
+        };
+        !has_all_names || searches.len() > MOST_SEARCHES || parts.is_empty() || parts.iter().any(is_in)
     };
-    let found = in_parallel(files, threads, has_sorry);
-    let files: Vec<Value> = files.iter().zip(found).map(|(parts, has_sorry)| json!([parts, has_sorry])).collect();
-    json!({"command": "axioms", "files": files})
+    let found = in_parallel(files, threads, can_rest_on_one);
+    let files: Vec<Value> = files.iter().zip(found).map(|(parts, looks)| json!([parts, looks])).collect();
+    json!({"command": "axioms", "foreign": known.foreign, "files": files})
+}
+
+/// With more names than this, looking at all terms isn't slower.
+const MOST_SEARCHES: usize = 50;
+
+/// The worker's request for files of packages. Of each, only the first data part is needed.
+pub fn request_for_packages(files: &[PathBuf]) -> Value {
+    json!({"command": "axiomsOfPackages", "files": files})
+}
+
+/// What the worker has found, for each file that was asked for.
+pub fn found_in(answer: &Value, count: usize) -> Result<Vec<Value>, String> {
+    let found = answer["axioms"].as_array().cloned().unwrap_or_default();
+    if found.len() == count { Ok(found) } else { Err("the worker's answer about axioms is incomplete".into()) }
 }
 
 #[cfg(test)]
