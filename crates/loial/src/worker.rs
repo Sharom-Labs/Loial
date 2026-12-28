@@ -268,10 +268,13 @@ impl Worker {
         self.has_ended.store(true, Ordering::Release);
         self.leave_cores();
         memory::remove_worker(self.process.id());
+        // Linux forgets about the memory of a process as soon as it ends.
+        let before = self.usage().peak_private_bytes;
         let _ = self.process.kill();
         let usage = wait_with_usage(&mut self.process);
         self.is_collected = usage.is_ok();
-        usage.map(|(_, usage)| usage).unwrap_or_default()
+        let usage = usage.map(|(_, usage)| usage).unwrap_or_default();
+        Usage { peak_private_bytes: usage.peak_private_bytes.max(before), ..usage }
     }
 }
 

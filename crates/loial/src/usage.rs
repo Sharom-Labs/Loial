@@ -11,7 +11,8 @@ pub struct Usage {
     pub processor_time: Duration,
     /// The largest amount of memory in use, with mapped files. Processes share the pages of files that they map.
     pub peak_resident_bytes: u64,
-    /// The largest amount of memory that belongs to this process alone. Zero where the system doesn't say.
+    /// The largest amount of memory that belongs to this process alone. Linux doesn't count that. There, it is the largest amount
+    /// of all memory without the files that are mapped now, and zero once the process has ended.
     pub peak_private_bytes: u64,
     /// As it is now, while the process runs.
     pub private_bytes: u64,
@@ -105,10 +106,12 @@ pub fn usage_of(process: u32) -> io::Result<Usage> {
         let kilobytes = |line: &str| line.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<u64>().ok();
         status.lines().find_map(kilobytes).unwrap_or(0) * 1024
     };
+    let peak = status_field("VmHWM:");
+    let files = status_field("RssFile:") + status_field("RssShmem:");
     Ok(Usage {
         processor_time: Duration::from_secs_f64(ticks as f64 / ticks_per_second),
-        peak_resident_bytes: status_field("VmHWM:"),
-        peak_private_bytes: 0,
+        peak_resident_bytes: peak,
+        peak_private_bytes: peak.saturating_sub(files),
         private_bytes: status_field("RssAnon:"),
     })
 }
