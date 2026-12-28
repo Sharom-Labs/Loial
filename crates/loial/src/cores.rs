@@ -724,6 +724,8 @@ mod tests {
             let (sender, receiver) = std::sync::mpsc::channel();
             scope.spawn(move || {
                 let (mut first, _) = listener.accept().unwrap();
+                // Whoever can't even send its greeting connects again, and doesn't look for a share.
+                BufReader::new(&first).read_line(&mut String::new()).unwrap();
                 first.write_all(b"{\"cores\":0}\n{\"cor").unwrap();
                 drop(first);
                 let (mut second, _) = listener.accept().unwrap();
