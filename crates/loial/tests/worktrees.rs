@@ -5,7 +5,8 @@
 
 mod common;
 
-use common::{worker_folder, worker_path};
+use common::settings::settings;
+use common::worker_folder;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -28,10 +29,8 @@ impl Server {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
-        let settings = json!({
-            "worker": worker_path(), "store": "off", "share_folder": folder.join("builds"), "server": "on",
-        });
-        std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
+        let settings = settings(&folder.join("builds"), &json!({"server": {"enabled": true}}));
+        std::fs::write(folder.join("settings.toml"), settings).unwrap();
         Server { folder, workers: Default::default() }
     }
 
@@ -72,7 +71,7 @@ impl Server {
     fn loial(&self, tree: &str, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.args(arguments).args(["-j", "2"]).current_dir(self.folder.join(tree)).env("TMPDIR", &self.folder);
-        command.env("LOIAL_SETTINGS", self.folder.join("settings.json"));
+        command.env("LOIAL_SETTINGS", self.folder.join("settings.toml"));
         command.env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER").env_remove("LOIAL_STORE");
         command
     }
@@ -202,7 +201,7 @@ fn another_simp_set() {
     let a = |start: &str| {
         format!("opaque f : Nat → Nat\naxiom key0 : ∀ n, f n = 0\n{start}theorem key (n : Nat) : f n = 0 := key0 n\n")
     };
-    let settings = ("loial.json", r#"{"axioms": ["key0"]}"#);
+    let settings = ("loial.toml", r#"allowed_axioms = ["key0"]"#);
     differ_in_one_worker("simp", &common, &[("A", &a("@[simp] ")), settings], &[("A", &a("")), settings]);
 }
 

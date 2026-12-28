@@ -3,7 +3,8 @@
 //! what its text or its proof name.
 
 use crate::changes::{Lake::Agrees, Twins};
-use serde_json::Value;
+use crate::common::settings::usual_settings;
+use serde_json::{Value, json};
 
 /// `either` elaborates one of two commands, depending on the proof of `switch`. Above a theorem whose proof is reused, only
 /// texts of proofs can change, so this is how everything else can become different.
@@ -424,7 +425,7 @@ fn another_worker_starts_with_nothing() {
     twins.expect("Goal", &[], 0, Agrees);
     let copy = twins.settings.with_file_name("other-worker");
     std::fs::copy(crate::worker_path(), &copy).unwrap();
-    std::fs::write(&twins.settings, format!("{{\"worker\": {copy:?}}}")).unwrap();
+    std::fs::write(&twins.settings, usual_settings(&json!({"worker": {"program": copy}}))).unwrap();
     for edit in 3..6 {
         twins.edit(&[("Goal", &text(edit, false, rest))]);
         let skipped = skipped(&twins, "Goal");

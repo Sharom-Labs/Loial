@@ -56,7 +56,7 @@ impl Folder {
     pub fn loial(&self, root: &Path, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.args(arguments).current_dir(root).env("TMPDIR", &self.0);
-        command.env("LOIAL_SETTINGS", self.0.join("settings.json")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
+        command.env("LOIAL_SETTINGS", self.0.join("settings.toml")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
         command.stdout(Stdio::null()).stderr(Stdio::null());
         command
     }

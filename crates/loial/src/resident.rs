@@ -7,12 +7,12 @@ use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
-use crate::jobs::all_cores;
+use crate::machine_settings::SERVER_VARIABLE;
 use crate::memory::{Pressure, own_bytes, pressure, set_spare};
 use crate::pool::Pool;
 use crate::project::{Cache, stamp};
 use crate::service::{Asker, CheckRequest, Service};
-use crate::settings::{DEFAULT_IDLE_MINUTES, DEFAULT_REST_SECONDS, SERVER_VARIABLE, Settings, Watched, project_root};
+use crate::settings::{Settings, Watched, project_root};
 use crate::share::Share;
 use crate::store::StoreMode;
 use crate::summary::{summary_to_json, summary_to_text};
@@ -392,23 +392,21 @@ struct Limits {
     cores: usize,
     /// In bytes.
     memory: u64,
-    share_folder: Option<PathBuf>,
+    account_folder: Option<PathBuf>,
 }
 
 impl Limits {
-    fn of(settings: Option<&Settings>, is_for_one: bool) -> Limits {
-        let rest = Duration::from_secs(settings.map_or(DEFAULT_REST_SECONDS, |settings| settings.rest_seconds));
+    fn of(settings: &Settings, is_for_one: bool) -> Limits {
+        let rest = settings.keep_ready;
         // Beside a server, the process of a folder is only for `--fresh`.
-        let is_extra = is_for_one && settings.is_some_and(|settings| settings.has_server);
-        let minutes = settings.map_or(DEFAULT_IDLE_MINUTES, |settings| settings.idle_minutes);
-        let idle = if is_extra { rest } else { Duration::from_secs(60 * minutes) };
+        let idle = if is_for_one && settings.has_server { rest } else { settings.stop_after_idle };
         Limits {
             rest,
             worker: idle.min(WORKER_IDLE_LIMIT),
             idle,
-            cores: settings.map_or_else(all_cores, |settings| settings.cores),
-            memory: settings.map_or(0, |settings| settings.memory_megabytes << 20),
-            share_folder: settings.and_then(|settings| settings.share_folder.clone()),
+            cores: settings.cores,
+            memory: settings.memory,
+            account_folder: settings.account_folder.clone(),
         }
     }
 }
@@ -467,9 +465,9 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let is_caring = AtomicBool::new(false);
     let settings_root = root.unwrap_or(&shared.place.folder);
     let mut watched = Watched::new(settings_root);
-    let mut limits = Limits::of(Settings::read(settings_root, None).ok().as_ref(), root.is_some());
+    let mut limits = Limits::of(&Settings::read(settings_root, None)?, root.is_some());
     // Without a server, everybody has their own limit on memory.
-    let share = limits.share_folder.as_ref().filter(|_| root.is_none());
+    let share = limits.account_folder.as_ref().filter(|_| root.is_none());
     let account = Mutex::new(share.and_then(|folder| Share::claim(folder, limits.memory).ok()));
     let program = std::env::current_exe().ok();
     let own_stamp = program.as_ref().map(|program| stamp(program));
@@ -503,8 +501,9 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
                 if program.as_ref().map(|program| stamp(program)) != own_stamp {
                     shared.leaving.store(true, Ordering::SeqCst);
                 }
-                if let Some(settings) = watched.changed() {
-                    limits = Limits::of(Some(&settings), root.is_some());
+                // With a mistake, the next command says so.
+                if let Some(Ok(settings)) = watched.changed() {
+                    limits = Limits::of(&settings, root.is_some());
                     if let Some(keeper) = keeper.get() {
                         keeper.set_cores(limits.cores);
                     }
@@ -798,7 +797,7 @@ fn build_for(
     // Together, the workers of a project have no more than the settings allow, as long as nothing runs. A server has a limit for
     // everything instead.
     if shared.only.is_some() {
-        let limit = build.settings.megabytes * 1_000_000;
+        let limit = build.settings.memory_per_worktree;
         let own = kept.private_bytes();
         let others: u64 = shared.pool.usage().iter().map(|usage| usage.private_bytes).sum();
         if own > limit {
@@ -849,28 +848,6 @@ fn check_for(
             Err(TryLockError::Poisoned(_)) => return Err("an earlier check has failed badly".into()),
         }
     };
-    let _slot = loop {
-        match busy_slot(&shared.place.folder, check.settings.busy_workers)? {
-            Some(slot) => break slot,
-            None => wait(connection, "waiting: as many workers are busy on this machine as the settings allow")?,
-        }
-    };
     let reports = service.check(&check, connection)?;
     Ok(reports.iter().map(|report| answer::to_json(report, &project.root)).collect())
-}
-
-/// A file that this process has locked for as long as it is open, or `None` if others have locked all of them.
-/// Without a limit, there is no file.
-fn busy_slot(folder: &Path, count: u64) -> Result<Option<Option<File>>, String> {
-    if count == 0 {
-        return Ok(Some(None));
-    }
-    for number in 0..count {
-        let path = folder.join(format!("busy.{number}"));
-        let file = File::create(&path).map_err(|problem| format!("{}: {problem}", path.display()))?;
-        if file.try_lock().is_ok() {
-            return Ok(Some(Some(file)));
-        }
-    }
-    Ok(None)
 }

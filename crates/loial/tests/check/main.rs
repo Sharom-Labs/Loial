@@ -9,8 +9,9 @@ mod common;
 mod passed;
 mod replays;
 
+use common::settings::usual_settings;
 use common::{worker_folder, worker_path};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -90,14 +91,7 @@ impl Project {
         project.write("lean-toolchain", &toolchain);
         project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
         project.write(".gitignore", ".lake\n");
-        project.write(
-            "../settings.json",
-            &format!(
-                "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
-                worker_path(),
-                std::env::temp_dir().join("loial-test-builds")
-            ),
-        );
+        project.write("../settings.toml", &usual_settings(&json!({})));
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Other", OTHER)] {
             project.write_module(file, text);
         }
@@ -133,7 +127,7 @@ impl Project {
     fn loial(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
         command.args(arguments).args(["-j", "2"]).current_dir(&self.folder);
-        command.env("LOIAL_SETTINGS", self.path("../settings.json")).env_remove("LOIAL_JOBS");
+        command.env("LOIAL_SETTINGS", self.path("../settings.toml")).env_remove("LOIAL_JOBS");
         command
     }
 
@@ -174,7 +168,7 @@ impl Project {
 impl Drop for Project {
     fn drop(&mut self) {
         let _ = self.loial(&["stop"]).output();
-        let _ = std::fs::remove_file(self.path("../settings.json"));
+        let _ = std::fs::remove_file(self.path("../settings.toml"));
         let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
@@ -546,7 +540,7 @@ fn a_new_version_replaces_the_process_of_the_old_one() {
     let other = project.path("../loial");
     std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
     let run = |arguments: &[&str]| {
-        let settings = project.path("../settings.json");
+        let settings = project.path("../settings.toml");
         let mut command = Command::new(&other);
         command
             .args(arguments)

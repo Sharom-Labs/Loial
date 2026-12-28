@@ -1,6 +1,7 @@
 //! The worker that the tests use.
 
 pub mod server;
+pub mod settings;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};

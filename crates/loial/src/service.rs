@@ -439,7 +439,7 @@ impl Service {
     ) -> Result<(), Problem> {
         let mut workspace = {
             let asker = std::cell::RefCell::new(&mut *asker);
-            Workspace::read(&self.root, &request.settings, &|line| asker.borrow_mut().say(line))?
+            Workspace::read(&self.root, &|line| asker.borrow_mut().say(line))?
         };
         self.laps.end("project");
         let Some(target) = workspace.module_of(file).or_else(|| workspace.add_file(file)) else {
@@ -1078,7 +1078,7 @@ impl Service {
             return Ok(());
         }
         check.asker.say(&format!("starting a worker for up to {jobs} cores"));
-        let mut command = settings.command(&worker);
+        let mut command = Command::new(&worker);
         let lean_path = std::env::join_paths(&packages).map_err(|problem| problem.to_string())?;
         command.current_dir(&self.root).args(arguments).env("LEAN_PATH", lean_path);
         command.env("LEAN_SYSROOT", &workspace.system_root).env("LEAN_NUM_THREADS", jobs.to_string());

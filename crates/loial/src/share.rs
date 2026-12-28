@@ -111,7 +111,7 @@ pub fn half_of_memory() -> Option<u64> {
     // SAFETY: these only read constants of the system.
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
     let bytes = u64::try_from(pages).ok()?.checked_mul(u64::try_from(size).ok()?)?;
-    (bytes > 0).then_some(bytes >> 21)
+    (bytes > 0).then_some(bytes / 2)
 }
 
 #[cfg(test)]

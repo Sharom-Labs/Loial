@@ -1,7 +1,8 @@
 //! Small worktrees of one project.
 #![allow(dead_code)] // No test uses all of it.
 
-use super::{worker_folder, worker_path};
+use super::settings;
+use super::worker_folder;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -44,16 +45,18 @@ impl Worktrees {
         self.folder.join("store")
     }
 
-    /// `settings` are added to those that all have.
-    pub fn add(&self, name: &str, settings: Value) -> Worktree {
+    /// `more` is added to those that all have.
+    pub fn add(&self, name: &str, more: Value) -> Worktree {
         let folder = self.folder.join(name);
         std::fs::create_dir_all(folder.join("Small")).unwrap();
-        let worktree = Worktree { settings: folder.with_extension("json"), folder };
-        let mut all = json!({"worker": worker_path(), "store_folder": self.store(), "share_folder": self.shares()});
-        for (name, value) in settings.as_object().unwrap() {
-            all[name] = value.clone();
+        let worktree = Worktree { settings: folder.with_extension("toml"), folder };
+        let mut all = json!({"store": {"mode": "on", "folder": self.store()}});
+        for (table, entries) in more.as_object().unwrap() {
+            for (key, value) in entries.as_object().unwrap() {
+                all[table][key] = value.clone();
+            }
         }
-        std::fs::write(&worktree.settings, all.to_string()).unwrap();
+        std::fs::write(&worktree.settings, settings::settings(&self.shares(), &all)).unwrap();
         let toolchain = std::fs::read_to_string(worker_folder().join("lean-toolchain")).unwrap();
         worktree.write("lean-toolchain", &toolchain);
         worktree.write(

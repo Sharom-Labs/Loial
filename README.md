@@ -113,7 +113,7 @@ could notice has changed since, it isn't asked again, and the answer counts such
 the kernel checks everything. So does `loial build`, except that it replays recordings.
 
 `sorry` is always rejected, and so are additional axioms, wherever they are among the imports. A project can allow axioms in
-its `loial.json`: `{"axioms": ["Project.trusted", "Project.native.*"]}`.
+its `loial.toml`: `allowed_axioms = ["Project.trusted", "Project.native.*"]`.
 
 ## Recordings
 
@@ -146,65 +146,80 @@ versions of Lean and of Loial's worker are the same. The output counts these fil
 `--json`). Each file is compared with its hash when it is taken. The files are clones, so they take little room on the disk. This
 needs a file system that can clone: APFS, or Btrfs or XFS under Linux. Elsewhere, there is no store.
 
-`--fresh` takes nothing from the store. For builds that have to check everything themselves, such as landings, `LOIAL_STORE=write`
-only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In the settings of the machine
-(`~/.config/loial/settings.json`), all of them optional:
-
-```json
-{
-  "store": "on",
-  "store_only_write": ["/path/to/the/worktree/for/landings"],
-  "store_folder": "/path/to/a/folder/on/the/same/volume",
-  "store_megabytes": 40000
-}
-```
-
-In a folder of `store_only_write`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `store_megabytes`, the
-files that weren't used for longest are removed. The store can be deleted at any time.
+`--fresh` takes nothing from the store. For builds that have to check everything themselves, such as landings, `LOIAL_STORE=write_only`
+only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In a worktree that the settings of the machine
+name in `write_only_worktrees`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `max_size`, the files
+that weren't used for longest are removed. The store can be deleted at any time.
 
 One process can serve all worktrees. Then they share the workers for `loial check`, so that Mathlib's states and those of the
-project's unchanged files are in memory once, and everything that Loial runs keeps to one number of cores. This is new, and off by
-default:
+project's unchanged files are in memory once, and everything that Loial runs keeps to one number of cores and one amount of memory.
+This is new, and off by default. `enabled = true` in the table `[server]` of the settings turns it on. `LOIAL_SERVER=on` and
+`LOIAL_SERVER=off` count more than the settings.
 
-```json
-{
-  "server": "on",
-  "cores": 7,
-  "memory_megabytes": 12000,
-  "idle_minutes": 240
-}
+If there are more commands than cores, full builds take turns and say when they pause. With less memory, Loial keeps less for later
+and checks fewer files at once, but it always finishes: a single file that needs more still runs, and the output says so. The workers
+end after 30 minutes without a command. `loial stop` ends what runs for one worktree, and `loial stop --all` ends the process for all
+of them. `loial check --fresh` always has a process of its own.
+
+## Settings of the machine
+
+They are in `~/.config/loial/settings.toml`, or in the file that `LOIAL_SETTINGS` names. All of them are optional. `loial settings`
+prints the values that count, and says which ones come from the file or from a variable. Without a file, for example:
+
+```toml
+# ~/.config/loial/settings.toml
+
+[server]
+enabled = false                          # one process for all worktrees; without it, each worktree has its own
+stop_after_idle = "10min"                # this process ends after so long without a command; default: 4h, or 10min without the server
+
+[limits]
+cores = 7                                # for all commands together, but only with the server; default: one less than the machine has
+memory = "12GB"                          # for everything together, or without the server, for all builds; default: half of the machine's
+account_folder = "/home/you/.cache/loial/builds"  # where builds note how much memory they use
+
+[ready_files]
+max_per_worker = 16                      # files that a worker keeps ready for a fast next edit; the memory limits count first, so it can be fewer
+keep_for = "3min"                        # after a worker's last command
+memory_per_worktree = "2GB"              # what its workers keep between commands, only without the server
+
+[builds]
+memory_per_build = "6GB"                 # the most that one build takes of the memory in [limits]
+end_stuck_worker_after = "2min"          # after so long without any work, lean checks the worker's files
+
+[checks]
+use_compiled_files_of = []               # other checkouts whose compiled files `loial check` may read if they fit
+
+[store]
+mode = "on"                              # on, off, or write_only: put built files there, but take none
+folder = "/home/you/.cache/loial/store"  # built files that worktrees share
+max_size = "40GB"                        # beyond this, files that weren't used for longest are removed
+write_only_worktrees = []                # worktrees that take nothing from the store, whatever the mode is
+
+[worker]
+# program = "/path/to/a/file"            # default: Loial builds one for the project's version of Lean
 ```
 
-Without `"cores"`, it is one core less than the machine has. If there are more commands than cores, full builds take turns and say when
-they pause. `memory_megabytes` is for everything together, and half of the machine's memory by default. With less, Loial keeps less for
-later and checks fewer files at once, but it always finishes: a single file that needs more still runs, and the output says so. The
-server ends after `idle_minutes` without a command, and its workers after 30 minutes. `LOIAL_SERVER=on` and `LOIAL_SERVER=off` count more than the settings.
-`loial stop` ends what runs for one worktree, and `loial stop --all` ends the process for all of them. `loial check --fresh` always
-has a process of its own.
+Sizes are in `MB` or `GB` (1,000,000 or 1,000,000,000 bytes), and times in `s`, `min`, or `h`. An unknown name, a wrong unit, or a
+wrong type is an error with the file and the line, and nothing is checked. What runs already goes on with the earlier settings. A
+correct change counts within a few seconds for the server and for its limits on running builds; each new command reads the file anew.
 
-## Memory
+- **Memory without the server.** All builds that run at the same time share `memory`, and each uses up to `memory_per_build`. With less,
+  a build checks fewer files at once, but never fewer than one, and it doesn't wait for other builds. The workers of a worktree keep
+  up to `memory_per_worktree` between two commands. That is not part of `memory`.
+- **Memory with the server.** `memory` is for everything together: builds, workers for checks, idle workers, and the server.
+- **Ready files.** Each worker keeps the files that it has checked last, up to `max_per_worker`, so that the next edit of one of them is fast.
+  There are at most two workers for checks with the server, and one for each worktree without it. The file that was checked last always
+  stays, and the others only as far as the memory allows, at about 250 MB for each. So a larger number never needs more memory than
+  the limits. After `keep_for`, a worker forgets all of them, but it stays with Mathlib. That also counts for the workers of builds.
 
-These settings of the machine are all optional, in `~/.config/loial/settings.json`. The numbers are the defaults, but
-`all_builds_megabytes` is half of the machine's memory:
-
-```json
-{
-  "build_megabytes": 6000,
-  "all_builds_megabytes": 12000,
-  "megabytes": 2000,
-  "rest_seconds": 180
-}
-```
-
-One build uses up to `build_megabytes`, and all builds that run at the same time share `all_builds_megabytes`. With less
-memory, a build checks fewer files at once, but never fewer than one, and it doesn't wait for other builds. The workers of a
-project keep up to `megabytes` between two commands, and after `rest_seconds` without a command they forget all states but
-Mathlib's.
+A project can have a `loial.toml` in its folder, with `allowed_axioms`, `lean_arguments` for every file (such as
+`["-DmaxHeartbeats=400000"]`), and `jobs`, the number of cores for one command.
 
 ## Number of cores
 
 `-j N` (or `--jobs N`) limits every command that checks or builds: files that are checked side by side and proofs within
-a file share N threads. Without it, `LOIAL_JOBS` counts, then `"jobs"` in the configuration, and otherwise all cores
+a file share N threads. Without it, `LOIAL_JOBS` counts, then `jobs` in the project's `loial.toml`, and otherwise all cores
 are used. Anything but a number from 1 up is an error.
 
 Each command prints how many cores it has used on average. A test samples the processor time of a worker during a run, and

@@ -43,8 +43,9 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
         }
     }
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
-    (!others.is_empty())
-        .then(|| format!("rests on additional axioms: {}. `\"axioms\"` in loial.json allows some.", some_of(&others)))
+    (!others.is_empty()).then(|| {
+        format!("rests on additional axioms: {}. `allowed_axioms` in loial.toml allows some.", some_of(&others))
+    })
 }
 
 fn some_of(names: &[&str]) -> String {

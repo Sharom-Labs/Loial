@@ -423,7 +423,7 @@ fn build_with(
             (asker.stop_reason)().map_or(Ok(()), Err)?;
         }
     }
-    let workspace = Arc::new(Workspace::read(&request.root, &request.settings, say)?);
+    let workspace = Arc::new(Workspace::read(&request.root, say)?);
     let cache = kept.cache.clone();
     let cores = match &kept.cores {
         Some(cores) => cores.get().clone(),
@@ -1061,7 +1061,7 @@ impl Build<'_> {
         (self.say)(&format!("starting a worker for up to {jobs} cores"));
         let start = Instant::now();
         let program = settings.worker(&self.request.root, &|line| (self.say)(line))?;
-        let mut command = settings.command(&program);
+        let mut command = Command::new(&program);
         let arguments = LeanArguments::parse(&kind.arguments)?;
         command.args(&settings.arguments).args(&arguments.options);
         arguments.set_stack(&mut command);
@@ -1379,10 +1379,9 @@ impl Build<'_> {
     fn claim_share(&mut self) {
         let settings = &self.request.settings;
         if self.share.is_none()
-            && let Some(folder) = &settings.share_folder
+            && let Some(folder) = &settings.account_folder
         {
-            let megabytes = if settings.has_server { settings.memory_megabytes } else { settings.all_builds_megabytes };
-            self.share = Share::claim(folder, megabytes << 20).ok();
+            self.share = Share::claim(folder, settings.memory).ok();
         }
     }
 
@@ -1400,8 +1399,8 @@ impl Build<'_> {
         if is_too_much && running == 1 && !std::mem::replace(&mut self.has_told_excess, true) {
             (self.say)(&format!(
                 "a single file needs more memory than the limit: {} MB of {} MB. It goes on alone",
-                used >> 20,
-                limit >> 20
+                used / 1_000_000,
+                limit / 1_000_000
             ));
         }
         Ok(())
@@ -1409,13 +1408,16 @@ impl Build<'_> {
 
     /// How much private memory this build may have at the moment.
     fn memory_limit(&mut self, used: u64) -> u64 {
-        if let Some(settings) = self.watched.changed()
-            && settings.has_server
-            && let Some(share) = &mut self.share
-        {
-            share.set_total(settings.memory_megabytes << 20);
+        match self.watched.changed() {
+            Some(Ok(settings)) if settings.has_server => {
+                if let Some(share) = &mut self.share {
+                    share.set_total(settings.memory);
+                }
+            }
+            Some(Err(problem)) => (self.say)(&format!("{problem} This build keeps the earlier settings")),
+            _ => {}
         }
-        let own = self.request.settings.build_megabytes << 20;
+        let own = self.request.settings.memory_per_build;
         let limit = self.share.as_mut().map_or(own, |share| share.limit(used).min(own));
         let limit = match memory::pressure() {
             Pressure::None => limit,
@@ -1423,7 +1425,7 @@ impl Build<'_> {
             Pressure::High => limit.min(SMALL_WORKER),
         };
         if limit < own && used + ROOM_FOR_A_FILE > limit && !std::mem::replace(&mut self.has_told_limit, true) {
-            let megabytes = limit >> 20;
+            let megabytes = limit / 1_000_000;
             (self.say)(&format!("{megabytes} MB of memory are left for this build, so it checks fewer files at once"));
         }
         limit
@@ -1483,7 +1485,7 @@ impl Build<'_> {
         time_limit: Option<Duration>,
     ) -> Result<Option<Answer>, String> {
         let start = Instant::now();
-        let limit = Duration::from_secs(self.request.settings.still_seconds);
+        let limit = self.request.settings.stuck_after;
         loop {
             if time_limit.is_some_and(|limit| start.elapsed() > limit) {
                 return Ok(None);
@@ -1788,7 +1790,7 @@ impl Build<'_> {
 
     fn start_empty_worker(&self) -> Result<Worker, String> {
         let settings = &self.request.settings;
-        let mut command = settings.command(&settings.worker(&self.request.root, &|line| (self.say)(line))?);
+        let mut command = Command::new(settings.worker(&self.request.root, &|line| (self.say)(line))?);
         self.set_environment(&mut command, self.request.settings.jobs.count());
         let mut worker = Worker::start(command)?;
         worker.use_cores(self.cores.clone());
@@ -1927,7 +1929,7 @@ impl Build<'_> {
         at(std::fs::write(&setup, self.setup(&kind, Some(module), artifacts.clone()).to_string()), &setup)?;
         let output_path = new.join("M.messages");
         let output = at(File::create(&output_path), &output_path)?;
-        let mut command = self.request.settings.command(&self.plan.workspace.system_root.join("bin/lean"));
+        let mut command = Command::new(self.plan.workspace.system_root.join("bin/lean"));
         command.args(&kind.arguments).arg(&self.plan.modules[module].source.path);
         for (flag, extension) in [("-o", "olean"), ("-i", "ilean"), ("-c", "c")] {
             command.arg(flag).arg(new.join(format!("M.{extension}")));
@@ -1958,7 +1960,7 @@ fn open_store(request: &BuildRequest) -> Option<Store> {
     };
     let current = settings.worker_version();
     let earlier = settings.earlier_workers.accepted_by(&current).iter().cloned().map(version).collect();
-    Some(Store::new(folder, version(current.clone()), earlier, settings.store_megabytes * 1_000_000))
+    Some(Store::new(folder, version(current.clone()), earlier, settings.store_size))
 }
 
 fn create_parent(path: &Path) -> Result<(), String> {

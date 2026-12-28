@@ -5,7 +5,6 @@
 use crate::lake::hash_of_text;
 use crate::module_graph::relative_module_path;
 use crate::project::{find_sources, module_name};
-use crate::settings::Settings;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,7 +182,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn read(root: &Path, settings: &Settings, say: &dyn Fn(&str)) -> Result<Workspace, String> {
+    pub fn read(root: &Path, say: &dyn Fn(&str)) -> Result<Workspace, String> {
         let packages = package_folders(root)?;
         if let Some((name, folder)) = packages.iter().find(|(_, folder)| !folder.is_dir()) {
             let command = if packages.iter().any(|(name, _)| name == "mathlib") {
@@ -203,7 +202,7 @@ impl Workspace {
             return Ok(workspace);
         }
         say("asking Lake about the project");
-        let description = ask_lake(root, settings)?;
+        let description = ask_lake(root)?;
         let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
         known.retain(|answer| answer["key"] != key);
         known.push(json!({"key": key, "description": description}));
@@ -313,7 +312,7 @@ fn key_of<'a>(root: &'a Path, packages: impl Iterator<Item = &'a Path>) -> Value
     format!("{:016x}", hash_of_text(&Value::from(parts).to_string())).into()
 }
 
-fn ask_lake(root: &Path, settings: &Settings) -> Result<Value, String> {
+fn ask_lake(root: &Path) -> Result<Value, String> {
     let run = |command: &mut Command| {
         let program = command.get_program().to_string_lossy().into_owned();
         let output = command.current_dir(root).stdin(std::process::Stdio::null()).output();
@@ -335,7 +334,7 @@ fn ask_lake(root: &Path, settings: &Settings) -> Result<Value, String> {
         .and_then(|()| std::fs::write(&script, DESCRIBE))
         .map_err(|problem| format!("{}: {problem}", script.display()))?;
     let library = format!("{}Lake_shared{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
-    let mut command = settings.command(Path::new("lake"));
+    let mut command = Command::new("lake");
     command.args(["env", "lean"]).arg(format!("--plugin={system_root}/lib/lean/{library}")).arg("--run").arg(&script);
     let answer = run(&mut command);
     let _ = std::fs::remove_dir_all(&folder);

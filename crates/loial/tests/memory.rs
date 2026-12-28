@@ -3,23 +3,27 @@
 mod common;
 
 use common::server::{Folder, pgrep, servers};
-use common::worker_path;
+use common::settings::settings;
 use loial::usage::usage_of;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_loial");
 
 fn new(name: &str, more: Value) -> Folder {
     let folder = Folder::new(name);
-    let mut settings = json!({
-        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 3,
-    });
-    settings.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    set(&folder, &more);
     folder
+}
+
+fn set(folder: &Folder, more: &Value) {
+    let mut all = json!({"server": {"enabled": true}, "limits": {"cores": 3}});
+    for (table, entries) in more.as_object().unwrap() {
+        entries.as_object().unwrap().iter().for_each(|(key, value)| all[table][key] = value.clone());
+    }
+    std::fs::write(folder.0.join("settings.toml"), settings(&folder.0.join("builds"), &all)).unwrap();
 }
 
 /// The workers of the only server.
@@ -49,7 +53,7 @@ fn run(folder: &Folder, root: &Path, arguments: &[&str]) -> (i32, String) {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn everything_finishes_with_far_too_little_memory() {
-    let folder = new("little", json!({"memory_megabytes": 50}));
+    let folder = new("little", json!({"limits": {"memory": "50MB"}}));
     let root = folder.add("one", 4);
     let (code, output) = run(&folder, &root, &["build", "-j", "3"]);
     assert_eq!(code, 0, "{output}");
@@ -73,7 +77,7 @@ fn everything_finishes_with_far_too_little_memory() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn idle_workers_give_way_to_a_build() {
-    let folder = new("idle", json!({"memory_megabytes": 2000}));
+    let folder = new("idle", json!({"limits": {"memory": "2GB"}}));
     let (one, two) = (folder.add("one", 1), folder.add("two", 1));
     assert_eq!(run(&folder, &one, &["check", "P/F0.lean"]).0, 0);
     std::thread::sleep(Duration::from_secs(5));
@@ -112,7 +116,7 @@ fn work_goes_on_while_the_system_is_short_of_memory() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_server_ends_by_itself() {
-    let folder = new("end", json!({"idle_minutes": 1}));
+    let folder = new("end", json!({"server": {"stop_after_idle": "1min"}}));
     let root = folder.add("one", 1);
     let program = folder.0.join("loial");
     let start = |text: &str| {
@@ -122,7 +126,7 @@ fn a_server_ends_by_itself() {
         std::fs::rename(&new, &program).unwrap();
         let mut command = Command::new(&program);
         command.args(["check", "P/F0.lean"]).current_dir(&root).env("TMPDIR", &folder.0);
-        command.env("LOIAL_SETTINGS", folder.0.join("settings.json")).env_remove("LOIAL_SERVER");
+        command.env("LOIAL_SETTINGS", folder.0.join("settings.toml")).env_remove("LOIAL_SERVER");
         assert!(command.output().unwrap().status.success(), "{text}");
         assert_eq!(servers(program.to_str().unwrap()).len(), 1, "{text}");
     };
@@ -136,4 +140,35 @@ fn a_server_ends_by_itself() {
     let since = Instant::now();
     wait_for("it is still there after its idle time", 90, || servers(program.to_str().unwrap()).is_empty());
     assert!(since.elapsed() > Duration::from_secs(55), "{:?}", since.elapsed());
+}
+
+/// Neither a command nor the server guesses what was meant.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_mistake_in_the_settings_is_told_by_the_next_command() {
+    let folder = new("wrong", json!({}));
+    let root = folder.add("one", 1);
+    let check = || {
+        let output = folder.loial(&root, &["check", "P/F0.lean"]).stderr(Stdio::piped()).output().unwrap();
+        (output.status.code(), String::from_utf8(output.stderr).unwrap())
+    };
+    assert_eq!(check().0, Some(0));
+    let first = servers(PROGRAM);
+    assert_eq!(first.len(), 1);
+    for wrong in [json!({"limits": {"core": 2}}), json!({"limits": {"memory": 12}}), json!({"limit": {"cores": 2}})] {
+        set(&folder, &wrong);
+        // The server looks at the file each second.
+        std::thread::sleep(Duration::from_secs(2));
+        let (code, output) = check();
+        assert!(code == Some(2) && output.contains("settings.toml, line "), "{output}");
+        assert!(output.contains("goes on with the earlier settings"), "{output}");
+        assert_eq!(servers(PROGRAM), first);
+    }
+    set(&folder, &json!({"limits": {"cores": 2}}));
+    let (code, output) = check();
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(servers(PROGRAM), first);
+    let output = folder.loial(&root, &["settings"]).stdout(Stdio::piped()).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.lines().any(|line| line.starts_with("cores = 2 ") && line.contains("(from the file)")), "{text}");
 }

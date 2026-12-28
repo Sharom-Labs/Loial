@@ -37,7 +37,7 @@ pub enum StoreMode {
     /// Take finished files from there, and put new ones there.
     On,
     /// Only put new ones there: everything that this build needs is checked here.
-    Write,
+    WriteOnly,
     Off,
 }
 
@@ -45,16 +45,16 @@ impl StoreMode {
     pub fn from_name(name: &str) -> Result<StoreMode, String> {
         match name {
             "on" => Ok(StoreMode::On),
-            "write" => Ok(StoreMode::Write),
+            "write_only" => Ok(StoreMode::WriteOnly),
             "off" => Ok(StoreMode::Off),
-            _ => Err(format!("the store can be \"on\", \"write\", or \"off\", not {name:?}")),
+            _ => Err(format!("the store can be \"on\", \"write_only\", or \"off\", not {name:?}")),
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             StoreMode::On => "on",
-            StoreMode::Write => "write",
+            StoreMode::WriteOnly => "write_only",
             StoreMode::Off => "off",
         }
     }

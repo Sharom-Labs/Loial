@@ -266,7 +266,7 @@ What this rests on, and what we do about it:
   `sorry`, a compiled file from Lake isn't used for `loial check`.
 
 Two results don't follow from the key, and are looked up in each answer: whether anything among all imports rests on `sorry`,
-and whether it declares an axiom that `"axioms"` in `loial.json` doesn't allow. A new axiom changes the key, but Lake accepts
+and whether it declares an axiom that `allowed_axioms` in `loial.toml` doesn't allow. A new axiom changes the key, but Lake accepts
 it. `sorry` is never allowed, also not in an `example`. For compiled files, a worker reads this from the private part, and the
 driver remembers it by the hash of that part.
 
@@ -704,7 +704,7 @@ every thread waiting. There were two ways to get there:
   how many places are free.
 
 There are two more nets in case we are wrong again. A thread that was held back for 20 s goes on, and lets all the others go
-on, too. And if a worker uses no processor time for two minutes during a build (`still_seconds`), it is ended, Loial says so,
+on, too. And if a worker uses no processor time for two minutes during a build (`end_stuck_worker_after`), it is ended, Loial says so,
 and `lean` checks its files.
 
 With the limit, the same build had at most 4.2 cores over 5 seconds. About 3.9 cores were busy whenever there was
@@ -765,7 +765,7 @@ looks there before it checks one. `loial check` doesn't use the store yet.
 
 **The key** is Lake's own: the text, everything that the imports show, the options, the name, and the version of Lean. It
 doesn't contain the folder. An entry also depends on what Lake leaves out: weak options and arguments, the arguments in
-`loial.json`, what is recorded, the system, the version of the worker, and the version of Loial's compiled files (`FORMAT`).
+`loial.toml`, what is recorded, the system, the version of the worker, and the version of Loial's compiled files (`FORMAT`).
 A worker that the settings name counts by its path, size, and time. The description in an entry has Lake's whole list of
 inputs, and all of it has to be the same, not only the hash of it.
 
@@ -812,7 +812,7 @@ What was decided so far, after reading the changes of the worker:
   own artifact cache has the same limit.
 
 **What takes nothing from the store**: `--fresh`, files that are built without replays because of the name of a helper, and
-builds with `"store": "write"` or in a folder listed in `"store_only_write"`. That is for landings. Everything is checked
+builds with `mode = "write_only"` or in a folder listed in `write_only_worktrees`. That is for landings. Everything is checked
 there, and the others get it. The first entry for a key stays, since a second one would be the result of the same check.
 
 **Two worktrees have to make the same.** The key of a file contains what its imports show. If a replay leaves something out
@@ -943,9 +943,24 @@ In 12 pairs of runs that alternated between both versions, on a machine that was
 file with 135 lines took 12.9 s before and 7.0 s after this change and the list of records above (medians). Both used the
 same processor time, 7.8 and 7.7 s. `.lake/build/loial/checks.jsonl` has the parts of every check.
 
+## Settings
+
+A machine has `settings.toml`, and a project can have `loial.toml`. They were JSON files at first. TOML has comments, and its tables say
+what a name belongs to. A unit is a part of the value, so that no name has to end in `_megabytes`, and nobody has to know which one counts.
+
+- **Nothing is ignored.** An unknown table or name is an error with the file, the line, and the nearest name, and so are a wrong type and
+  a missing or unknown unit. The JSON files were read name by name, so a wrong name had no effect, and nobody heard of it.
+- **One table in the code** (`machine_settings.rs`) has each name with its kind, its default, and its meaning. Reading, messages, and
+  `loial settings` all use it, and a test compares it with the example in the README. Another one reads back what is printed.
+- **One limit on memory**, `memory`, with and without a server. Before, there were two names of which only one counted.
+- The old JSON files aren't read, but if there is one and no new file, the error has its content in the new form.
+- Two settings are gone. `busy_workers` limited how many projects checked at once, and `run_with` named a command that starts the worker,
+  for machines that limit how much runs. The server's limit on cores does both, and nothing used them.
+- `max_per_worker` isn't called `max_count`, because there can be more than one worker, and each has as many.
+
 ## One process for all worktrees
 
-With `"server": "on"` in the settings of the machine, or `LOIAL_SERVER=on`, one process answers for all worktrees of a user. It is off
+With `enabled = true` in the table `[server]` of the settings of the machine, or `LOIAL_SERVER=on`, one process answers for all worktrees of a user. It is off
 by default, and `LOIAL_SERVER=off` leads back to one process for each folder. Two things are the reason: what the worktrees have in
 common is in memory once, and there is one limit on cores for everything.
 
@@ -978,7 +993,7 @@ file, the working directory, an initializer, and a removed file. They take turns
 clean build by Lake. With the separation taken out, 10 of
 the first 14 tests fail. Two more leave a check in the middle, and fail without the wait.
 
-**`loial check --fresh` has a process of its own**, which no other worktree uses. It ends after `rest_seconds`. `loial build` without
+**`loial check --fresh` has a process of its own**, which no other worktree uses. It ends after `keep_for`. `loial build` without
 files runs by itself, as before, and `loial build FILE` runs in the server with a worker for each worktree.
 
 Measured with two real versions of our library, in which 1,033 of 12,107 compiled files differ. Each edit was checked in both ways,
@@ -999,7 +1014,7 @@ are longer: 1.85 s for the first edit after a change of worktree and 1.31 GB wit
 files but still only four states, it had been 2.49 s against 1.89 s. At first, each change of worktree cost 0.3 s
 more: the worker computed the same facts about thousands of modules of packages again. Now it knows these by content.
 
-**One limit on cores.** `"cores"` in the settings of the machine is the number for everything that Loial runs for the user: checks and
+**One limit on cores.** `cores` in the table `[limits]` of the settings of the machine is the number for everything that Loial runs for the user: checks and
 builds of all worktrees. By default, it is one less than the machine has. `-j` is still the limit of one command.
 
 - One server keeps the account, whichever version it has. Each check and each build connects to it, and says how many cores it
@@ -1056,15 +1071,15 @@ about as many as in the table or fewer. But single moments above the limit were 
 Considered instead: files with locks, as for the memory of builds. They would need no server, but everybody would have to count
 everybody's threads, and nobody could make sure that one has stopped before another one starts.
 
-**One limit on memory.** `"memory_megabytes"` in the settings of the machine is the number for builds, workers for checks, idle workers, and
-the server together. By default, it is that of `all_builds_megabytes`, which is half of the machine's memory. Speed comes first: what
+**One limit on memory.** `memory` in the table `[limits]` of the settings of the machine is the number for builds, workers for checks, idle workers, and
+the server together. By default, it is half of the machine's memory. Speed comes first: what
 saves time is kept as long as there is room. With a low limit, everything still finishes, only later.
 
 - The server takes part in the account that builds keep in locked files (see "One limit for all builds" below), with its own memory and
   that of its workers. A build that could check another file if it had more memory says so there. Each second, the server compares.
 - If it is too much, the server gives back, one step at a time, until it fits: the states and open files of idle workers, and then
   the idle workers. A build, also a paused one, drops the states that no running file needs. Then it checks fewer files at once.
-- **How many files a worker for checks keeps open** follows from what is left, at 250 MB for each file, between 1 and 16. It keeps as
+- **How many files a worker for checks keeps open** follows from what is left, at 250 MB for each file, between 1 and `max_per_worker` (16 by default). It keeps as
   many states. One worker has at most a third of the limit, so that the other one and builds have room.
 - **Nothing is refused or waits** because of an estimate. One file always runs, whatever it needs. If it needs more than the limit, the
   output says so. So the limit isn't a guarantee: it is exceeded by what single files need.
@@ -1076,7 +1091,7 @@ It costs time when something that was given back is needed again: 2 to 3 s for t
 `crates/loial/tests/memory.rs` runs builds and checks with a limit of 50 MB, less than any worker needs, and with each of the two levels, which a
 variable stands in for. Real pressure wasn't tested. It isn't measured yet how much slower builds of a large library are with a low limit.
 
-**The server stays for four hours** without any request (`idle_minutes`). After six open files in two worktrees of our library and a
+**The server stays for four hours** without any request (`stop_after_idle`). After six open files in two worktrees of our library and a
 rest, the server had 0.11 GB and its worker 0.69 GB. So the worker is what costs, and it ends after 30 minutes. In 33 hours of checks in
 seven worktrees, there were 5 pauses of more than 10 minutes, and 2 of more than 30. The server also ends when its program is replaced, which
 it looks for each second, and with `loial stop --all`.
@@ -1098,12 +1113,12 @@ lakefile, the manifest, the options, the number of cores, or a compiled file of 
 replaced for a file that it refuses, for example because a module with an initializer has another version now, and after a
 request that nobody waits for anymore.
 
-**Memory.** While nothing runs, the two workers of a folder together have no more than `megabytes` (2,000 by default), not
+**Memory.** While nothing runs, the two workers of a folder together have no more than `memory_per_worktree` (2 GB by default), not
 counting mapped files. Otherwise, one of them is ended.
 Three processes for three folders with the same packages, each after two small builds, had 0.50, 0.58, and 0.57 GB of
 their own, and shared 1.4 GB of mapped files.
 
-**Workers without work rest.** After three minutes without a request (`rest_seconds`), a worker forgets what only saves time: the
+**Workers without work rest.** After three minutes without a request (`keep_for`), a worker forgets what only saves time: the
 states of the last files, their commands, and the checkpoints of extensions. It stays, with Mathlib, so the next check doesn't start
 a new process. In 21 minutes with several lanes at work, idle workers had 2.9 GB of the 4.8 GB of private memory on
 average. Of a worker's memory, 0.44 GB are the same always: 0.2 GB of page tables for about 27,000 mapped files, and Mathlib's
@@ -1134,8 +1149,8 @@ Measured with eight small files of our library, one after the other, with one th
 | worker for checks | 1.06 to 1.11 GB | 0.49 to 0.50 GB | 0.3 s | 2.4 to 3.1 s |
 | worker for builds | 0.72 to 0.74 GB | 0.49 to 0.51 GB | 0.4 s | 2.2 s |
 
-**One limit for all builds.** Each build may have `build_megabytes` (6,000 by default), and all builds of a user together
-`all_builds_megabytes` (half of the machine's memory by default). Each build has a file that it keeps locked, with what it uses.
+**One limit for all builds.** Each build may have `memory_per_build` (6 GB by default), and all builds of a user together
+`memory` (half of the machine's memory by default). Each build has a file that it keeps locked, with what it uses.
 It may have an equal part of the whole, or more if the others leave more. So a large build gets smaller when others begin, and
 grows again when they end. The system unlocks the file when a process ends, however that happens. So a killed build has no
 part anymore, and nobody has to find out whether a claim is still good.
@@ -1144,7 +1159,7 @@ A small part never means that a build waits or refuses anything. It checks fewer
 checked. A worker with too much memory rests when it has no file, and is replaced only if that doesn't help and it has
 more than 1.2 GB. So with too many builds, the limit is exceeded: each has one worker, and that needs what it needs. A file
 that is being checked isn't stopped either, however much it takes. The limit doesn't count `loial check` and idle workers, which
-have `megabytes`.
+have `memory_per_worktree`.
 
 Measured with two builds side by side, each with one thread and the same 60 changed files of our library, one run for each limit
 on a busy laptop. The second run had less competition, so the times don't show that a limit makes a build faster:

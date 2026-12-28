@@ -4,9 +4,10 @@
 
 mod common;
 
-use common::{worker_folder, worker_path};
+use common::settings::usual_settings;
+use common::worker_folder;
 use loial::recordings::{FINGERPRINTS, RecordingFile};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -122,12 +123,7 @@ impl Project {
         let head = "name = \"small\"\nversion = \"0.2.0\"\ndefaultTargets = [\"Small\"]\n";
         project.write("lakefile.toml", &format!("{head}{options}{library}"));
         project.write(".gitignore", ".lake\n");
-        let settings = format!(
-            "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
-            worker_path(),
-            std::env::temp_dir().join("loial-test-builds")
-        );
-        std::fs::write(project.settings(), settings).unwrap();
+        std::fs::write(project.settings(), usual_settings(&json!({}))).unwrap();
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Old", OLD)] {
             project.write_module(file, text);
         }
@@ -135,7 +131,7 @@ impl Project {
     }
 
     fn settings(&self) -> PathBuf {
-        self.folder.with_extension("settings.json")
+        self.folder.with_extension("settings.toml")
     }
 
     fn write(&self, name: &str, text: &str) {
@@ -1139,7 +1135,7 @@ fn what_isnt_proved_is_reported_each_time() {
         }
         assert!(project.lake_agrees());
     }
-    project.write("loial.json", "{\"axioms\": [\"Small.wi*\", \"wish\"]}");
+    project.write("loial.toml", "allowed_axioms = [\"Small.wi*\", \"wish\"]");
     assert_eq!(project.loial(&[]).0, 0);
 }
 
@@ -1207,15 +1203,7 @@ fn a_worker_that_stands_still_is_replaced() {
         "Small/Sleeps.lean",
         "module\n\nmeta import Lean.Elab.Command\n\nrun_cmd (IO.sleep 12000 : IO Unit)\ntheorem last : 1 + 1 = 2 := by decide\n",
     );
-    std::fs::write(
-        project.settings(),
-        format!(
-            "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}, \"still_seconds\": 4}}",
-            worker_path(),
-            std::env::temp_dir().join("loial-test-builds")
-        ),
-    )
-    .unwrap();
+    std::fs::write(project.settings(), usual_settings(&json!({"builds": {"end_stuck_worker_after": "4s"}}))).unwrap();
     let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json"]);
     let text = String::from_utf8_lossy(&output.stdout);
     let answer: Value = serde_json::from_str(&text).unwrap_or_default();

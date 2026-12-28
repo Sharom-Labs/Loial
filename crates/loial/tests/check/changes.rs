@@ -1,7 +1,9 @@
 //! Changes in files, options, and imports that an answer has to notice, although the text of the checked file is the
 //! same. Lake builds the same texts in another folder, and has to come to the same result.
 
-use crate::{read, worker_path};
+use crate::common::settings::usual_settings;
+use crate::read;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,16 +32,8 @@ impl Twins {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
-        let twins = Twins { folders: ["loial", "lake"].map(|name| folder.join(name)), settings: folder.join("s.json") };
-        std::fs::write(
-            &twins.settings,
-            format!(
-                "{{\"worker\": {:?}, \"store\": \"off\", \"share_folder\": {:?}}}",
-                worker_path(),
-                std::env::temp_dir().join("loial-test-builds")
-            ),
-        )
-        .unwrap();
+        let twins = Twins { folders: ["loial", "lake"].map(|name| folder.join(name)), settings: folder.join("s.toml") };
+        std::fs::write(&twins.settings, usual_settings(&json!({}))).unwrap();
         let toolchain =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/lean-toolchain"));
         twins.edit(&[("lakefile.toml", LIBRARY), ("lean-toolchain", &toolchain.unwrap())]);
@@ -205,7 +199,7 @@ fn axioms_and_sorry_are_found_in_every_answer() {
     // Lake has built the axiom now, which makes it no better.
     twins.build("P");
     twins.expect("C", &[], 1, Accepts);
-    twins.edit(&[("loial.json", "{\"axioms\": [\"wish\"]}")]);
+    twins.edit(&[("loial.toml", "allowed_axioms = [\"wish\"]")]);
     twins.expect("C", &[], 0, Agrees);
     // C doesn't use what isn't proved.
     let other = [("C", "import P.A\ntheorem d : 2 = 2 := rfl\n")];

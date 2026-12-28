@@ -4,6 +4,7 @@ use loial::experiment::{Configuration, Experiment, Method, Recorded};
 use loial::facts::write_facts;
 use loial::jobs::take_argument;
 use loial::limits::describe_limits;
+use loial::machine_settings::MachineSettings;
 use loial::recordings::RecordingFile;
 use loial::report::report;
 use loial::resident::{self, Question};
@@ -34,6 +35,7 @@ usage:
       --json                                   for programs
                                                Exit code: 0 checked, 1 rejected by Lean, 2 not checked
   loial stop [FOLDER | --all]                  end the resident process of a project, or the one for all projects
+  loial settings                               print the settings of the machine that count, as a file with comments
   loial limits CONFIGURATION COSTS CORES MEGABYTES
                                                show how long a build takes at least, and what limits it
   loial experiment CONFIGURATION RUN standard | loial
@@ -47,7 +49,7 @@ usage:
   loial show FILE                              print a file of recordings
 options:
   -j N, --jobs N                               use at most N cores in total. Otherwise the variable LOIAL_JOBS counts,
-                                               then \"jobs\" in the configuration, and then the machine's cores
+                                               then `jobs` in the project's loial.toml, and then the machine's cores
   -V, --version                                show the version of Loial, and the commit that it was built from";
 
 fn main() -> ExitCode {
@@ -130,6 +132,10 @@ fn run(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     match arguments {
         ["check", arguments @ ..] => Ok(resident::check(&question(arguments, jobs)?)),
         ["build", arguments @ ..] => build_command(arguments, jobs),
+        ["settings"] => {
+            print!("{}", MachineSettings::read()?);
+            Ok(0)
+        }
         ["stop"] => run(&["stop", "."], jobs),
         ["stop", "--all"] => resident::stop_servers().map(|()| 0),
         ["stop", folder] => {

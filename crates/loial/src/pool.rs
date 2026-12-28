@@ -82,7 +82,8 @@ impl Running {
     /// Lets it keep as many files open as there is memory for. Has to be called while it does nothing.
     pub fn fit_memory(&mut self, settings: &Settings) -> Result<(), String> {
         let used = self.worker.usage().private_bytes;
-        let files = open_files(self.open.len(), used, limit_for_worker(settings, used), pressure());
+        let files =
+            open_files(self.open.len(), used, limit_for_worker(settings, used), pressure(), settings.most_ready_files);
         if files != self.most_open {
             self.most_open = files;
             self.forget_oldest();

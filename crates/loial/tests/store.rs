@@ -74,9 +74,10 @@ fn some_builds_take_nothing() {
     let count = worktrees.entries().len();
     let fresh = worktrees.add("fresh", json!({}));
     assert_eq!(fresh.build(&["--fresh"]), (0, 4, 0));
-    let writes = worktrees.add("writes", json!({"store": "write"}));
+    let writes = worktrees.add("writes", json!({"store": {"mode": "write_only"}}));
     assert_eq!(writes.build(&[]), (0, 4, 0));
-    let landing = worktrees.add("landing", json!({"store_only_write": [worktrees.folder.join("landing")]}));
+    let landing =
+        worktrees.add("landing", json!({"store": {"write_only_worktrees": [worktrees.folder.join("landing")]}}));
     let mut command = landing.build_command(&[]);
     assert_eq!(read(&command.env("LOIAL_STORE", "on").output().unwrap()).0, (0, 4, 0));
     assert_eq!(worktrees.entries().len(), count);
@@ -170,9 +171,9 @@ fn other_circumstances_have_other_entries() {
     assert_eq!(worktrees.add("first", json!({})).build(&[]), (0, 4, 0));
     let copy = worktrees.folder.join("another-worker");
     std::fs::copy(worker_path(), &copy).unwrap();
-    assert_eq!(worktrees.add("worker", json!({"worker": copy})).build(&[]), (0, 4, 0));
+    assert_eq!(worktrees.add("worker", json!({"worker": {"program": copy}})).build(&[]), (0, 4, 0));
     let project = worktrees.add("arguments", json!({}));
-    project.write("loial.json", "{\"arguments\": [\"-DmaxHeartbeats=100000\"]}");
+    project.write("loial.toml", "lean_arguments = [\"-DmaxHeartbeats=100000\"]");
     assert_eq!(project.build(&[]), (0, 4, 0));
     let project = worktrees.add("weak", json!({}));
     let lakefile = std::fs::read_to_string(project.folder.join("lakefile.toml")).unwrap();
@@ -205,12 +206,12 @@ fn entries_of_named_earlier_workers_count() {
     let version = |path: &Path| Settings { worker: Some(path.into()), ..settings.clone() }.worker_version();
     // How many files were built, how many came from the store, and which versions have checked them, by the notes and the log.
     let build_with = |name: &str, worker: &Path, earlier_workers: EarlierWorkers| {
-        let worktree = worktrees.add(name, json!({"worker": worker}));
+        let worktree = worktrees.add(name, json!({"worker": {"program": worker}}));
         let settings = Settings {
             worker: Some(worker.into()),
             store: StoreMode::On,
             store_folder: Some(worktrees.store()),
-            share_folder: Some(worktrees.shares()),
+            account_folder: Some(worktrees.shares()),
             earlier_workers,
             ..settings.clone()
         };
@@ -294,7 +295,7 @@ fn what_isnt_proved_is_refused_in_each_worktree() {
     let (first, second, third) = (add("first"), add("second"), add("third"));
     assert_eq!(first.build(&["Small/Leaf.lean"]), (1, 1, 0));
     assert_eq!(second.build(&["Small/Leaf.lean"]), (1, 0, 1));
-    first.write("loial.json", "{\"axioms\": [\"trusted\"]}");
+    first.write("loial.toml", "allowed_axioms = [\"trusted\"]");
     assert_eq!(first.build(&["Small/Old.lean"]), (0, 1, 0));
     assert_eq!(third.build(&["Small/Old.lean"]), (1, 0, 1));
     // A file with an error is in no store.
@@ -394,7 +395,7 @@ fn several_builds_can_use_the_store_at_once() {
 #[ignore = "needs Lean and a built worker"]
 fn the_store_keeps_its_limit() {
     let worktrees = Worktrees::new("limit");
-    assert_eq!(worktrees.add("first", json!({"store_megabytes": 0})).build(&[]), (0, 4, 0));
+    assert_eq!(worktrees.add("first", json!({"store": {"max_size": "0GB"}})).build(&[]), (0, 4, 0));
     assert!(worktrees.entries().is_empty());
     worktrees.assert_tidy();
     assert_eq!(worktrees.add("second", json!({})).build(&[]), (0, 4, 0));

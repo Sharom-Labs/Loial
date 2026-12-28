@@ -5,7 +5,7 @@
 mod common;
 
 use common::server::{Folder, pgrep, servers};
-use common::worker_path;
+use common::settings::settings;
 use loial::usage::{busy_threads, usage_of};
 use serde_json::json;
 use std::collections::HashMap;
@@ -42,6 +42,11 @@ struct Seen {
     outputs: Vec<String>,
     /// Until then, more than one command ran.
     end: Duration,
+}
+
+fn set_cores(folder: &Folder, cores: serde_json::Value) {
+    let more = json!({"server": {"enabled": true}, "limits": {"cores": cores}});
+    std::fs::write(folder.0.join("settings.toml"), settings(&folder.0.join("builds"), &more)).unwrap();
 }
 
 /// Longer than any single place where a thread can't stop yet.
@@ -165,11 +170,7 @@ fn watch_and(
     mut event: impl FnMut(&Folder, Duration, &[(String, Child)]),
 ) -> Seen {
     let folder = Folder::new(name);
-    let settings = json!({
-        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on",
-        "cores": cores,
-    });
-    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    set_cores(&folder, json!(cores));
     let checked = folder.add("checked", 1);
     let mut commands: Vec<(String, Child)> = Vec::new();
     for number in 0..builds {
@@ -291,25 +292,27 @@ fn four_builds_take_turns_on_two_cores() {
     assert!(seen.outputs.iter().all(|output| output.contains("paused: other commands")), "{:?}", seen.outputs);
 }
 
-/// A new limit in the settings counts for builds that run already.
+/// A new limit in the settings counts for builds that run already. With a mistake there, the earlier one does, and they say so.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_lower_limit_counts_at_once() {
-    let change = Duration::from_secs(15);
-    let mut is_changed = false;
+    let (mistake, change) = (Duration::from_secs(10), Duration::from_secs(15));
+    let (mut is_wrong, mut is_changed) = (false, false);
     let add = |folder: &Folder, name: &str| folder.add(name, 14);
     let seen = watch_and("lower", 2, 4, false, add, |folder, now, _| {
         if now > change && !std::mem::replace(&mut is_changed, true) {
-            let path = folder.0.join("settings.json");
-            let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            settings["cores"] = 2.into();
-            std::fs::write(&path, settings.to_string()).unwrap();
+            set_cores(folder, json!(2));
+        } else if now > mistake && !std::mem::replace(&mut is_wrong, true) {
+            set_cores(folder, json!("two"));
         }
     });
     let processors = seen.processors();
     let (before, after) = (&processors[3..10], &processors[18..]);
     assert!(before.iter().sum::<f64>() / before.len() as f64 > 2.5, "{processors:.1?}");
     assert!(!after.is_empty() && most(after) <= 2.3, "{processors:.1?}");
+    let has_told =
+        |output: &String| output.contains("settings.toml, line ") && output.contains("keeps the earlier settings");
+    assert!(seen.outputs.iter().all(has_told), "{:?}", seen.outputs);
 }
 
 /// The command of a build is stopped for a while, so it doesn't hear of its shares, and then goes on.
@@ -353,10 +356,7 @@ fn a_lean_process_ends_its_file_before_a_pause() {
 #[ignore = "needs Lean and a built worker"]
 fn a_build_outlives_the_server() {
     let folder = Folder::new("alone");
-    let settings = json!({
-        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 2,
-    });
-    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    set_cores(&folder, json!(2));
     let root = folder.add("one", 3);
     let server = || servers(env!("CARGO_BIN_EXE_loial"));
     let mut build = folder.loial(&root, &["build", "-j", "2"]).spawn().unwrap();
@@ -383,10 +383,7 @@ fn a_build_outlives_the_server() {
 #[ignore = "needs Lean and a built worker"]
 fn a_new_version_replaces_the_server() {
     let folder = Folder::new("newer");
-    let settings = json!({
-        "worker": worker_path(), "store": "off", "share_folder": folder.0.join("builds"), "server": "on", "cores": 2,
-    });
-    std::fs::write(folder.0.join("settings.json"), settings.to_string()).unwrap();
+    set_cores(&folder, json!(2));
     let root = folder.add("one", 1);
     let other = folder.0.join("loial");
     std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
@@ -396,7 +393,7 @@ fn a_new_version_replaces_the_server() {
     assert_eq!((servers(old), servers(new)), (1, 0));
     let mut command = Command::new(&other);
     command.args(["check", "P/F0.lean"]).current_dir(&root).env("TMPDIR", &folder.0);
-    command.env("LOIAL_SETTINGS", folder.0.join("settings.json")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
+    command.env("LOIAL_SETTINGS", folder.0.join("settings.toml")).env_remove("LOIAL_JOBS").env_remove("LOIAL_SERVER");
     assert!(command.output().unwrap().status.success());
     let start = Instant::now();
     while servers(old) > 0 {

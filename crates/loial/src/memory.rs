@@ -104,21 +104,22 @@ pub fn set_spare(total: u64, used: u64) {
 /// How much one worker for checks may have, given what it has now.
 pub fn limit_for_worker(settings: &Settings, used: u64) -> u64 {
     if !settings.has_server {
-        return settings.megabytes * 1_000_000;
+        return settings.memory_per_worktree;
     }
     let spare = SPARE.load(Ordering::Relaxed);
     // The rest is for the other one and for builds.
-    (used as i64).saturating_add(spare).clamp(0, (settings.memory_megabytes << 20) as i64 / 3) as u64
+    (used as i64).saturating_add(spare).clamp(0, settings.memory as i64 / 3) as u64
 }
 
 /// The file that was checked last stays open, because it is probably the one that is edited.
 const FEWEST_OPEN_FILES: usize = 1;
-const MOST_OPEN_FILES: usize = 16;
+pub const MOST_OPEN_FILES: usize = 16;
 /// Measured: 130 to 240 MB for each file.
 const OPEN_FILE_BYTES: u64 = 250 << 20;
 
 /// How many files a worker may keep open for the next edit, given how many it has, what it uses, and what it may use.
-pub fn open_files(open: usize, used: u64, limit: u64, pressure: Pressure) -> usize {
+/// Never more than `most`, and never none.
+pub fn open_files(open: usize, used: u64, limit: u64, pressure: Pressure, most: usize) -> usize {
     if pressure == Pressure::High {
         return FEWEST_OPEN_FILES;
     }
@@ -129,7 +130,7 @@ pub fn open_files(open: usize, used: u64, limit: u64, pressure: Pressure) -> usi
     } else {
         open + ((limit - used) / OPEN_FILE_BYTES) as usize
     };
-    files.clamp(FEWEST_OPEN_FILES, MOST_OPEN_FILES)
+    files.min(most).max(FEWEST_OPEN_FILES)
 }
 
 #[cfg(test)]
@@ -148,6 +149,7 @@ mod tests {
 
     #[test]
     fn open_files_follow_the_memory() {
+        let open_files = |open, used, limit, pressure| super::open_files(open, used, limit, pressure, MOST_OPEN_FILES);
         let gigabytes = |number: u64| number << 30;
         assert_eq!(open_files(0, 0, gigabytes(2), Pressure::None), 8);
         assert_eq!(open_files(4, gigabytes(1), gigabytes(2), Pressure::None), 8);
@@ -157,5 +159,9 @@ mod tests {
         assert_eq!(open_files(4, gigabytes(1), gigabytes(20), Pressure::High), 1);
         assert_eq!(open_files(6, gigabytes(2), gigabytes(2) - 1, Pressure::None), 5);
         assert_eq!(open_files(6, gigabytes(2), 0, Pressure::None), 1);
+        // The settings can only allow fewer, or more if there is memory for them.
+        assert_eq!(super::open_files(6, gigabytes(1), gigabytes(20), Pressure::None, 3), 3);
+        assert_eq!(super::open_files(6, gigabytes(1), gigabytes(20), Pressure::None, 50), 50);
+        assert_eq!(super::open_files(6, gigabytes(2), gigabytes(2), Pressure::None, 50), 6);
     }
 }
