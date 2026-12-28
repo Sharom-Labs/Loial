@@ -29,6 +29,7 @@ pub fn summary_to_json(summary: &Summary) -> String {
         "built": summary.built,
         "fromStore": summary.from_store,
         "replayed": summary.replayed,
+        "replayedBefore": summary.replayed_before,
         "incompleteUses": summary.incomplete_uses,
         "recordingsProblem": summary.recordings_problem,
         "unfinished": unfinished.collect::<Vec<_>>(),
@@ -87,9 +88,15 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
         _ => format!("{failed} failed"),
     };
     let warnings = if summary.warnings == 0 { String::new() } else { format!(", {} warnings", summary.warnings) };
-    let replayed = match summary.replayed {
-        0 => String::new(),
-        count => format!("; {count} proofs replayed, checked by the kernel (--fresh runs their texts)"),
+    let replayed = match (summary.replayed, summary.replayed_before) {
+        (0, 0) => String::new(),
+        (count, 0) => format!("; {count} proofs replayed, checked by the kernel (--fresh runs their texts)"),
+        (0, count) => {
+            format!("; {count} proofs replayed by earlier builds, checked by the kernel (--fresh runs their texts)")
+        }
+        (now, before) => format!(
+            "; {now} proofs replayed, and {before} by earlier builds, checked by the kernel (--fresh runs their texts)"
+        ),
     };
     let shared =
         if summary.from_store == 0 { String::new() } else { format!(", {} from the store", summary.from_store) };

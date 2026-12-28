@@ -29,6 +29,9 @@ pub struct Note {
     pub has_incomplete_uses: bool,
     /// `lean_arguments` of the project at that time. Lake doesn't know them, so its record doesn't depend on them.
     pub arguments: Vec<String>,
+    /// Whether Lean has rejected the text when nothing was replayed. Then no build and no check may replay anything for these
+    /// inputs, because that could hide it.
+    pub fails: bool,
     /// Other files that were read, with the hashes of their content.
     pub files_read: Vec<(PathBuf, u64)>,
 }
@@ -46,7 +49,8 @@ fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
                 note.made_by,
                 note.has_incomplete_uses,
                 note.checked_by,
-                note.arguments
+                note.arguments,
+                note.fails
             ]),
         )
     });
@@ -66,6 +70,7 @@ fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
             has_incomplete_uses: note[5].as_bool().unwrap_or(note[2].as_u64()? > 0),
             checked_by: note[6].as_str().unwrap_or_default().into(),
             arguments: note[7].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
+            fails: note[8] == true,
             files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
         })
     };
@@ -122,16 +127,23 @@ pub struct Faulty {
     wrong: HashMap<String, u64>,
     /// If the project has `lean_arguments`, the files that were built with them. Lake hasn't used them, so no others count.
     right: Option<HashMap<String, u64>>,
+    /// Files whose texts Lean has rejected.
+    fails: HashMap<String, u64>,
 }
 
 impl Faulty {
     pub fn read(root: &Path, arguments: &[String]) -> Faulty {
-        let is_right = |note: &Note| note.made_by == FORMAT && note.arguments == arguments;
-        let notes = read_notes(root).into_iter();
+        let is_right = |note: &Note| note.made_by == FORMAT && note.arguments == arguments && !note.fails;
+        let notes = read_notes(root);
+        let is_failure = |note: &&Note| note.fails && note.arguments == arguments;
+        let fails =
+            notes.iter().filter(|(_, note)| is_failure(note)).map(|(module, note)| (module.clone(), note.inputs));
+        let fails = fails.collect();
+        let notes = notes.into_iter();
         let (right, wrong): (Vec<_>, Vec<_>) = notes.partition(|(_, note)| is_right(note));
         let inputs =
             |notes: Vec<(String, Note)>| notes.into_iter().map(|(module, note)| (module, note.inputs)).collect();
-        Faulty { wrong: inputs(wrong), right: (!arguments.is_empty()).then(|| inputs(right)) }
+        Faulty { wrong: inputs(wrong), right: (!arguments.is_empty()).then(|| inputs(right)), fails }
     }
 
     pub fn has(&self, module: &str, inputs: u64) -> bool {
@@ -139,9 +151,15 @@ impl Faulty {
             || self.right.as_ref().is_some_and(|right| right.get(module) != Some(&inputs))
     }
 
+    /// Whether the text was rejected with these inputs when nothing was replayed.
+    pub fn fails(&self, module: &str, inputs: u64) -> bool {
+        self.fails.get(module) == Some(&inputs)
+    }
+
     /// The module was built again, or replaced by one from the store.
     pub fn forget(&mut self, module: &str, inputs: u64) {
         self.wrong.remove(module);
+        self.fails.remove(module);
         if let Some(right) = &mut self.right {
             right.insert(module.into(), inputs);
         }

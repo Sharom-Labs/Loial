@@ -36,6 +36,8 @@ pub struct Plan {
     pub faulty: Faulty,
     /// `lean_arguments` of the project.
     arguments: Vec<String>,
+    /// For each module, whether a file of the project that it imports can have a macro with `include_str`.
+    sees_includes: Vec<bool>,
 }
 
 /// Applies `work` to all items on several threads, and returns the results in order.
@@ -187,10 +189,12 @@ impl Plan {
             numbers: HashMap::new(),
             faulty,
             arguments,
+            sees_includes: Vec::new(),
         };
         for target in targets {
             plan.add(target, &mut found)?;
         }
+        plan.find_includes();
         Ok(plan)
     }
 
@@ -212,6 +216,7 @@ impl Plan {
                 return None;
             }
             Arc::make_mut(&mut plan).modules[number].source = source;
+            Arc::make_mut(&mut plan).find_includes();
         }
         Some(plan)
     }
@@ -330,10 +335,23 @@ impl Plan {
         record.outputs.parts.iter().zip(PARTS).map(locate).collect()
     }
 
+    /// This doesn't look at packages: files of Mathlib need such macros, and then no record of Lake would count.
+    fn find_includes(&mut self) {
+        let mut sees = vec![false; self.modules.len()];
+        for (number, module) in self.modules.iter().enumerate() {
+            let has_one = |&import: &usize| {
+                sees[import] || self.is_own(import) && self.modules[import].source.can_pass_on_includes
+            };
+            sees[number] = self.is_own(number) && module.imports.iter().flatten().any(has_one);
+        }
+        self.sees_includes = sees;
+    }
+
     /// Whether a compiled file says everything that its text says.
     pub fn is_open(&self, module: usize) -> bool {
         let library = self.library(module);
         !self.modules[module].source.hides_something
+            && !self.sees_includes[module]
             && !library.options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
             && !library.all_arguments().iter().any(|argument| argument.contains("warn.sorry"))
     }

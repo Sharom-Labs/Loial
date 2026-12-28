@@ -146,3 +146,54 @@ fn another_version_of_lean() {
     project.set("PATH", path.unwrap());
     steps(&project, &|version| std::fs::write(folder.join("chosen"), version).unwrap());
 }
+
+/// Replays keep a file green whose text doesn't work anymore. Whoever has seen that must not lose sight of it.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_text_that_has_failed() {
+    let project = Project::new("failed", &format!("defaultTargets = [\"P\"]\n{}", globs("P")));
+    let base = |mark: &str| format!("def f (n : Nat) : Nat := n + 0\n{mark}theorem f_eq (n : Nat) : f n = n := rfl\n");
+    let start = |project: &Project| {
+        project.write("P/D.lean", &base("@[simp] "));
+        project.write("P/U.lean", "import P.D\ntheorem uses (n : Nat) : f n = n := by simp\n");
+        project.expect("build --fresh", 0, &["finished"]);
+        project.write("P/D.lean", &base(""));
+        project.expect("build", 0, &["1 proofs replayed, checked"]);
+        project.expect("build", 0, &["2 up to date; 1 proofs replayed by earlier builds"]);
+    };
+    for fresh in ["build --fresh", "check --fresh P/U.lean"] {
+        start(&project);
+        project.expect(fresh, 1, &["simp"]);
+        for _ in 0..2 {
+            project.expect("build", 1, &["P/U.lean:2:"]);
+            project.expect("check P/U.lean", 1, &["rejected"]);
+        }
+        assert_eq!(project.run("lake", &["build"]).0, 1);
+        // Another text is something new.
+        project.write("P/U.lean", "import P.D\ntheorem uses (n : Nat) : f n = n := by simp [f]\n");
+        project.expect("build", 0, &["finished"]);
+        project.expect("check P/U.lean", 0, &["checked"]);
+    }
+}
+
+/// Lake doesn't know that such a file has read another one.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_macro_that_includes_a_file() {
+    let project = Project::new("include", &format!("defaultTargets = [\"P\"]\n{}", globs("P")));
+    project.write("P/M.lean", "macro \"embed\" : term => `(include_str \"x.txt\")\n");
+    project.write("P/N.lean", "import P.M\n");
+    project.write("P/B.lean", "import P.N\ntheorem one : embed = \"one\" := by decide\n");
+    for by in ["lake", "loial"] {
+        project.write("P/x.txt", "one");
+        if by == "lake" {
+            assert_eq!(project.run("lake", &["build"]).0, 0);
+        } else {
+            project.expect("build", 0, &["finished"]);
+            project.expect("build", 0, &["3 up to date"]);
+        }
+        project.write("P/x.txt", "two");
+        project.expect("check P/B.lean", 1, &["rejected"]);
+        project.expect("build", 1, &["P/B.lean:2:"]);
+    }
+}

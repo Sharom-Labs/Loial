@@ -143,6 +143,10 @@ impl Store {
         }
     }
 
+    pub fn has_failed(&self) -> bool {
+        !self.works.load(Ordering::Relaxed)
+    }
+
     /// Where worktrees share what they have found out about axioms and `sorry` in compiled files.
     pub fn findings(&self) -> PathBuf {
         self.folder.join(format!("findings-{:016x}.json", hash_of_text(&self.version.key)))
@@ -208,7 +212,8 @@ impl Store {
         files: &dyn Fn(&str) -> PathBuf,
     ) -> std::io::Result<u64> {
         if free_bytes(new)? < FREE_BYTES {
-            return Err(std::io::Error::other("the volume is nearly full"));
+            let least = FREE_BYTES / 1_000_000_000;
+            return Err(std::io::Error::other(format!("less than {least} GB are free there")));
         }
         let mut bytes = 0;
         for (extension, _) in hashes_of(&entry.outputs) {
@@ -315,6 +320,7 @@ impl Store {
                 has_incomplete_uses: entry["hasIncompleteUses"].as_bool().ok_or("unreadable")?,
                 files_read: Vec::new(),
                 arguments: Vec::new(),
+                fails: false,
             },
             has_recordings: recordings.is_some(),
         })

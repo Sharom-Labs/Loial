@@ -50,6 +50,12 @@ These are the changes since the last published commit, ce88282:
 - **`lean_arguments` in `loial.toml` counted only for files that were built anyway.** Now a change of them makes all files of the project
   out of date, and files that Lake has built don't count if there are any, because Lake doesn't know these arguments. Files that a `lean`
   process checks get them, too.
+- **A failure under `--fresh` could disappear again.** If the text of a proof no longer works, `--fresh` rejects the file, but the next
+  `loial build` replayed the recorded proof and called the file finished. Now nothing is replayed for a file that Lean has rejected, until
+  the file or something that it depends on changes.
+- `loial build` also says how many proofs earlier builds have replayed in files that are up to date or come from the store.
+- An option for `sorry` in the lakefile's `moreLeanArgs`, and `include_str` through a macro of an imported file, are noticed, too.
+- If less than 10 GB are free, no files are added to the store. `loial build` says so now.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

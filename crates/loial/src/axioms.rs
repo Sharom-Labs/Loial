@@ -55,9 +55,6 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
     let is_open = |axiom: &String| axiom == "sorryAx";
     let open: Vec<&str> =
         findings.iter().filter(|(_, axioms)| axioms.iter().any(is_open)).map(|(name, _)| name.as_str()).collect();
-    if !open.is_empty() {
-        return Some(format!("`sorry` in {}", some_of(&open)));
-    }
     let is_allowed = |axiom: &String| {
         let fits = |pattern: &String| match pattern.strip_suffix('*') {
             Some(start) => axiom.starts_with(start),
@@ -67,14 +64,21 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
     };
     let mut others = Vec::new();
     for (name, axioms) in findings {
-        let axioms: Vec<&str> = axioms.iter().filter(|axiom| !is_allowed(axiom)).map(String::as_str).collect();
+        let axioms: Vec<&str> =
+            axioms.iter().filter(|axiom| !is_open(axiom) && !is_allowed(axiom)).map(String::as_str).collect();
         if !axioms.is_empty() {
             others.push(format!("{name} ({})", axioms.join(", ")));
         }
     }
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
-    (!others.is_empty())
-        .then(|| format!("additional axioms: {}. `allowed_axioms` in loial.toml allows some", some_of(&others)))
+    let mut reasons = Vec::new();
+    if !open.is_empty() {
+        reasons.push(format!("`sorry` in {}", some_of(&open)));
+    }
+    if !others.is_empty() {
+        reasons.push(format!("additional axioms: {}. `allowed_axioms` in loial.toml allows some", some_of(&others)));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 fn some_of(names: &[&str]) -> String {

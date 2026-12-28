@@ -934,6 +934,12 @@ have any name. So the answer itself names these files, and Loial keeps it only a
 **`lean_arguments`.** Lake's key for a file doesn't contain them, because Lake doesn't know them. So Loial's note about each file says
 with which ones it was built. A file with others isn't finished. If the project has any, a file without a note isn't either.
 
+**A text that Lean has rejected.** Before Loial rejects a file in which proofs were replayed, it runs all texts. So a rejection always says that
+the text doesn't work. The note about the file keeps that, for exactly these inputs, and the record that an earlier replay has left is
+deleted, so that Lake builds the file, too. As long as the inputs are the same, no build and no check replays or reuses a proof for it, and
+the store isn't asked. Deleting only the recording wouldn't be enough: another worktree can have the same one, and the store the compiled
+file.
+
 ## Checking while editing
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.

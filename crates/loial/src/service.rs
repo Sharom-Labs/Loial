@@ -15,7 +15,7 @@ use crate::interface::{Inputs, PARTS, Record};
 use crate::lake::{Trace, hash_of_bytes, source_hash};
 use crate::memory::limit_for_worker;
 use crate::module_graph::relative_module_path;
-use crate::notes::read_notes;
+use crate::notes::{self, Note, read_notes};
 use crate::plan::{Plan, Plans, in_parallel_on};
 use crate::pool::{Pool, Running};
 use crate::project::{Cache, Stamp, stamp};
@@ -299,6 +299,11 @@ impl Check<'_> {
         self.request.fresh || self.is_exact
     }
 
+    /// The same for one module. Nothing is reused if Lean has already rejected its text with these inputs.
+    fn is_fresh_for(&self, module: usize, inputs: &Inputs) -> bool {
+        self.is_fresh() || self.seen.plan.faulty.fails(&self.seen.module(module).name, inputs.hash)
+    }
+
     fn inputs(&self, module: usize) -> Result<Inputs, String> {
         let inputs = self.seen.plan.inputs(module, &self.seen.interfaces);
         inputs.ok_or_else(|| format!("an import of {} isn't known", self.seen.module(module).name))
@@ -554,7 +559,7 @@ impl Service {
         }
         self.laps.end("compiled files");
         let inputs = check.inputs(target)?;
-        let known = self.made_version(check, target, &inputs).filter(|_| !check.is_fresh());
+        let known = self.made_version(check, target, &inputs).filter(|_| !check.is_fresh_for(target, &inputs));
         let made = match known {
             Some(made) => made,
             None => self.check_module(check, target, &inputs, true)?,
@@ -671,7 +676,8 @@ impl Service {
             }
         }
         let made = self.made_version(check, module, inputs);
-        let made = made.filter(|made| !check.is_fresh() || made.untested.is_empty() && made.skipped.is_empty());
+        let made = made
+            .filter(|made| !check.is_fresh_for(module, inputs) || made.untested.is_empty() && made.skipped.is_empty());
         Ok(made.map(|made| {
             let parts = made.interface.parts.clone();
             (Version::Made(Box::new(made)), parts)
@@ -925,6 +931,7 @@ impl Service {
             }
         }
         self.let_others_pass(check)?;
+        let is_fresh = check.is_fresh_for(module, inputs);
         let plan = &check.seen.plan;
         let number = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
         let folder = self.scratch.join("made").join(number.to_string());
@@ -943,7 +950,7 @@ impl Service {
             "compiled": compiled.as_ref().map(Version::to_json),
             "compiledText": earlier_text,
             "changed": changed,
-            "fresh": check.is_fresh(),
+            "fresh": is_fresh,
             "distrusted": [],
             "recordings": [], "origins": [], "packageOrigins": [],
             "limitMilliseconds": check.request.limit.as_millis() as u64,
@@ -960,7 +967,7 @@ impl Service {
         let seen =
             json!([source.header.is_module, format!("{:?}", source.header.imports), quick["sources"]]).to_string();
         let is_kept = self.running.as_ref().is_some_and(|running| running.has_open(&self.root, &name, &seen));
-        if compiled.is_none() && !is_kept && !check.is_fresh() {
+        if compiled.is_none() && !is_kept && !is_fresh {
             let recordings = self.recordings.find(&self.root, &name, &text);
             if !recordings.is_empty() {
                 quick["recordings"] = recordings.iter().map(recording_to_json).collect();
@@ -1024,6 +1031,13 @@ impl Service {
             return Err(Problem::NeedsHelpers(helper.into()));
         }
         if answer["ok"] != true {
+            if check.request.fresh {
+                // The next build must not hide it with a replay. If the note can't be written, only that is lost.
+                let arguments = check.request.settings.arguments.clone();
+                let note =
+                    Note { inputs: inputs.hash, made_by: notes::FORMAT, arguments, fails: true, ..Note::default() };
+                let _ = notes::add_note(&self.root, &name, &note);
+            }
             return Err(Problem::Failed(None));
         }
         let mut paths = Vec::new();

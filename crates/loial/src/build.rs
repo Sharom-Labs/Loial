@@ -111,6 +111,8 @@ pub struct Summary {
     pub unfinished: Vec<Unfinished>,
     /// Proofs that were replayed instead of searched.
     pub replayed: u64,
+    /// The same in earlier builds, for the files that were up to date or came from the store.
+    pub replayed_before: u64,
     /// Files whose compiled files don't say all modules that their text uses, because an earlier version of Loial has recorded
     /// their proofs. Only files that were built now, or that somebody asked for by name.
     pub incomplete_uses: Vec<String>,
@@ -313,6 +315,7 @@ struct Build<'request> {
     share: Option<Share>,
     /// Whether the user knows that other builds take some of the memory.
     watched: Watched,
+    has_told_store: bool,
     has_told_limit: bool,
     has_told_excess: bool,
     has_told_pause: bool,
@@ -399,6 +402,7 @@ fn build_in_rounds(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Re
         summary.processor_time += last.processor_time;
         summary.peak_private_bytes = summary.peak_private_bytes.max(last.peak_private_bytes);
         summary.workers += last.workers;
+        summary.replayed_before = last.replayed_before;
         // Files that were built again have nothing replayed.
         summary.recordings_problem = last.recordings_problem;
         summary.incomplete_uses.extend(last.incomplete_uses.into_iter().filter(|module| !exact.contains(module)));
@@ -488,6 +492,7 @@ fn build_with(
         store: open_store(request),
         share: None,
         watched: Watched::new(&request.root),
+        has_told_store: false,
         has_told_limit: false,
         has_told_excess: false,
         has_told_pause: cores.is_paused(),
@@ -539,6 +544,9 @@ fn build_with(
     build.summary.elapsed = start.elapsed();
     build.summary.recordings_problem = build.recordings_problem();
     build.summary.incomplete_uses = build.incomplete_uses(&targets);
+    let replayed: u64 =
+        build.finished.iter().filter_map(|&module| build.notes.get(build.name(module))).map(|note| note.replayed).sum();
+    build.summary.replayed_before = replayed.saturating_sub(build.summary.replayed);
     let named: HashSet<&String> = build.summary.unfinished.iter().map(|file| &file.module).collect();
     let is_waiting =
         |&module: &usize| build.interfaces[module].is_none() && !named.contains(&build.plan.modules[module].name);
@@ -686,7 +694,37 @@ impl Build<'_> {
 
     /// Whether the module is to be built without replays.
     fn is_fresh(&self, module: usize) -> bool {
-        self.request.fresh || self.exact.contains(self.name(module))
+        self.request.fresh || self.exact.contains(self.name(module)) || self.fails(module)
+    }
+
+    /// Whether Lean has rejected the text earlier, with the same inputs, when nothing was replayed.
+    fn fails(&self, module: usize) -> bool {
+        self.notes.get(self.name(module)).is_some_and(|note| {
+            note.fails
+                && note.arguments == self.request.settings.arguments
+                && self.plan.inputs(module, &self.interfaces).is_some_and(|inputs| inputs.hash == note.inputs)
+        })
+    }
+
+    /// Remembers that, and takes away the record that a replay can have left, also for Lake.
+    fn note_failure(&mut self, module: usize, inputs: &Inputs) -> Result<(), String> {
+        let name = self.name(module).to_string();
+        let earlier = self.notes.get(&name);
+        let note = Note {
+            inputs: inputs.hash,
+            made_by: FORMAT,
+            arguments: self.request.settings.arguments.clone(),
+            fails: true,
+            milliseconds: earlier.map_or(0, |note| note.milliseconds),
+            ..Note::default()
+        };
+        add_note(&self.request.root, &name, &note)?;
+        self.notes.insert(name, note);
+        if self.plan.record(module, None, &self.cache).is_some_and(|record| record.inputs == inputs.hash) {
+            let record = self.plan.compiled_path(module, "trace");
+            at(std::fs::remove_file(&record), &record)?;
+        }
+        Ok(())
     }
 
     /// A replayed proof leaves out the helpers that Lean declares for it, such as `foo._simp_1_1`. If a file has a name of this
@@ -717,7 +755,7 @@ impl Build<'_> {
     fn is_finished(&self, module: usize, inputs: &Inputs, record: &Record) -> bool {
         let note = self.notes.get(self.name(module)).filter(|note| note.inputs == record.inputs);
         let is_known = match note {
-            Some(note) => are_current(&note.files_read) && !(self.is_fresh(module) && note.replayed > 0),
+            Some(note) => !note.fails && are_current(&note.files_read) && !(self.is_fresh(module) && note.replayed > 0),
             None => self.plan.is_open(module) && self.notes.get(self.name(module)).is_none_or(|note| note.inputs != 0),
         };
         inputs.hash == record.inputs && is_known
@@ -937,7 +975,14 @@ impl Build<'_> {
             other => self.plan.compiled_path(module, other),
         };
         let result = store.put(self.name(module), inputs, &self.kind(module).describe(), entry, &files);
-        result.or_else(|problem| self.write_log(&json!({"step": "no entry for the store", "problem": problem})))
+        let has_failed = store.has_failed();
+        result.or_else(|problem| {
+            // After a problem, the store isn't asked again.
+            if has_failed && !std::mem::replace(&mut self.has_told_store, true) {
+                (self.say)(&format!("this build puts no more files into the store: {problem}"));
+            }
+            self.write_log(&json!({"step": "no entry for the store", "problem": problem}))
+        })
     }
 
     fn fail(&mut self, module: usize, reason: Option<String>, messages: Vec<Value>) {
@@ -1775,6 +1820,7 @@ impl Build<'_> {
             checked_by: self.request.settings.worker_version(),
             arguments: self.request.settings.arguments.clone(),
             replayed: details["replayed"].as_u64().unwrap_or(0),
+            fails: false,
             has_incomplete_uses: !recordings.iter().all(Recording::has_all_uses),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
         };
@@ -1822,6 +1868,10 @@ impl Build<'_> {
         if !is_accepted || !is_written {
             let is_error = |message: &Value| message["severity"] == "error";
             let reason = (!messages.iter().any(is_error)).then(|| "Lean ended without a result".to_string());
+            // If anything had been replayed, the file would have been checked once more without that.
+            if reason.is_none() {
+                self.note_failure(module, inputs)?;
+            }
             self.fail(module, reason, messages);
             return Ok(None);
         }

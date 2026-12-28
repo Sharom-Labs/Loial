@@ -34,6 +34,8 @@ pub struct Source {
     /// Something in the text takes away what Lake's record of a compiled file would say: another file can be a part of
     /// it, or warnings about `sorry` can be switched off.
     pub hides_something: bool,
+    /// The file can have a macro that includes another file wherever it is used.
+    pub can_pass_on_includes: bool,
 }
 
 /// What was read from files, with their stamps.
@@ -93,6 +95,8 @@ impl Cache {
             bytes: text.len() as u64,
             header,
             hides_something: hides_something(&text),
+            can_pass_on_includes: text.contains("include_str")
+                && ["macro", "notation", "syntax", "elab"].iter().any(|word| text.contains(word)),
         });
         keep(&self.sources, path, now, source.clone());
         Ok(source)
