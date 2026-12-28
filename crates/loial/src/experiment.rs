@@ -761,8 +761,10 @@ done
     #[test]
     fn standard_checks_every_file_and_adds_the_libraries() {
         let project = project();
-        let expected = ["check First", "check Second", "check Without", "check Broken"];
-        assert_eq!(steps(&project, "one", Method::Standard), expected);
+        // They run side by side, so on a busy machine, any can be the first to end.
+        let mut found = steps(&project, "one", Method::Standard);
+        found.sort_unstable();
+        assert_eq!(found, ["check Broken", "check First", "check Second", "check Without"]);
         let setup = read_setup(&project.tree.root().join("output/one/First.setup.json")).unwrap();
         assert_eq!(setup["dynlibs"], json!(["tactics.so"]));
         // A name can't be used twice.
