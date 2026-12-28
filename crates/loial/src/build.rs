@@ -1379,7 +1379,7 @@ impl Build<'_> {
     fn claim_share(&mut self) {
         let settings = &self.request.settings;
         if self.share.is_none()
-            && let Some(folder) = &settings.account_folder
+            && let Some(folder) = &settings.usage_folder
         {
             self.share = Share::claim(folder, settings.memory).ok();
         }

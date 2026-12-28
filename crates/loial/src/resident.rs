@@ -392,7 +392,7 @@ struct Limits {
     cores: usize,
     /// In bytes.
     memory: u64,
-    account_folder: Option<PathBuf>,
+    usage_folder: Option<PathBuf>,
 }
 
 impl Limits {
@@ -406,7 +406,7 @@ impl Limits {
             idle,
             cores: settings.cores,
             memory: settings.memory,
-            account_folder: settings.account_folder.clone(),
+            usage_folder: settings.usage_folder.clone(),
         }
     }
 }
@@ -467,7 +467,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let mut watched = Watched::new(settings_root);
     let mut limits = Limits::of(&Settings::read(settings_root, None)?, root.is_some());
     // Without a server, everybody has their own limit on memory.
-    let share = limits.account_folder.as_ref().filter(|_| root.is_none());
+    let share = limits.usage_folder.as_ref().filter(|_| root.is_none());
     let account = Mutex::new(share.and_then(|folder| Share::claim(folder, limits.memory).ok()));
     let program = std::env::current_exe().ok();
     let own_stamp = program.as_ref().map(|program| stamp(program));

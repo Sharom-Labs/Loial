@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// A file with the worker of this checkout, nothing from the store, and what `more` says for each table.
-pub fn settings(account_folder: &Path, more: &Value) -> String {
+pub fn settings(usage_folder: &Path, more: &Value) -> String {
     let mut all = json!({
-        "worker": {"program": worker_path()}, "store": {"mode": "off"}, "limits": {"account_folder": account_folder},
+        "worker": {"program": worker_path()}, "store": {"mode": "off"}, "limits": {"usage_folder": usage_folder},
     });
     for (table, entries) in more.as_object().unwrap() {
         for (key, value) in entries.as_object().unwrap() {

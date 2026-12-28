@@ -84,10 +84,10 @@ const KNOWN: &[Known] = &[
     ),
     known(
         "limits",
-        "account_folder",
+        "usage_folder",
         Kind::Folder,
         |_| in_cache("builds"),
-        "where builds note how much memory they use",
+        "where running commands record what they use, to keep to the limits together",
     ),
     known(
         "ready_files",
@@ -325,7 +325,7 @@ mod tests {
     }
 
     const EVERYTHING: &str = "[server]\nenabled = true\nstop_after_idle = \"90min\"\n\
-        [limits]\ncores = 3\nmemory = \"5GB\"\naccount_folder = \"/a\\\"b\"\n\
+        [limits]\ncores = 3\nmemory = \"5GB\"\nusage_folder = \"/a\\\"b\"\n\
         [ready_files]\nmax_per_worker = 2\nkeep_for = \"45s\"\nmemory_per_worktree = \"1500MB\"\n\
         [builds]\nmemory_per_build = \"4GB\"\nend_stuck_worker_after = \"30s\"\n\
         [checks]\nuse_compiled_files_of = [\"/x\", \"/y\"]\n\
@@ -340,7 +340,7 @@ mod tests {
         assert!(all.values.iter().all(|(name, value)| none.values[name].0 != value.0), "{all}{none}");
         assert_eq!((all.number("limits", "cores"), all.number("limits", "memory")), (3, 5_000_000_000));
         assert_eq!(all.time("ready_files", "keep_for"), Duration::from_secs(45));
-        assert_eq!(all.text("limits", "account_folder").unwrap(), "/a\"b");
+        assert_eq!(all.text("limits", "usage_folder").unwrap(), "/a\"b");
         assert_eq!(all.texts("checks", "use_compiled_files_of"), ["/x", "/y"]);
     }
 
@@ -392,7 +392,7 @@ mod tests {
         let mut examples = readme.split("```toml\n").skip(1).filter_map(|rest| rest.split("```").next());
         let example = examples.find(|text| text.contains("[ready_files]")).unwrap();
         let printed = machine("", &[]).unwrap().to_string();
-        let own = ["cores", "memory", "account_folder", "folder"];
+        let own = ["cores", "memory", "usage_folder", "folder"];
         assert_eq!(example.lines().count(), printed.lines().count(), "{printed}");
         // The first line names the file.
         for (left, right) in example.lines().zip(printed.lines()).skip(1) {

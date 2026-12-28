@@ -211,7 +211,7 @@ fn entries_of_named_earlier_workers_count() {
             worker: Some(worker.into()),
             store: StoreMode::On,
             store_folder: Some(worktrees.store()),
-            account_folder: Some(worktrees.shares()),
+            usage_folder: Some(worktrees.shares()),
             earlier_workers,
             ..settings.clone()
         };

@@ -176,7 +176,7 @@ stop_after_idle = "10min"                # this process ends after so long witho
 [limits]
 cores = 7                                # for all commands together, but only with the server; default: one less than the machine has
 memory = "12GB"                          # for everything together, or without the server, for all builds; default: half of the machine's
-account_folder = "/home/you/.cache/loial/builds"  # where builds note how much memory they use
+usage_folder = "/home/you/.cache/loial/builds"  # where running commands record what they use, to keep to the limits together
 
 [ready_files]
 max_per_worker = 16                      # files that a worker keeps ready for a fast next edit; the memory limits count first, so it can be fewer

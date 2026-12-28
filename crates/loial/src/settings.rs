@@ -39,7 +39,7 @@ pub struct Settings {
     /// together. It is kept to as far as possible.
     pub memory: u64,
     /// Where builds see each other.
-    pub account_folder: Option<PathBuf>,
+    pub usage_folder: Option<PathBuf>,
     /// A worker that uses no processor time for so long during a build is ended, and `lean` checks its files.
     pub stuck_after: Duration,
     /// Workers that nobody has asked for so long forget what only saves time.
@@ -93,7 +93,7 @@ impl Settings {
             memory_per_worktree: machine.number("ready_files", "memory_per_worktree"),
             memory_per_build: machine.number("builds", "memory_per_build"),
             memory: machine.number("limits", "memory"),
-            account_folder: folder("limits", "account_folder"),
+            usage_folder: folder("limits", "usage_folder"),
             stuck_after: machine.time("builds", "end_stuck_worker_after"),
             keep_ready: machine.time("ready_files", "keep_for"),
             most_ready_files: machine.number("ready_files", "max_per_worker") as usize,

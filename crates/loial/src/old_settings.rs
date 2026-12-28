@@ -25,7 +25,7 @@ const MACHINE: &[(&str, &str, &str, Unit)] = &[
     ("cores", "limits", "cores", Unit::Same),
     ("memory_megabytes", "limits", "memory", Unit::Megabytes),
     ("all_builds_megabytes", "limits", "memory", Unit::Megabytes),
-    ("share_folder", "limits", "account_folder", Unit::Same),
+    ("share_folder", "limits", "usage_folder", Unit::Same),
     ("rest_seconds", "ready_files", "keep_for", Unit::Seconds),
     ("megabytes", "ready_files", "memory_per_worktree", Unit::Megabytes),
     ("build_megabytes", "builds", "memory_per_build", Unit::Megabytes),
