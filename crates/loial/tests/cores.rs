@@ -360,7 +360,12 @@ fn a_build_outlives_the_server() {
     let root = folder.add("one", 3);
     let server = || servers(env!("CARGO_BIN_EXE_loial"));
     let mut build = folder.loial(&root, &["build", "-j", "2"]).spawn().unwrap();
-    std::thread::sleep(Duration::from_secs(5));
+    // On a busy machine, it can take long until the build starts the server.
+    let start = Instant::now();
+    while server().is_empty() && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(2));
     assert!(build.try_wait().unwrap().is_none(), "the build has ended too early");
     let [first] = server()[..] else { panic!("{:?}", server()) };
     // SAFETY: this only sends a signal to a process that this test has started.
