@@ -863,6 +863,15 @@ been tried.
 names gaps in it. It also assumes that the driver reports changes correctly and does what the crate decides. No proof
 about the crate replaces the comparison with a clean build.
 
+**Files with the same module name.** A module's name has to lead back to the file that a command names. Two libraries of a
+project can have different source folders and a module of the same name, and until ce88282, `loial check` and `loial build` read the
+file that the name found, which could be the other one. So a false theorem was called checked. Now, a check reads the file that was
+named, and a build refuses both, because there is only one place for the compiled file. `lake build` isn't strict here: with two
+such libraries as default targets it builds only the first of the two files.
+
+A project and a package that it requires, or two packages, can have the same module, too. Lake builds the module of each, and
+refuses an import unless they are the same. Loial took the first. Now it refuses such an import always.
+
 ## Checking while editing
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.

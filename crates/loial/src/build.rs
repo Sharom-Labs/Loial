@@ -535,7 +535,7 @@ fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) ->
         Targets::Files(files) => {
             let find = |file: &PathBuf| {
                 let path = file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()))?;
-                let module = workspace.module_of(&path);
+                let module = workspace.module_to_build(&path)?;
                 module.ok_or_else(|| format!("{} belongs to no library of the project", file.display()))
             };
             files.iter().map(find).collect::<Result<_, _>>()?
@@ -553,7 +553,10 @@ fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) ->
             files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
             // Files that are gone have nothing to build.
             let paths = files.iter().filter(|file| file.ends_with(".lean")).map(|file| root.join(file));
-            paths.filter(|path| path.is_file()).filter_map(|path| workspace.module_of(&path)).collect()
+            paths
+                .filter(|path| path.is_file())
+                .filter_map(|path| workspace.module_to_build(&path).transpose())
+                .collect::<Result<_, _>>()?
         }
     };
     if request.importers && !targets.is_empty() {

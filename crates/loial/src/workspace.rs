@@ -225,6 +225,17 @@ impl Workspace {
         (0..self.packages.len()).find_map(find)
     }
 
+    /// Whether an import can only mean the module that `library_of` finds. Lake would build that of each package, and then
+    /// refuse the import unless they are the same.
+    pub fn check_import(&self, module: &str) -> Result<(), String> {
+        let having = self.libraries.iter().filter(|library| library.has(module));
+        let mut packages: Vec<usize> = having.map(|library| library.package).collect();
+        packages.dedup();
+        let [first, second, ..] = packages[..] else { return Ok(()) };
+        let [first, second] = [first, second].map(|number| &self.packages[number].name);
+        Err(format!("{module}, which the packages {first} and {second} both have. Loial can't tell them apart"))
+    }
+
     /// What `lake build` builds without arguments.
     pub fn default_modules(&self) -> Result<Vec<String>, String> {
         let targets = &self.packages[0].default_targets;
@@ -236,17 +247,49 @@ impl Workspace {
             let library = self.libraries.iter().find(|library| library.package == 0 && library.name == *target);
             let library =
                 library.ok_or_else(|| format!("the default target {target} isn't a library of Lean files"))?;
-            modules.extend(library.modules());
+            let own = library.modules();
+            // Otherwise the other file would be built, and this one would seem to be.
+            if let Some(module) = own.iter().find(|module| !self.is_source_in(module, library)) {
+                return Err(format!(
+                    "the module {module} of the default target {target} is also the name of another file. Loial can't tell \
+                     them apart. Use `lake build`, or give the files different names"
+                ));
+            }
+            modules.extend(own);
         }
         Ok(modules)
     }
 
-    /// The module of a source file.
-    pub fn module_of(&self, file: &Path) -> Option<String> {
-        self.libraries.iter().filter(|library| library.package == 0).find_map(|library| {
+    /// Whether the module's name stands for the file that this library has. Two libraries can have a module of the same name, in
+    /// different folders, and then only one of them is found by its name.
+    fn is_source_in(&self, module: &str, library: &Library) -> bool {
+        self.library_of(module).is_some_and(|number| self.libraries[number].source == library.source)
+    }
+
+    /// The names that a source file has in the project's own libraries.
+    fn names_of<'a>(&'a self, file: &'a Path) -> impl Iterator<Item = (String, &'a Library)> {
+        self.libraries.iter().filter(|library| library.package == 0).filter_map(move |library| {
             let module = module_name(file.strip_prefix(&library.source).ok()?);
-            library.has(&module).then_some(module)
+            library.has(&module).then_some((module, library))
         })
+    }
+
+    /// The module of a source file. Its name has to lead back to the file.
+    pub fn module_of(&self, file: &Path) -> Option<String> {
+        self.names_of(file).find(|(module, library)| self.is_source_in(module, library)).map(|(module, _)| module)
+    }
+
+    /// The module of a file to build, or `None` if it belongs to no library.
+    pub fn module_to_build(&self, file: &Path) -> Result<Option<String>, String> {
+        let found = self.module_of(file);
+        if let (None, Some((module, _))) = (&found, self.names_of(file).next()) {
+            return Err(format!(
+                "{} is the module {module}, which is also the name of another file. Loial can't tell them apart. Use `lake \
+                 build`, or give the files different names",
+                file.display()
+            ));
+        }
+        Ok(found)
     }
 
     /// Adds a file that belongs to no library, as if it belonged to that of the project's default target, and returns its

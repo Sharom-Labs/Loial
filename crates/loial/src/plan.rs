@@ -111,6 +111,7 @@ impl Plan {
     pub fn read(workspace: Arc<Workspace>, targets: &[String], cache: &Cache, threads: usize) -> Result<Plan, String> {
         let mut found: HashMap<String, Option<Found>> = HashMap::new();
         let mut open: Vec<(String, Option<String>)> = targets.iter().map(|target| (target.clone(), None)).collect();
+        let mut imported: HashSet<String> = HashSet::new();
         while !open.is_empty() {
             open.sort_unstable();
             open.dedup_by(|(one, _), (other, _)| one == other);
@@ -137,6 +138,11 @@ impl Plan {
                     return Err(format!("no package has the module {module}{by}"));
                 }
                 for import in result.iter().flat_map(|found| &found.source.header.imports) {
+                    if imported.insert(import.module.clone()) {
+                        workspace
+                            .check_import(&import.module)
+                            .map_err(|problem| format!("{module} imports {problem}"))?;
+                    }
                     next.push((import.module.clone(), Some(module.clone())));
                 }
                 found.insert(module, result);
