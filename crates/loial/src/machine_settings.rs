@@ -327,7 +327,7 @@ mod tests {
         machine.values.values().map(|(value, _)| value.clone()).collect()
     }
 
-    const EVERYTHING: &str = "[server]\nenabled = true\nstop_after_idle = \"90min\"\n\
+    const EVERYTHING: &str = "[server]\nenabled = false\nstop_after_idle = \"90min\"\n\
         [limits]\ncores = 3\nmemory = \"5GB\"\nusage_folder = \"/a\\\"b\"\n\
         [ready_files]\nmax_per_worker = 2\nkeep_for = \"45s\"\nmemory_per_worktree = \"1500MB\"\n\
         [builds]\nmemory_per_build = \"4GB\"\nend_stuck_worker_after = \"30s\"\n\
@@ -349,8 +349,8 @@ mod tests {
 
     #[test]
     fn the_printed_file_says_the_same() {
-        for text in ["", EVERYTHING, "[server]\nenabled = true\n"] {
-            for variables in [&[][..], &[(SERVER_VARIABLE, "on"), (STORE_VARIABLE, "off")]] {
+        for text in ["", EVERYTHING, "[server]\nenabled = false\n"] {
+            for variables in [&[][..], &[(SERVER_VARIABLE, "off"), (STORE_VARIABLE, "off")]] {
                 let first = machine(text, variables).unwrap();
                 let again = machine(&first.to_string(), &[]).unwrap();
                 assert_eq!(values(&first), values(&again), "{first}");
@@ -364,7 +364,7 @@ mod tests {
         let line = |start: &str| text.lines().find(|line| line.starts_with(start)).unwrap();
         assert!(line("cores = 2 ").ends_with("(from the file)"), "{text}");
         assert!(line("mode = \"off\" ").ends_with("(from LOIAL_STORE)"), "{text}");
-        assert!(!line("enabled = false ").contains("from "), "{text}");
+        assert!(!line("enabled = true ").contains("from "), "{text}");
         assert!(line("# The file is").contains("/s.toml, which doesn't exist"), "{text}");
         assert!(
             text.lines().all(|line| line.is_empty() || line.starts_with(['[', '#']) || line.contains("  # ")),
@@ -374,13 +374,17 @@ mod tests {
 
     #[test]
     fn variables_count_more_than_the_file() {
-        let on = "[server]\nenabled = true\n[store]\nmode = \"write_only\"\n";
-        assert!(machine(on, &[]).unwrap().has_server());
-        assert!(!machine(on, &[(SERVER_VARIABLE, "off")]).unwrap().has_server());
-        assert_eq!(machine(on, &[(STORE_VARIABLE, "on")]).unwrap().text("store", "mode").unwrap(), "on");
+        assert!(machine("", &[]).unwrap().has_server());
+        assert!(!machine("", &[(SERVER_VARIABLE, "off")]).unwrap().has_server());
+        let file = "[server]\nenabled = false\n[store]\nmode = \"write_only\"\n";
+        assert!(!machine(file, &[]).unwrap().has_server());
+        assert!(machine(file, &[(SERVER_VARIABLE, "on")]).unwrap().has_server());
+        assert_eq!(machine(file, &[(STORE_VARIABLE, "on")]).unwrap().text("store", "mode").unwrap(), "on");
         // The default of another setting follows.
         let hours = |count: u64| Duration::from_secs(3600 * count);
-        assert_eq!(machine("", &[(SERVER_VARIABLE, "on")]).unwrap().time("server", "stop_after_idle"), hours(4));
+        assert_eq!(machine("", &[]).unwrap().time("server", "stop_after_idle"), hours(4));
+        let off = machine("", &[(SERVER_VARIABLE, "off")]).unwrap();
+        assert_eq!(off.time("server", "stop_after_idle"), Duration::from_secs(600));
         for (name, value) in [(SERVER_VARIABLE, "true"), (STORE_VARIABLE, "write")] {
             let problem = machine("", &[(name, value)]).err().unwrap();
             assert!(problem.contains(name) && problem.contains(value), "{problem}");

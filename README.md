@@ -151,15 +151,20 @@ only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In
 name in `write_only_worktrees`, no build takes files from the store, also not with `LOIAL_STORE=on`. Beyond `max_size`, the files
 that weren't used for longest are removed. The store can be deleted at any time.
 
-One process can serve all worktrees. Then they share the workers for `loial check`, so that Mathlib's states and those of the
+One process, the server, serves all worktrees. They share the workers for `loial check`, so that Mathlib's states and those of the
 project's unchanged files are in memory once, and everything that Loial runs keeps to one number of cores and one amount of memory.
-This is new, and off by default. `enabled = true` in the table `[server]` of the settings turns it on. `LOIAL_SERVER=on` and
-`LOIAL_SERVER=off` count more than the settings.
+The first command that needs the server starts it and says so. It listens only on a socket in a private folder, so no other user can reach
+it, and it ends after four hours without a command. If it can't start or doesn't answer, the command does the work without it and says why.
+With `enabled = false` in the table `[server]` of the settings, or with `LOIAL_SERVER=off`, which counts more, each worktree has a
+process of its own.
 
 If there are more commands than cores, full builds take turns and say when they pause. With less memory, Loial keeps less for later
 and checks fewer files at once, but it always finishes: a single file that needs more still runs, and the output says so. The workers
 end after 30 minutes without a command. `loial stop` ends what runs for one worktree, and `loial stop --all` ends the process for all
 of them. `loial check --fresh` always has a process of its own.
+
+In CI and in containers, nothing has to be set. Without a home folder that can be written, Loial builds its worker in the folder for
+temporary files. `XDG_CACHE_HOME` can name a place that is kept between runs.
 
 ## Settings of the machine
 
@@ -170,8 +175,8 @@ prints the values that count, and says which ones come from the file or from a v
 # ~/.config/loial/settings.toml
 
 [server]
-enabled = false                          # one process for all worktrees; without it, each worktree has its own
-stop_after_idle = "10min"                # this process ends after so long without a command; default: 4h, or 10min without the server
+enabled = true                           # one process for all worktrees; without it, each worktree has its own
+stop_after_idle = "4h"                   # this process ends after so long without a command; default: 4h, or 10min without the server
 
 [limits]
 cores = 7                                # for all commands together, but only with the server; default: one less than the machine has

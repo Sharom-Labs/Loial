@@ -64,18 +64,8 @@ struct Place {
 impl Place {
     /// The place of the process that serves a project, or of the one for all projects.
     fn of(root: Option<&Path>) -> Result<Place, String> {
-        let problem = |problem: std::io::Error| format!("can't prepare a folder for sockets: {problem}");
-        // SAFETY: this only reads a number of the process.
-        let user = unsafe { libc::getuid() };
-        let folder = folder_for_sockets(&std::env::temp_dir()).join(format!("loial-{user}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(problem(error)),
-            _ => {}
-        }
-        let data = std::fs::symlink_metadata(&folder).map_err(problem)?;
-        if !data.is_dir() || data.uid() != user || data.mode() & 0o077 != 0 {
-            return Err(format!("{} isn't a private folder of this user", folder.display()));
-        }
+        let problem = |problem: std::io::Error| format!("can't name its socket: {problem}");
+        let folder = private_folder(folder_for_sockets(&std::env::temp_dir()))?;
         // A new version of `loial` starts a new process, and so does a command that would find other programs.
         let program = std::env::current_exe().map_err(problem)?;
         let hash = |value: &dyn Fn(&mut DefaultHasher)| {
@@ -132,6 +122,23 @@ impl Place {
     fn path(&self, extension: &str) -> PathBuf {
         self.folder.join(format!("{}.{extension}", self.name))
     }
+}
+
+/// A folder below that for temporary files, for everything of this user. Nobody else can open it.
+pub fn private_folder(temporary: &Path) -> Result<PathBuf, String> {
+    // SAFETY: this only reads a number of the process.
+    let user = unsafe { libc::getuid() };
+    let folder = temporary.join(format!("loial-{user}"));
+    let problem = |problem: std::io::Error| format!("can't prepare {}: {problem}", folder.display());
+    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(problem(error)),
+        _ => {}
+    }
+    let data = std::fs::symlink_metadata(&folder).map_err(problem)?;
+    if !data.is_dir() || data.uid() != user || data.mode() & 0o077 != 0 {
+        return Err(format!("{} isn't a private folder of this user", folder.display()));
+    }
+    Ok(folder)
 }
 
 /// The system refuses long paths of sockets.
@@ -338,18 +345,18 @@ fn answer_alone(root: &Path, request: &Value) -> Result<Value, String> {
 }
 
 fn talk(mut stream: UnixStream, request: &Value) -> Result<Value, Failure> {
-    let lost = |problem: std::io::Error| Failure::Lost(problem.to_string());
-    let control = stream.try_clone().map_err(lost)?;
-    // A process that stands still would let everybody wait forever.
-    control.set_read_timeout(Some(START_LIMIT)).map_err(lost)?;
-    writeln!(stream, "{request}").map_err(lost)?;
+    let control = stream.try_clone().map_err(|problem| Failure::Lost(problem.to_string()))?;
+    // A process that stands still would let everybody wait forever. If the other end is closed already, the system refuses to
+    // set a limit, but what was sent before can still be read.
+    let _ = control.set_read_timeout(Some(START_LIMIT));
+    writeln!(stream, "{request}").map_err(|_| Failure::Unheard)?;
     let mut was_heard = false;
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         let mut answer: Value =
             serde_json::from_str(&line).map_err(|problem| Failure::Lost(format!("unreadable answer: {problem}")))?;
         if answer["heard"] == true {
             was_heard = true;
-            control.set_read_timeout(None).map_err(lost)?;
+            let _ = control.set_read_timeout(None);
             continue;
         }
         if let Some(problem) = answer["problem"].as_str() {

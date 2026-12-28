@@ -867,8 +867,8 @@ about the crate replaces the comparison with a clean build.
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.
 
-- **One resident process per project folder**, started by the first request. It ends after ten idle minutes. See the next section
-  for one process for all folders.
+- **A resident process**, started by the first request, keeps what it has read and its workers. The next section says how one process
+  serves all project folders. Without that server, each folder has a process of its own, which ends after ten idle minutes.
 - **Initializers.** Lean runs those of a module once in a process. So a worker that has imported a module with initializers
   isn't used for another version of it.
 - **The edited declaration comes first.** Commands before the edit are kept with their results, as in an editor. Its
@@ -889,7 +889,7 @@ An agent or a person edits one file, asks, reads the answer, and edits again. `l
 - **The count of importers is a hint.** For it, Lake's records are enough, and the compiled files aren't looked for. No
   verdict rests on it.
 - **One version per folder.** A process of a new version asks those of other versions to end after their current
-  requests.
+  requests. The server also asks the processes that serve only one folder, when a command for that folder first comes in.
 - **A check that nobody waits for is stopped**, because the command was ended or the same file was asked for again. While the
   worker loads imports, it can't stop. It is left to finish them, because the next request needs them as well.
 - **Three results:** passed, failed, or not checked. A check that was stopped, ran out of time, or lost its worker is "not
@@ -960,9 +960,24 @@ what a name belongs to. A unit is a part of the value, so that no name has to en
 
 ## One process for all worktrees
 
-With `enabled = true` in the table `[server]` of the settings of the machine, or `LOIAL_SERVER=on`, one process answers for all worktrees of a user. It is off
-by default, and `LOIAL_SERVER=off` leads back to one process for each folder. Two things are the reason: what the worktrees have in
-common is in memory once, and there is one limit on cores for everything.
+One process, the server, answers for all worktrees of a user. Two things are the reason: what the worktrees have in common is in memory
+once, and there is one limit on cores for everything. `enabled = false` in the table `[server]` of the settings of the machine, or
+`LOIAL_SERVER=off`, leads to one process for each folder.
+
+**Nobody depends on the server.** If it can't be used, the command does the same work itself, with the same code and a worker of its own,
+and says so in one line with the reason. A verdict or a mistake in the settings that the server reports isn't such a reason.
+
+- **It can't start:** the folder for sockets can't be written or isn't private, or the system doesn't allow sockets. The command looks
+  whether the process that it has started is still there, so it doesn't wait for one that has ended.
+- **It doesn't answer:** the server says at once that it has heard a request. After 10 s without that, the command goes on alone. Without
+  this first answer, a server that stands still would look the same as one that works for a long time.
+- **It ends in the middle.** Nothing of an incomplete answer counts, and the command begins anew.
+- **It can write less than the command**, for example because it was started in a sandbox. It tries that before it begins.
+- A path that is too long for a socket (about 100 bytes) isn't an error: then the sockets are in `/tmp`, with the same check that the folder
+  belongs to the user and that nobody else can open it.
+
+A full build that can't reach the server keeps to its own `-j`. Such commands don't know of each other, so together they can use more
+than the limit on cores. `crates/loial/tests/alone.rs` has these cases.
 
 **Workers for checks.** At most two workers do the checks of all worktrees. Each serves one worktree at a time, because the
 working directory belongs to a process, and because Lean knows modules by their names. A second one starts only if the first is

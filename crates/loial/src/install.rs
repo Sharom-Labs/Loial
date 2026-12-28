@@ -4,6 +4,7 @@
 //! project needs it for the first time. All projects and worktrees of a user share the result.
 
 use crate::lake::hash_of_text;
+use crate::resident::private_folder;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -67,9 +68,16 @@ impl EarlierWorkers {
 
 /// Everything that Loial keeps for all projects of a user is below this folder.
 pub fn cache_folder() -> Result<PathBuf, String> {
-    let of = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
-    let folder = of("XDG_CACHE_HOME").or_else(|| Some(of("HOME")?.join(".cache")));
-    Ok(folder.ok_or("there is no folder for the worker: set HOME or XDG_CACHE_HOME")?.join("loial"))
+    let home = || std::env::home_dir().filter(|home| !home.as_os_str().is_empty());
+    let chosen = std::env::var_os("XDG_CACHE_HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
+    let folder = chosen.or_else(|| Some(home()?.join(".cache")));
+    Ok(folder.ok_or("there is no home folder, and XDG_CACHE_HOME isn't set")?.join("loial"))
+}
+
+/// The worker in its folder, if its build came to the end.
+fn finished(folder: &Path) -> Option<PathBuf> {
+    let worker = folder.join(".lake/build/bin/loial-worker");
+    (folder.join("done").is_file() && worker.is_file()).then_some(worker)
 }
 
 /// Finds the worker for the project, and builds it if it isn't there.
@@ -80,20 +88,28 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     let version = if is_fixed { toolchain.clone() } else { version_of_lean(root)? };
     let key = format!("{:016x}", hash_of_text(&json!([version, SOURCES]).to_string()));
     // Every compiled worker has a folder of its own.
-    let cache = cache_folder()?.join("workers");
-    let folder = cache.join(&key);
-    let worker = folder.join(".lake/build/bin/loial-worker");
-    let done = folder.join("done");
-    if done.is_file() && worker.is_file() {
+    let usual = cache_folder().map(|folder| folder.join("workers"));
+    if let Ok(cache) = &usual
+        && let Some(worker) = finished(&cache.join(&key))
+    {
         return Ok(worker);
     }
-    let at = |problem: std::io::Error| {
-        format!("can't write the worker into {}: {problem}. XDG_CACHE_HOME can name another folder", cache.display())
-    };
-    std::fs::create_dir_all(&cache).map_err(at)?;
-    let lock = File::create(cache.join(format!("{key}.lock"))).map_err(at)?;
+    let open =
+        |cache: &Path| std::fs::create_dir_all(cache).and_then(|()| File::create(cache.join(format!("{key}.lock"))));
+    let opened = usual.and_then(|cache| match open(&cache) {
+        Ok(lock) => Ok((cache, lock)),
+        Err(problem) => Err(format!("{}: {problem}", cache.display())),
+    });
+    // For example in a container that can't write there. Then the worker stays as long as other temporary files.
+    let (cache, lock) = opened.or_else(|reason| {
+        let cache = private_folder(&std::env::temp_dir()).map(|folder| folder.join("workers"));
+        let opened = cache.ok().and_then(|cache| Some((open(&cache).ok()?, cache)));
+        opened.map(|(lock, cache)| (cache, lock)).ok_or(format!("there is no folder for the worker: {reason}"))
+    })?;
+    let folder = cache.join(&key);
+    let at = |problem: std::io::Error| format!("{}: {problem}", folder.display());
     lock.lock().map_err(at)?;
-    if done.is_file() && worker.is_file() {
+    if let Some(worker) = finished(&folder) {
         return Ok(worker);
     }
     say(&format!("building the worker for this version of Lean ({version}), once for all projects"));
@@ -107,6 +123,7 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     }
     let output = Command::new("lake").arg("build").current_dir(&folder).stdin(Stdio::null()).output();
     let output = output.map_err(|problem| format!("can't run lake: {problem}"))?;
+    let worker = folder.join(".lake/build/bin/loial-worker");
     if !output.status.success() || !worker.is_file() {
         let text = [output.stdout, output.stderr].concat();
         let text = String::from_utf8_lossy(&text);
@@ -118,7 +135,7 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
             errors.join("\n")
         ));
     }
-    std::fs::write(&done, "").map_err(at)?;
+    std::fs::write(folder.join("done"), "").map_err(at)?;
     Ok(worker)
 }
 
