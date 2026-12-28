@@ -6,7 +6,7 @@
 use crate::cores::Cores;
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
 use crate::module_graph::relative_module_path;
-use crate::notes::read_faulty;
+use crate::notes::Faulty;
 use crate::project::{Cache, Source, similar_names, stamp};
 use crate::workspace::{Library, Package, Workspace};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,9 @@ pub struct Plan {
     pub modules: Vec<Module>,
     numbers: HashMap<String, usize>,
     /// Compiled files that don't count, by what they were made from. See `notes::FORMAT`.
-    pub faulty: HashMap<String, u64>,
+    pub faulty: Faulty,
+    /// `lean_arguments` of the project.
+    arguments: Vec<String>,
 }
 
 /// Applies `work` to all items on several threads, and returns the results in order.
@@ -84,14 +86,17 @@ impl Plans {
         &mut self,
         workspace: &Arc<Workspace>,
         targets: &[String],
+        arguments: &[String],
         cache: &Cache,
         threads: usize,
     ) -> Result<Arc<Plan>, String> {
-        let is_this = |plan: &Arc<Plan>| plan.targets == targets && plan.workspace.key == workspace.key;
+        let is_this = |plan: &Arc<Plan>| {
+            plan.targets == targets && plan.arguments == arguments && plan.workspace.key == workspace.key
+        };
         let known = self.0.iter().position(is_this).map(|place| self.0.remove(place));
         let plan = match known.and_then(|plan| Plan::refresh(plan, cache, threads)) {
             Some(plan) => plan,
-            None => Arc::new(Plan::read(workspace.clone(), targets, cache, threads)?),
+            None => Arc::new(Plan::read(workspace.clone(), targets, arguments, cache, threads)?),
         };
         if self.0.len() == KEPT_PLANS {
             self.0.remove(0);
@@ -111,7 +116,13 @@ struct Found {
 
 impl Plan {
     /// Reads the targets and everything that they import.
-    pub fn read(workspace: Arc<Workspace>, targets: &[String], cache: &Cache, threads: usize) -> Result<Plan, String> {
+    pub fn read(
+        workspace: Arc<Workspace>,
+        targets: &[String],
+        arguments: &[String],
+        cache: &Cache,
+        threads: usize,
+    ) -> Result<Plan, String> {
         let mut found: HashMap<String, Option<Found>> = HashMap::new();
         let mut open: Vec<(String, Option<String>)> = targets.iter().map(|target| (target.clone(), None)).collect();
         let mut imported: HashSet<String> = HashSet::new();
@@ -167,9 +178,16 @@ impl Plan {
             next.retain(|(module, _)| !found.contains_key(module));
             open = next;
         }
-        let faulty = read_faulty(&workspace.root);
-        let mut plan =
-            Plan { workspace, targets: targets.to_vec(), modules: Vec::new(), numbers: HashMap::new(), faulty };
+        let faulty = Faulty::read(&workspace.root, arguments);
+        let arguments = arguments.to_vec();
+        let mut plan = Plan {
+            workspace,
+            targets: targets.to_vec(),
+            modules: Vec::new(),
+            numbers: HashMap::new(),
+            faulty,
+            arguments,
+        };
         for target in targets {
             plan.add(target, &mut found)?;
         }
@@ -183,7 +201,7 @@ impl Plan {
             let source = &module.source;
             if stamp(&source.path) == Some(source.stamp) { Ok(None) } else { cache.source(&source.path).map(Some) }
         });
-        let faulty = read_faulty(&plan.workspace.root);
+        let faulty = Faulty::read(&plan.workspace.root, &plan.arguments);
         if faulty != plan.faulty {
             Arc::make_mut(&mut plan).faulty = faulty;
         }
@@ -289,7 +307,11 @@ impl Plan {
     pub fn record(&self, module: usize, folder: Option<&Path>, cache: &Cache) -> Option<Arc<Record>> {
         let name = &self.modules[module].name;
         let record = cache.record(&self.compiled_in(module, folder)?.join(relative_module_path(name, "trace")))?;
-        let is_faulty = folder.is_none() && self.faulty.get(name) == Some(&record.inputs);
+        let is_faulty = self.is_own(module)
+            && match folder {
+                None => self.faulty.has(name, record.inputs),
+                Some(folder) => cache.faulty(folder, &self.arguments).has(name, record.inputs),
+            };
         (!is_faulty).then_some(record)
     }
 

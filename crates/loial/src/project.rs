@@ -5,6 +5,7 @@
 use crate::header::{Header, parse_header};
 use crate::interface::{Outputs, Record};
 use crate::lake::source_hash;
+use crate::notes::{self, Faulty};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -45,9 +46,14 @@ pub struct Cache {
     records: Known<Option<Arc<Record>>>,
     /// Small files in which Lake has written down the hash of another file.
     hashes: Known<Option<Arc<str>>>,
-    /// How many of the last two were read since they were last written down.
+    /// Which files of other folders with the same project don't count.
+    faulty: Mutex<HashMap<PathBuf, KnownFaulty>>,
+    /// How many of `records` and `hashes` were read since they were last written down.
     unwritten: AtomicUsize,
 }
+
+/// The stamps of the notes, the arguments for which it was asked, and the answer.
+type KnownFaulty = ([Option<Stamp>; 2], Vec<String>, Arc<Faulty>);
 
 /// Which version of `Cache::write` has made a file.
 const FORMAT: &str = "1";
@@ -105,6 +111,20 @@ impl Cache {
 }
 
 impl Cache {
+    /// The same as `Faulty::read`.
+    pub fn faulty(&self, root: &Path, arguments: &[String]) -> Arc<Faulty> {
+        let now = notes::files(root).map(|path| stamp(&path));
+        let known = self.faulty.lock().ok().and_then(|all| all.get(root).cloned());
+        if let Some((_, _, faulty)) = known.filter(|(then, those, _)| *then == now && those == arguments) {
+            return faulty;
+        }
+        let faulty = Arc::new(Faulty::read(root, arguments));
+        if let Ok(mut all) = self.faulty.lock() {
+            all.insert(root.into(), (now, arguments.to_vec(), faulty.clone()));
+        }
+        faulty
+    }
+
     /// What Lake has written down as the hash of a file, if it has.
     pub fn hash_text(&self, path: &Path) -> Option<Arc<str>> {
         let now = stamp(path)?;
@@ -176,23 +196,32 @@ fn take_hash(cache: &Cache, entry: &Value) -> Option<()> {
     Some(())
 }
 
-/// Lean files below a folder of the project, as paths from its root.
+/// Lean files below a folder of the project, as paths from its root. Like Lake, this follows links, and takes every folder below the
+/// given one. In the root itself, those whose names begin with a dot aren't part of the project.
 pub fn find_sources(root: &Path, folder: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root.join(folder)) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        if folder.as_os_str().is_empty() && name.to_string_lossy().starts_with('.') {
             continue;
         }
         let path = folder.join(&name);
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => find_sources(root, &path, found),
-            Ok(kind) if kind.is_file() && path.extension().is_some_and(|extension| extension == "lean") => {
-                found.push(path);
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        let is_folder = if is_link { entry.path().is_dir() } else { entry.file_type().is_ok_and(|kind| kind.is_dir()) };
+        if is_folder {
+            // A link to a folder above would lead on forever.
+            if !is_link || !leads_above(&entry.path()) {
+                find_sources(root, &path, found);
             }
-            _ => {}
+        } else if path.extension().is_some_and(|extension| extension == "lean") {
+            found.push(path);
         }
     }
+}
+
+fn leads_above(link: &Path) -> bool {
+    let place = link.parent().and_then(|folder| folder.canonicalize().ok());
+    link.canonicalize().is_ok_and(|target| place.is_none_or(|place| place.starts_with(target)))
 }
 
 /// Up to three names that differ from `name` by a few letters, the closest first.

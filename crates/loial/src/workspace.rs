@@ -2,14 +2,15 @@
 //!
 //! Lake is asked once, and its answer is kept until something changes that it depends on.
 
-use crate::lake::hash_of_text;
+use crate::lake::{hash_of_bytes, hash_of_text};
 use crate::module_graph::relative_module_path;
 use crate::project::{find_sources, module_name, stamp};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use toml::de::DeTable;
 
 /// Runs in Lean, with Lake's own code.
 const DESCRIBE: &str = include_str!("../lake/describe.lean");
@@ -188,10 +189,10 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn read(root: &Path, say: &dyn Fn(&str)) -> Result<Workspace, String> {
-        let toolchain = toolchain_of(root);
+        let toolchain = Toolchain::of(root)?;
         // Before Lean is asked anything, because `elan` would download a version first that is of no use here.
-        if std::env::var_os("ELAN_TOOLCHAIN").is_none()
-            && let Some(version) = toolchain.strip_prefix("leanprover/lean4:v")
+        if toolchain.is_named
+            && let Some(version) = toolchain.named.strip_prefix("leanprover/lean4:v")
         {
             check_version(version)?;
         }
@@ -205,12 +206,16 @@ impl Workspace {
                 if packages.iter().any(|(name, ..)| name == "mathlib") { "lake exe cache get" } else { "lake build" };
             return Err(format!("the package {name} isn't in {place}. Get it with `{command}`"));
         }
-        let key = key_of(root, packages.iter().map(|(_, folder, _)| folder.as_path()));
+        let key = key_of(root, &toolchain.version);
         let path = root.join(".lake/build/loial/project.json");
         let known: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
         let mut known = known.and_then(|known| known["answers"].as_array().cloned()).unwrap_or_default();
-        if let Some(answer) = known.iter().find(|answer| answer["key"] == key)
-            && let Some(workspace) = parse(root, &key, &answer["description"])
+        let is_current = |answer: &&Value| {
+            let mut files = answer["files"].as_array().into_iter().flatten();
+            answer["files"].is_array() && files.all(|file| file[1] == hash_of_file(&file[0]))
+        };
+        if let Some(answer) = known.iter().filter(|answer| answer["key"] == key).find(is_current)
+            && let Some(workspace) = parse(root, &full_key(&key, &answer["files"]), &answer["description"])
         {
             return Ok(workspace);
         }
@@ -231,10 +236,12 @@ impl Workspace {
                 "the project's lakefile, or that of a package, was changed while Lake was reading it. Try again".into(),
             );
         }
-        let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
+        let files = configuration_of(&description);
+        let workspace = parse(root, &full_key(&key, &files), &description)
+            .ok_or("Lake's description of the project is incomplete")?;
         check_version(&workspace.lean_version)?;
         known.retain(|answer| answer["key"] != key);
-        known.push(json!({"key": key, "description": description}));
+        known.push(json!({"key": key, "files": files, "description": description}));
         known.drain(..known.len().saturating_sub(ANSWERS_KEPT));
         let text = json!({"answers": known}).to_string();
         let folder = path.parent().unwrap_or(root);
@@ -402,10 +409,55 @@ fn is_empty(folder: &Path) -> bool {
     !std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// The name of the project's version of Lean, as `elan` finds it: also in a folder above. Empty if there is none.
-pub fn toolchain_of(root: &Path) -> String {
-    let found = root.ancestors().find_map(|folder| std::fs::read_to_string(folder.join("lean-toolchain")).ok());
-    found.unwrap_or_default().trim().to_string()
+/// Which Lean `lean` and `lake` mean in a project.
+pub struct Toolchain {
+    /// What the file `lean-toolchain` says, also in a folder above, as `elan` finds it. Empty if there is none.
+    pub named: String,
+    /// The name of a release if it is certain that this one is used, and otherwise what `lean` says about itself.
+    pub version: String,
+    pub is_named: bool,
+}
+
+impl Toolchain {
+    pub fn of(root: &Path) -> Result<Toolchain, String> {
+        let named = root.ancestors().find_map(|folder| std::fs::read_to_string(folder.join("lean-toolchain")).ok());
+        let named = named.unwrap_or_default().trim().to_string();
+        // The name of a release always means the same, and asking Lean takes longer than reading files. Names such as `stable`
+        // don't, and neither does a folder that somebody has linked.
+        if named.starts_with("leanprover/lean4:v") && uses_elan() && !is_overridden(root) {
+            return Ok(Toolchain { version: named.clone(), named, is_named: true });
+        }
+        let output =
+            Command::new("lean").arg("--version").current_dir(root).stdin(std::process::Stdio::null()).output();
+        let output = output.map_err(|problem| {
+            format!("can't run lean: {problem}. https://lean-lang.org/install says how to install Lean")
+        })?;
+        if !output.status.success() {
+            return Err(format!("lean: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(Toolchain { named, version, is_named: false })
+    }
+}
+
+/// Whether `lean` is the program of `elan` that chooses a version. Another one doesn't look at `lean-toolchain`.
+fn uses_elan() -> bool {
+    let folders = std::env::var_os("PATH");
+    let mut folders = folders.iter().flat_map(std::env::split_paths);
+    folders.find(|folder| folder.join("lean").is_file()).is_some_and(|folder| folder.join("elan").is_file())
+}
+
+/// Whether `elan` can have been told to use another version in this folder, whatever `lean-toolchain` says.
+fn is_overridden(root: &Path) -> bool {
+    if std::env::var_os("ELAN_TOOLCHAIN").is_some() {
+        return true;
+    }
+    let home = std::env::var_os("ELAN_HOME").map(PathBuf::from);
+    let Some(home) = home.or_else(|| Some(std::env::home_dir()?.join(".elan"))) else { return true };
+    let Ok(settings) = std::fs::read_to_string(home.join("settings.toml")) else { return false };
+    let Ok(settings) = DeTable::parse(&settings) else { return true };
+    let overrides = settings.get_ref().get("overrides").and_then(|value| value.get_ref().as_table());
+    overrides.is_some_and(|overrides| overrides.keys().any(|folder| root.starts_with(&**folder.get_ref())))
 }
 
 /// Which versions of Lean the worker is written and tested for.
@@ -424,39 +476,74 @@ fn check_version(version: &str) -> Result<(), String> {
 
 /// The folders of all packages that the manifest names, and whether each is a folder of the user.
 fn package_folders(root: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
-    let path = root.join("lake-manifest.json");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Vec::new()) };
-    let manifest: Value = serde_json::from_str(&text).map_err(|problem| format!("{}: {problem}", path.display()))?;
-    let packages = root.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
-    let folder = |package: &Value| {
-        let name = package["name"].as_str()?;
+    let (packages, entries) = manifest(root)?;
+    let folder = |(name, package): (String, Value)| {
         let folder = match package["type"].as_str() {
             Some("path") => root.join(package["dir"].as_str()?),
-            _ => packages.join(name),
+            _ => root.join(&packages).join(&name),
         };
-        Some((name.to_string(), folder, package["type"] == "path"))
+        Some((name, folder, package["type"] == "path"))
     };
-    Ok(manifest["packages"].as_array().into_iter().flatten().filter_map(folder).collect())
+    Ok(entries.into_iter().filter_map(folder).collect())
+}
+
+/// What the user can put in the place of packages without a change of the manifest.
+const OVERRIDES: &str = ".lake/package-overrides.json";
+
+/// The folder of downloaded packages, and what the manifest says about each package. Like Lake, this lets the overrides win.
+fn manifest(root: &Path) -> Result<(String, BTreeMap<String, Value>), String> {
+    let read = |name: &str| {
+        let path = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(Value::Null) };
+        serde_json::from_str(&text).map_err(|problem| format!("{}: {problem}", path.display()))
+    };
+    let [manifest, overrides] = [read("lake-manifest.json")?, read(OVERRIDES)?];
+    let mut entries = BTreeMap::new();
+    for entry in [&manifest, &overrides].into_iter().flat_map(|manifest| manifest["packages"].as_array()).flatten() {
+        if let Some(name) = entry["name"].as_str() {
+            entries.insert(name.to_string(), entry.clone());
+        }
+    }
+    Ok((manifest["packagesDir"].as_str().unwrap_or(".lake/packages").into(), entries))
 }
 
 /// How many of Lake's answers are kept. A build and a check of the same project are often called with other variables of
 /// Lake, in turns, and each question takes Lake seconds.
 const ANSWERS_KEPT: usize = 8;
 
-/// Says the same as long as Lake would say the same.
-fn key_of<'a>(root: &'a Path, packages: impl Iterator<Item = &'a Path>) -> Value {
-    let mut parts = vec![json!(DESCRIBE), json!(root)];
-    for folder in std::iter::once(root).chain(packages) {
-        let texts = CONFIGURATION_FILES.map(|name| std::fs::read_to_string(folder.join(name)).ok());
-        parts.push(json!([folder.canonicalize().ok(), texts]));
-    }
+/// Says the same as long as Lake would start in the same way. What it says depends on the files of the packages, too, but only
+/// Lake knows where these are. They are in `configuration_of`.
+fn key_of(root: &Path, version: &str) -> Value {
+    let names = CONFIGURATION_FILES.into_iter().chain([OVERRIDES]);
+    let texts: Vec<_> = names.map(|name| std::fs::read_to_string(root.join(name)).ok()).collect();
+    let mut parts = vec![json!(DESCRIBE), json!(root), json!(version), json!([root.canonicalize().ok(), texts])];
     for (name, value) in std::env::vars() {
-        if name.starts_with("LAKE") || name.starts_with("ELAN") {
+        if name.starts_with("LAKE") || name.starts_with("ELAN") || ["HOME", "XDG_CACHE_HOME"].contains(&name.as_str()) {
             parts.push(json!([name, value]));
         }
     }
     parts.sort_by_key(Value::to_string);
     format!("{:016x}", hash_of_text(&Value::from(parts).to_string())).into()
+}
+
+fn full_key(key: &Value, files: &Value) -> Value {
+    format!("{:016x}", hash_of_text(&json!([key, files]).to_string())).into()
+}
+
+/// The files that decide what Lake says about the packages, with their hashes, or null for one that isn't there.
+fn configuration_of(description: &Value) -> Value {
+    let mut files = Vec::new();
+    for package in description["packages"].as_array().into_iter().flatten().skip(1) {
+        let folder = PathBuf::from(package["folder"].as_str().unwrap_or_default());
+        files.extend(CONFIGURATION_FILES.map(|name| json!(folder.join(name))));
+        files.push(package["configFile"].clone());
+    }
+    files.into_iter().map(|file| json!([file, hash_of_file(&file)])).collect()
+}
+
+fn hash_of_file(path: &Value) -> Value {
+    let text = path.as_str().and_then(|path| std::fs::read(path).ok());
+    text.map_or(Value::Null, |text| format!("{:016x}", hash_of_bytes(&text)).into())
 }
 
 fn ask_lake(root: &Path) -> Result<Value, String> {
@@ -503,10 +590,7 @@ fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
     let text = |value: &Value| value.as_str().map(String::from);
     let path = |value: &Value| value.as_str().map(PathBuf::from);
     let hash = |value: &Value| u64::from_str_radix(value.as_str()?, 16).ok();
-    let manifest = std::fs::read_to_string(root.join("lake-manifest.json")).unwrap_or_default();
-    let manifest: Value = serde_json::from_str(&manifest).unwrap_or_default();
-    let local = manifest["packages"].as_array().into_iter().flatten().filter(|package| package["type"] == "path");
-    let local: Vec<&str> = local.filter_map(|package| package["name"].as_str()).collect();
+    let (_, entries) = manifest(root).ok()?;
     let mut packages = Vec::new();
     let mut libraries = Vec::new();
     for (number, package) in description["packages"].as_array()?.iter().enumerate() {
@@ -516,7 +600,8 @@ fn parse(root: &Path, key: &Value, description: &Value) -> Option<Workspace> {
             id_text: text(&package["idText"])?,
             id_hash: hash(&package["idHash"])?,
             folder: path(&package["folder"])?,
-            is_local: number == 0 || local.contains(&package["name"].as_str()?),
+            is_local: number == 0
+                || entries.get(package["name"].as_str()?).is_some_and(|entry| entry["type"] == "path"),
             compiled: path(&package["compiled"])?,
             code: path(&package["code"])?,
             default_targets: texts(&package["defaultTargets"])?,

@@ -455,7 +455,7 @@ fn build_with(
     if targets.is_empty() {
         return Ok((Summary { unfinished: homeless, elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
-    let plan = kept.plans.read(&workspace, &targets, &cache, cores.now().max(1))?;
+    let plan = kept.plans.read(&workspace, &targets, &request.settings.arguments, &cache, cores.now().max(1))?;
     let log_path = folder.join("log.jsonl");
     let log = at(File::create(&log_path), &log_path)?;
     let count = plan.modules.len();
@@ -858,7 +858,7 @@ impl Build<'_> {
                     }
                     Ok(State::Taken(interface, note)) => {
                         let name = self.name(module).to_string();
-                        self.forget_fault(module);
+                        self.forget_fault(module, note.inputs);
                         let entry = json!({"step": "from the store", "module": name, "checkedBy": note.checked_by});
                         problem = problem.and(self.write_log(&entry));
                         self.notes.insert(name.clone(), note);
@@ -903,11 +903,13 @@ impl Build<'_> {
             return Ok(State::Open(None));
         }
         let new = self.new_folder(module)?;
-        let entry = match store.take(self.name(module), inputs, &self.kind(module).describe(), &new) {
+        let mut entry = match store.take(self.name(module), inputs, &self.kind(module).describe(), &new) {
             Ok(Some(entry)) => entry,
             Ok(None) => return Ok(State::Open(None)),
             Err(damage) => return Ok(State::Open(Some(damage))),
         };
+        // The store has files with other arguments under other names.
+        entry.note.arguments.clone_from(&self.request.settings.arguments);
         add_note(&self.request.root, self.name(module), &entry.note)?;
         self.place_files(module, inputs, &entry.outputs, &entry.log)?;
         let path = self.recording_path(module);
@@ -1771,6 +1773,7 @@ impl Build<'_> {
             milliseconds,
             made_by: FORMAT,
             checked_by: self.request.settings.worker_version(),
+            arguments: self.request.settings.arguments.clone(),
             replayed: details["replayed"].as_u64().unwrap_or(0),
             has_incomplete_uses: !recordings.iter().all(Recording::has_all_uses),
             files_read: files.collect::<Option<_>>().ok_or("unreadable names of files")?,
@@ -1832,7 +1835,7 @@ impl Build<'_> {
         let file = source.path.strip_prefix(&self.plan.package(module).folder).unwrap_or(&source.path);
         let log: Vec<Value> = messages.iter().filter_map(|message| to_log_entry(message, file)).collect();
         self.place_files(module, inputs, &outputs, &log)?;
-        self.forget_fault(module);
+        self.forget_fault(module, inputs.hash);
         let _ = std::fs::remove_dir_all(&new);
         self.summary.built += 1;
         self.finish(module, inputs.interface(outputs.parts.clone()))?;
@@ -1864,10 +1867,10 @@ impl Build<'_> {
     }
 
     /// A module was built again, or replaced by one from the store.
-    fn forget_fault(&mut self, module: usize) {
-        if self.plan.faulty.contains_key(self.name(module)) {
-            let name = self.name(module).to_string();
-            Arc::make_mut(&mut self.plan).faulty.remove(&name);
+    fn forget_fault(&mut self, module: usize, inputs: u64) {
+        let name = self.name(module).to_string();
+        if self.plan.faulty.has(&name, inputs) {
+            Arc::make_mut(&mut self.plan).faulty.forget(&name, inputs);
         }
     }
 
@@ -2053,8 +2056,14 @@ impl Build<'_> {
             let could_read = |&m: &usize| self.plan.is_own(m) && self.plan.modules[m].source.hides_something;
             let is_known = !self.plan.closure(module).iter().any(could_read);
             let hash = if is_known { inputs.hash } else { 0 };
-            let note =
-                Note { inputs: hash, made_by: FORMAT, checked_by: "lean".into(), milliseconds, ..Note::default() };
+            let note = Note {
+                inputs: hash,
+                made_by: FORMAT,
+                checked_by: "lean".into(),
+                arguments: self.request.settings.arguments.clone(),
+                milliseconds,
+                ..Note::default()
+            };
             if self.take_files(module, &inputs, is_accepted, messages)?.is_some() {
                 self.notes.insert(name, note);
             }
@@ -2075,7 +2084,10 @@ impl Build<'_> {
         let output_path = new.join("M.messages");
         let output = at(File::create(&output_path), &output_path)?;
         let mut command = Command::new(self.plan.workspace.system_root.join("bin/lean"));
-        command.args(&kind.arguments).arg(&self.plan.modules[module].source.path);
+        command
+            .args(&self.request.settings.arguments)
+            .args(&kind.arguments)
+            .arg(&self.plan.modules[module].source.path);
         for (flag, extension) in [("-o", "olean"), ("-i", "ilean"), ("-c", "c")] {
             command.arg(flag).arg(new.join(format!("M.{extension}")));
         }

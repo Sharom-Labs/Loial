@@ -36,6 +36,7 @@ def describePackage (isRoot : Bool) (package : Package) : Json :=
   ("idText", s!"{package.id?}"),
   ("idHash", (pureHash package.id?).hex),
   ("folder", toString package.dir),
+  ("configFile", toString package.configFile),
   ("compiled", toString package.leanLibDir),
   ("code", toString package.irDir),
   ("defaultTargets", names package.defaultTargets),

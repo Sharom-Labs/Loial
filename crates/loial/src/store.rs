@@ -314,6 +314,7 @@ impl Store {
                 replayed: number("replayed")?,
                 has_incomplete_uses: entry["hasIncompleteUses"].as_bool().ok_or("unreadable")?,
                 files_read: Vec::new(),
+                arguments: Vec::new(),
             },
             has_recordings: recordings.is_some(),
         })

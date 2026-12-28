@@ -925,6 +925,15 @@ refuses an import unless they are the same. Loial took the first. Now it refuses
 name. If a project has a module `Std.More`, then Lean doesn't find its own modules of `Std` once that one is built, and Lake's build fails.
 Loial's worker finds both, so `loial check` accepted such files. Now names that begin with `Init`, `Std`, `Lean`, or `Lake` are refused.
 
+**What Lake's answer about a project depends on.** Loial asks Lake once and keeps the answer. The key has the texts of the project's own
+configuration files, `package-overrides.json`, Lake's variables, and the version of Lean in effect. A name of a release in
+`lean-toolchain` is enough for the latter if `lean` is that of `elan` and no override is set for the folder. In all other cases, `lean`
+is asked each time. Where the packages are, only Lake knows: a package can be in a subfolder of its repository, and its lakefile can
+have any name. So the answer itself names these files, and Loial keeps it only as long as their hashes are the same.
+
+**`lean_arguments`.** Lake's key for a file doesn't contain them, because Lake doesn't know them. So Loial's note about each file says
+with which ones it was built. A file with others isn't finished. If the project has any, a file without a note isn't either.
+
 ## Checking while editing
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.

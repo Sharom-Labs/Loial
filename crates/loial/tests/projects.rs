@@ -8,7 +8,6 @@ mod common;
 use common::project::{Project, library};
 use common::worker_folder;
 use serde_json::json;
-use std::path::PathBuf;
 
 const RIGHT: &str = "theorem sum : 1 + 1 = 2 := by decide\n";
 const WRONG: &str = "theorem sum : 1 + 1 = 3 := by decide\n";
@@ -180,4 +179,40 @@ fn names_that_differ_in_upper_and_lower_case() {
     assert!(!project.lake(&["build"]));
     project.expect("build", 2, &["no package has the module x"]);
     project.expect("check P.lean", 1, &["no package has the module x"]);
+}
+
+/// As Lake does, for files and folders.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn links_are_followed() {
+    use std::os::unix::fs::symlink;
+    let project = Project::new("links", "defaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n");
+    let at = |name: &str| project.0.join(name);
+    project.write("P/B.lean", RIGHT);
+    project.write("shared/A.lean", RIGHT);
+    symlink("../shared/A.lean", at("P/A.lean")).unwrap();
+    symlink("..", at("P/loop")).unwrap();
+    project.expect("build", 0, &["2 files, 2 built"]);
+    project.expect("check P/A.lean", 0, &["checked P/A.lean"]);
+    project.write("shared/A.lean", WRONG);
+    project.expect("check P/A.lean", 1, &["rejected P/A.lean"]);
+    project.expect("build", 1, &["P/A.lean:1:"]);
+    project.expect("build P/A.lean", 1, &["P/A.lean:1:"]);
+    std::fs::remove_file(at("P/loop")).unwrap();
+    assert_eq!(project.run("lake", &["build"]).0, 1);
+    project.write("shared/A.lean", RIGHT);
+    // A folder outside of the project, and one that begins with a dot.
+    let other = project.0.with_extension("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("C.lean"), WRONG).unwrap();
+    symlink(&other, at("P/D")).unwrap();
+    project.expect("build", 1, &["P/D/C.lean:1:"]);
+    project.expect("check P/D/C.lean", 1, &["rejected P/D/C.lean"]);
+    assert_eq!(project.run("lake", &["build"]).0, 1);
+    std::fs::remove_file(at("P/D")).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+    project.expect("build", 0, &["2 files"]);
+    project.write("P/.hidden/E.lean", WRONG);
+    assert_eq!(project.run("lake", &["build"]).0, 1);
+    project.expect("build", 1, &["hidden"]);
 }

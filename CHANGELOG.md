@@ -41,6 +41,15 @@ These are the changes since the last published commit, ce88282:
 - **`--since` and `loial check` without files could leave out changes without a word.** For a deleted or renamed file, the files that import
   it are built now, so the build fails as with Lake. A changed file that belongs to no library is named, and the exit code is 2. Changes
   in packages in the project's folder count. Changed files of other projects below the folder are named.
+- Links to files and folders are followed, as Lake does. `loial build` left them out without a word. The same holds for files in folders
+  whose names begin with a dot.
+- **Old results could stay after a change outside of the project's files.** Now everything counts that decides which Lean and which packages
+  are used: `lean-toolchain` in a folder above, an override or the default version of `elan`, another `lean` on the path,
+  `.lake/package-overrides.json`, and lakefiles of packages with other names. Before, Loial could go on with the earlier version, or stop
+  with "the worker was built for" another one.
+- **`lean_arguments` in `loial.toml` counted only for files that were built anyway.** Now a change of them makes all files of the project
+  out of date, and files that Lake has built don't count if there are any, because Lake doesn't know these arguments. Files that a `lean`
+  process checks get them, too.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

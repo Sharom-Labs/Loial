@@ -5,7 +5,7 @@
 
 use crate::lake::hash_of_text;
 use crate::resident::{folder_of_user, private_folder};
-use crate::workspace::toolchain_of;
+use crate::workspace::Toolchain;
 use serde_json::json;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -83,10 +83,7 @@ fn finished(folder: &Path) -> Option<PathBuf> {
 
 /// Finds the worker for the project, and builds it if it isn't there.
 pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
-    let toolchain = toolchain_of(root);
-    // The name of a release always means the same, and asking Lean takes longer than reading a file.
-    let is_fixed = toolchain.starts_with("leanprover/lean4:") && std::env::var_os("ELAN_TOOLCHAIN").is_none();
-    let version = if is_fixed { toolchain.clone() } else { version_of_lean(root)? };
+    let Toolchain { version, is_named, .. } = Toolchain::of(root)?;
     let key = format!("{:016x}", hash_of_text(&json!([version, SOURCES]).to_string()));
     // Every compiled worker has a folder of its own.
     let usual = cache_folder().map(|folder| folder.join("workers"));
@@ -119,10 +116,20 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
         std::fs::create_dir_all(path.parent().unwrap_or(&folder)).map_err(at)?;
         std::fs::write(path, text).map_err(at)?;
     }
-    if !toolchain.is_empty() {
-        std::fs::write(folder.join("lean-toolchain"), &toolchain).map_err(at)?;
+    let mut command = Command::new("lake");
+    if is_named {
+        std::fs::write(folder.join("lean-toolchain"), &version).map_err(at)?;
+    } else {
+        // What `elan` chooses for the project's folder isn't what it would choose here.
+        let output = Command::new("lean").arg("--print-prefix").current_dir(root).output();
+        let output = output.map_err(|problem| format!("can't run lean: {problem}"))?;
+        let prefix = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        command = Command::new(prefix.join("bin/lake"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let folders = std::iter::once(prefix.join("bin")).chain(std::env::split_paths(&path));
+        command.env("PATH", std::env::join_paths(folders).map_err(|problem| problem.to_string())?);
     }
-    let output = Command::new("lake").arg("build").current_dir(&folder).stdin(Stdio::null()).output();
+    let output = command.arg("build").current_dir(&folder).stdin(Stdio::null()).output();
     let output = output.map_err(|problem| format!("can't run lake: {problem}"))?;
     let worker = folder.join(".lake/build/bin/loial-worker");
     if !output.status.success() || !worker.is_file() {
@@ -138,12 +145,6 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     }
     std::fs::write(folder.join("done"), "").map_err(at)?;
     Ok(worker)
-}
-
-fn version_of_lean(root: &Path) -> Result<String, String> {
-    let output = Command::new("lean").arg("--version").current_dir(root).output();
-    let output = output.map_err(|problem| format!("can't run lean: {problem}"))?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]

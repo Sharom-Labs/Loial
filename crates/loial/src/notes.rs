@@ -27,6 +27,8 @@ pub struct Note {
     pub replayed: u64,
     /// Whether some of these recordings are of a version that didn't note all modules that a text uses.
     pub has_incomplete_uses: bool,
+    /// `lean_arguments` of the project at that time. Lake doesn't know them, so its record doesn't depend on them.
+    pub arguments: Vec<String>,
     /// Other files that were read, with the hashes of their content.
     pub files_read: Vec<(PathBuf, u64)>,
 }
@@ -43,7 +45,8 @@ fn notes_to_json(notes: &BTreeMap<String, Note>) -> String {
                 files,
                 note.made_by,
                 note.has_incomplete_uses,
-                note.checked_by
+                note.checked_by,
+                note.arguments
             ]),
         )
     });
@@ -62,6 +65,7 @@ fn notes_from_json(text: &str) -> Option<BTreeMap<String, Note>> {
             // The versions that didn't write it had only such recordings.
             has_incomplete_uses: note[5].as_bool().unwrap_or(note[2].as_u64()? > 0),
             checked_by: note[6].as_str().unwrap_or_default().into(),
+            arguments: note[7].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect(),
             files_read: note[3].as_array()?.iter().map(file).collect::<Option<_>>()?,
         })
     };
@@ -76,6 +80,11 @@ fn path_in(root: &Path) -> PathBuf {
 /// Notes of a build that hasn't ended, one line for each file. It can have been killed.
 fn journal_in(root: &Path) -> PathBuf {
     root.join(".lake/build/loial/files.new.jsonl")
+}
+
+/// Where all notes of a project are.
+pub fn files(root: &Path) -> [PathBuf; 2] {
+    [path_in(root), journal_in(root)]
 }
 
 pub fn read_notes(root: &Path) -> BTreeMap<String, Note> {
@@ -105,8 +114,36 @@ pub fn write_notes(root: &Path, notes: &BTreeMap<String, Note>) -> Result<(), St
     Ok(())
 }
 
-/// Files of versions with a mistake, with their `Inputs::hash` at that time.
-pub fn read_faulty(root: &Path) -> HashMap<String, u64> {
-    let notes = read_notes(root).into_iter().filter(|(_, note)| note.made_by != FORMAT);
-    notes.map(|(module, note)| (module, note.inputs)).collect()
+/// Which compiled files of a project don't count although Lake would take them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Faulty {
+    /// Files of versions of Loial with a mistake, or that were built with other `lean_arguments`, with their `Inputs::hash` at
+    /// that time.
+    wrong: HashMap<String, u64>,
+    /// If the project has `lean_arguments`, the files that were built with them. Lake hasn't used them, so no others count.
+    right: Option<HashMap<String, u64>>,
+}
+
+impl Faulty {
+    pub fn read(root: &Path, arguments: &[String]) -> Faulty {
+        let is_right = |note: &Note| note.made_by == FORMAT && note.arguments == arguments;
+        let notes = read_notes(root).into_iter();
+        let (right, wrong): (Vec<_>, Vec<_>) = notes.partition(|(_, note)| is_right(note));
+        let inputs =
+            |notes: Vec<(String, Note)>| notes.into_iter().map(|(module, note)| (module, note.inputs)).collect();
+        Faulty { wrong: inputs(wrong), right: (!arguments.is_empty()).then(|| inputs(right)) }
+    }
+
+    pub fn has(&self, module: &str, inputs: u64) -> bool {
+        self.wrong.get(module) == Some(&inputs)
+            || self.right.as_ref().is_some_and(|right| right.get(module) != Some(&inputs))
+    }
+
+    /// The module was built again, or replaced by one from the store.
+    pub fn forget(&mut self, module: &str, inputs: u64) {
+        self.wrong.remove(module);
+        if let Some(right) = &mut self.right {
+            right.insert(module.into(), inputs);
+        }
+    }
 }

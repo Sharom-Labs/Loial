@@ -185,6 +185,8 @@ pub struct Service {
     running: Option<Running>,
     /// For each module, the last version that a worker has made.
     made: BTreeMap<String, Made>,
+    /// `lean_arguments` for all of these.
+    arguments: Vec<String>,
     findings: Option<KnownFindings>,
     /// Modules with compiled files in which proofs were replayed. This is read only if a check depends on it.
     replayed: BTreeSet<String>,
@@ -315,6 +317,7 @@ impl Service {
             cores: SharedCores::alone(1),
             running: None,
             made: BTreeMap::new(),
+            arguments: Vec::new(),
             findings: None,
             replayed: BTreeSet::new(),
             recordings: RecordingIndex::default(),
@@ -383,6 +386,10 @@ impl Service {
         self.take_turn(request.is_short(), &request.settings, asker)?;
         let mut reports = Vec::new();
         let mut started = request.started;
+        if self.arguments != request.settings.arguments {
+            self.arguments.clone_from(&request.settings.arguments);
+            self.made.clear();
+        }
         let mut files = request.files.clone();
         if !request.gone.is_empty() {
             files.extend(self.importers_of_gone(request, asker)?);
@@ -487,7 +494,8 @@ impl Service {
         let workspace = Arc::new(workspace);
         let jobs = self.cores.now();
         // An import that doesn't exist or can't be read is a mistake in the sources, at any depth.
-        let plan = self.plans.read(&workspace, std::slice::from_ref(&target), &self.cache, jobs);
+        let plan =
+            self.plans.read(&workspace, std::slice::from_ref(&target), &request.settings.arguments, &self.cache, jobs);
         let plan = plan.map_err(|problem| Problem::Failed(Some(problem)))?;
         self.laps.end("imports of all files");
         let mut check = Check { seen: Seen::new(plan), request, is_exact, asker, report };
@@ -783,7 +791,7 @@ impl Service {
         if importers.len() < 2 {
             return Ok(());
         }
-        let plan = match self.plans.read(&workspace, &importers, &self.cache, jobs) {
+        let plan = match self.plans.read(&workspace, &importers, &check.request.settings.arguments, &self.cache, jobs) {
             Ok(plan) => plan,
             Err(problem) if check.request.importers => {
                 return Err(Problem::Failed(Some(format!("a file that imports it is wrong: {problem}"))));

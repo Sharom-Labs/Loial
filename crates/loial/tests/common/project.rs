@@ -4,16 +4,18 @@
 use super::settings::{end, isolated, usual_settings};
 use super::worker_folder;
 use serde_json::json;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub struct Project(pub PathBuf);
+/// The folder, and variables for all programs.
+pub struct Project(pub PathBuf, Vec<(String, OsString)>);
 
 impl Project {
     pub fn new(name: &str, lakefile: &str) -> Project {
         let folder = std::env::temp_dir().join(format!("loial-projects-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let project = Project(folder.canonicalize().unwrap());
+        let project = Project(folder.canonicalize().unwrap(), Vec::new());
         std::fs::write(project.settings(), usual_settings(&project.0, &json!({}))).unwrap();
         std::fs::copy(worker_folder().join("lean-toolchain"), project.0.join("lean-toolchain")).unwrap();
         project.write("lakefile.toml", &format!("name = \"p\"\n{lakefile}"));
@@ -22,6 +24,10 @@ impl Project {
 
     pub fn settings(&self) -> PathBuf {
         self.0.with_extension("settings.toml")
+    }
+
+    pub fn set(&mut self, variable: &str, value: OsString) {
+        self.1.push((variable.into(), value));
     }
 
     pub fn write(&self, name: &str, text: &str) {
@@ -37,6 +43,7 @@ impl Project {
             .env("LOIAL_JOBS", "2")
             .env_remove("ELAN_TOOLCHAIN")
             .env("GIT_CEILING_DIRECTORIES", self.0.parent().unwrap());
+        command.envs(self.1.iter().cloned());
         let output = command.args(arguments).output().unwrap();
         let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         eprintln!("{program} {arguments:?}: {:?}\n{text}", output.status);

@@ -26,7 +26,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -238,13 +238,25 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
     u8::try_from(code).map_err(|problem| problem.to_string())
 }
 
-/// A file that a command names.
+/// A file that a command names. Links below the project's folder stay, because the module has the name of the link.
 pub fn find_file(file: &Path) -> Result<PathBuf, String> {
-    let found = file.canonicalize().map_err(|problem| format!("{}: {problem}", file.display()))?;
+    let at = |problem: std::io::Error| format!("{}: {problem}", file.display());
+    let found = file.canonicalize().map_err(at)?;
     if found.is_dir() {
         return Err(format!("{} is a folder. Name the files", file.display()));
     }
-    Ok(found)
+    let mut path = std::path::absolute(file).map_err(at)?;
+    // What `..` means depends on the links before it.
+    if let Some(last) = path.components().collect::<Vec<_>>().iter().rposition(|part| *part == Component::ParentDir) {
+        let start: PathBuf = path.components().take(last + 1).collect();
+        path = start.canonicalize().map_err(at)?.join(path.components().skip(last + 1).collect::<PathBuf>());
+    }
+    let Ok(root) = project_root(&path) else { return Ok(found) };
+    let Ok(rest) = path.strip_prefix(&root) else { return Ok(found) };
+    let named = root.canonicalize().map_err(at)?.join(rest);
+    // The system can take small and capital letters as the same. The module has those of the file.
+    let is_same = named.to_string_lossy().to_lowercase() == found.to_string_lossy().to_lowercase();
+    Ok(if is_same { found } else { named })
 }
 
 /// What decides which programs a process finds, and what they do. The whole `PATH` would be too much, because it often
@@ -259,7 +271,7 @@ fn environment() -> Vec<String> {
     };
     let variables = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value));
     let mut found: Vec<String> = variables
-        .filter(|(name, _)| is_relevant(name) || name == "HOME")
+        .filter(|(name, _)| is_relevant(name) || ["HOME", "XDG_CACHE_HOME"].contains(&name.as_str()))
         .map(|(name, value)| format!("{name}={value:?}"))
         .collect();
     found.sort_unstable();
