@@ -71,7 +71,7 @@ impl Twins {
     }
 
     pub fn check(&self, arguments: &[&str]) -> (i32, String) {
-        self.run(&[&["check"], arguments, &["-j", "2"]].concat())
+        self.run(&[&["check", "--strict"], arguments, &["-j", "2"]].concat())
     }
 
     pub fn run(&self, arguments: &[&str]) -> (i32, String) {

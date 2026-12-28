@@ -7,6 +7,9 @@ use std::path::Path;
 
 pub const NOT_CHECKED: u8 = 2;
 
+/// The result of a file without errors that isn't proved. It must not look like that of one that is.
+const ACCEPTED: &str = "accepted";
+
 /// Longer messages are cut, unless the user wants all of it.
 const LINES: usize = 40;
 const CHARACTERS: usize = 4000;
@@ -33,10 +36,13 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         "file": report.file.strip_prefix(root).unwrap_or(&report.file),
         "result": match report.verdict {
             Verdict::Passed => "checked",
+            Verdict::Unproved => ACCEPTED,
             Verdict::Failed => "rejected",
             Verdict::Incomplete => "not checked",
         },
         "reason": report.reason,
+        "strict": report.strict,
+        "unproved": report.unproved,
         "messages": messages,
         "hints": report.hints,
         "declarations": report.declarations,
@@ -55,6 +61,7 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
             "checked": report.importers_checked,
             "failed": report.importers_failed,
             "open": report.importers_open,
+            "unproved": report.importers_unproved,
         },
     })
 }
@@ -76,7 +83,8 @@ pub fn render(reports: &Value, style: Style) -> (String, u8) {
     // The first word has to fit the exit code.
     reports.sort_by_key(|report| match code_of(report) {
         1 => 0,
-        0 => 2,
+        0 if report["result"] == ACCEPTED => 2,
+        0 => 3,
         _ => 1,
     });
     let mut text = String::new();
@@ -92,7 +100,7 @@ pub fn render(reports: &Value, style: Style) -> (String, u8) {
 
 fn code_of(report: &Value) -> u8 {
     match report["result"].as_str() {
-        Some("checked") => 0,
+        Some("checked" | ACCEPTED) => 0,
         Some("rejected") => 1,
         _ => NOT_CHECKED,
     }
@@ -111,6 +119,14 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
     let mut parts = Vec::new();
     if let Some(reason) = report["reason"].as_str() {
         parts.push(reason.to_string());
+    }
+    let gaps = |list: &Value| {
+        let entries = list.as_array().into_iter().flatten();
+        let describe = |entry: &Value| Some(format!("{} has {}", entry[0].as_str()?, entry[1].as_str()?));
+        short_list(&json!(entries.filter_map(describe).collect::<Vec<_>>()), style)
+    };
+    if report["result"] == ACCEPTED {
+        parts.push(format!("no errors, but {} (--strict rejects that)", gaps(&report["unproved"])));
     }
     match (code_of(report), count("error")) {
         (0, _) => {
@@ -148,6 +164,9 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
     if number(&importers["open"]) > 0 {
         let files = plural(number(&importers["open"]), "importer");
         parts.push(format!("not checked: {files} that could see a change (--importers checks them)"));
+    }
+    if importers["unproved"].as_array().is_some_and(|list| !list.is_empty()) && report["strict"] != true {
+        parts.push(format!("and what imports it: {}", gaps(&importers["unproved"])));
     }
     let warnings = count("warning");
     if warnings > 0 && !style.full {
@@ -222,6 +241,8 @@ mod tests {
         assert_eq!(code_and_start(&["checked", "checked"]), (0, "checked".into()));
         assert_eq!(code_and_start(&["checked", "not checked", "rejected"]), (1, "rejected".into()));
         assert_eq!(code_and_start(&["checked", "not checked"]), (2, "not checked".into()));
+        assert_eq!(code_and_start(&["checked", "accepted"]), (0, "accepted".into()));
+        assert_eq!(code_and_start(&["accepted", "not checked"]), (2, "not checked".into()));
         assert_eq!(code_and_start(&["checked", "something new"]).0, 2);
         let (text, code) = render(&json!([]), Style::default());
         assert!(code == 2 && text.starts_with("not checked"), "{text}");

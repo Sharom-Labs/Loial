@@ -158,6 +158,7 @@ pub struct Question {
     pub files: Vec<PathBuf>,
     pub limit: Duration,
     pub fresh: bool,
+    pub strict: bool,
     pub importers: bool,
     pub jobs: Option<String>,
     pub style: Style,
@@ -193,7 +194,7 @@ fn ask(question: &Question) -> Result<Value, String> {
     let settings = Settings::read(&root, question.jobs.as_deref())?;
     let request = json!({
         "command": "check", "root": root, "files": files, "limit": question.limit.as_millis() as u64, "fresh": question.fresh,
-        "importers": question.importers, "jobs": settings.jobs.count(), "started": started,
+        "importers": question.importers, "strict": question.strict, "jobs": settings.jobs.count(), "started": started,
     });
     // What nothing earlier may decide has a process that no other worktree uses.
     let is_shared = settings.has_server && !question.fresh;
@@ -211,7 +212,7 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
     let question = json!({
         "command": "build", "root": request.root, "targets": files, "since": since, "importers": request.importers, "fresh": request.fresh,
         "recordings": recordings, "recordingsFrom": request.recordings_from, "jobs": request.settings.jobs.count(), "here": here, "json": json,
-        "store": request.settings.store.name(),
+        "store": request.settings.store.name(), "strict": request.settings.strict,
     });
     let served = (!request.settings.has_server).then_some(request.root.as_path());
     let answers = request_from(served, &request.root, &question)?;
@@ -921,6 +922,7 @@ fn build_for(
 ) -> Result<Value, String> {
     let texts = |field: &str| request[field].as_array().into_iter().flatten().filter_map(|text| text.as_str());
     let jobs = request["jobs"].as_u64().ok_or("the request has no jobs")?;
+    let settings = Settings::read(&project.root, Some(&jobs.to_string()))?;
     let build = BuildRequest {
         root: project.root.clone(),
         targets: match request["since"].as_str() {
@@ -932,9 +934,10 @@ fn build_for(
         recordings_from: request["recordingsFrom"].as_str().map(PathBuf::from),
         fresh: request["fresh"] == true,
         settings: Settings {
+            strict: request["strict"] == true || settings.strict,
             // The process that asks has read its own environment, and this one may have another.
             store: StoreMode::from_name(request["store"].as_str().unwrap_or_default())?,
-            ..Settings::read(&project.root, Some(&jobs.to_string()))?
+            ..settings
         },
     };
     let say = |line: &str| {
@@ -988,7 +991,9 @@ fn check_for(
             newest.insert(file.clone(), connection.number);
         }
     }
-    let settings = Settings::read(&project.root, Some(&number("jobs")?.to_string()))?;
+    let mut settings = Settings::read(&project.root, Some(&number("jobs")?.to_string()))?;
+    // Only this request counts, and nothing that was asked before.
+    settings.strict |= request["strict"] == true;
     let check = CheckRequest {
         files: connection.files.clone(),
         limit: Duration::from_millis(number("limit")?),

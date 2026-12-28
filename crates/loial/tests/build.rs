@@ -150,7 +150,7 @@ impl Project {
     }
 
     fn loial(&self, arguments: &[&str]) -> (i32, Value) {
-        let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "--json"], arguments].concat());
+        let output = self.run(env!("CARGO_BIN_EXE_loial"), &[&["build", "--json", "--strict"], arguments].concat());
         let text = String::from_utf8_lossy(&output.stdout);
         let answer: Value = serde_json::from_str(&text).unwrap_or_default();
         eprintln!("{text}{}", String::from_utf8_lossy(&output.stderr));

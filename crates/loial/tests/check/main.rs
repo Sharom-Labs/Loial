@@ -144,7 +144,7 @@ impl Project {
 
     /// The exit code and the output.
     fn check(&self, arguments: &[&str]) -> (i32, String) {
-        read(self.loial(&[&["check"], arguments].concat()).output().unwrap())
+        read(self.loial(&[&["check", "--strict"], arguments].concat()).output().unwrap())
     }
 
     /// Lean's own opinion of a file, with its imports as they are now.

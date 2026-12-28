@@ -20,7 +20,7 @@ pub fn findings_from_json(list: &Value) -> Findings {
     list.as_array().into_iter().flatten().filter_map(entry).collect()
 }
 
-/// Why something doesn't count as proved. The project's settings can allow some axioms, but never `sorry`.
+/// Why something doesn't count as proved, with the names. The project's settings can allow some axioms, but never `sorry`.
 pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
     let is_open = |axiom: &String| axiom == "sorryAx";
     let open: Vec<&str> =
@@ -43,9 +43,8 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
         }
     }
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
-    (!others.is_empty()).then(|| {
-        format!("rests on additional axioms: {}. `allowed_axioms` in loial.toml allows some.", some_of(&others))
-    })
+    (!others.is_empty())
+        .then(|| format!("additional axioms: {}. `allowed_axioms` in loial.toml allows some", some_of(&others)))
 }
 
 fn some_of(names: &[&str]) -> String {

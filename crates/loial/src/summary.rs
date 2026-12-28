@@ -21,6 +21,9 @@ pub fn summary_to_json(summary: &Summary) -> String {
     });
     let result = json!({
         "ok": summary.exit_code() == 0,
+        // Without `strict`, a build can be ok without that.
+        "proved": summary.unfinished.is_empty() && summary.waiting.is_empty() && summary.unproved.is_empty(),
+        "strict": summary.strict,
         "files": summary.files,
         "finishedBefore": summary.finished_before,
         "built": summary.built,
@@ -53,10 +56,10 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
         lines.push(format!("{hidden} more files failed; --json lists them"));
     }
     for (file, reason) in summary.unproved.iter().take(FILES) {
-        lines.push(format!("{}: {reason}", file.strip_prefix(here).unwrap_or(file).display()));
+        lines.push(format!("{}: has {reason}", file.strip_prefix(here).unwrap_or(file).display()));
     }
     if summary.unproved.len() > FILES {
-        lines.push(format!("{} more files aren't proved; --json lists them", summary.unproved.len() - FILES));
+        lines.push(format!("{} more files have such gaps; --json lists them", summary.unproved.len() - FILES));
     }
     if let Some(first) = summary.waiting.first() {
         lines.push(format!("{} files wait for these, such as {first}", summary.waiting.len()));
@@ -76,7 +79,10 @@ pub fn summary_to_text(summary: &Summary, here: &Path) -> String {
     let failed = summary.unfinished.len();
     let state = match (failed, summary.unproved.len()) {
         (0, 0) => "finished".to_string(),
-        (0, unproved) => format!("built, but {unproved} not proved"),
+        (0, count) if summary.strict => format!("built, but {count} not proved"),
+        (0, count) => {
+            format!("built, but {count} files have `sorry` or axioms that aren't allowed (--strict rejects that)")
+        }
         _ => format!("{failed} failed"),
     };
     let warnings = if summary.warnings == 0 { String::new() } else { format!(", {} warnings", summary.warnings) };

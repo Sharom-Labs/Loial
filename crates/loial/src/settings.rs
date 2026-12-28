@@ -15,6 +15,7 @@ use std::time::Duration;
 pub const PROJECT_FILE: &str = "loial.toml";
 
 const PROJECT_NAMES: &[Name] = &[
+    Name { table: "", key: "strict", kind: Kind::Flag },
     Name { table: "", key: "allowed_axioms", kind: Kind::Texts },
     Name { table: "", key: "lean_arguments", kind: Kind::Texts },
     Name { table: "", key: "jobs", kind: Kind::Count },
@@ -25,6 +26,9 @@ pub struct Settings {
     pub jobs: Jobs,
     /// Options for every file, such as `-DmaxHeartbeats=0`.
     pub arguments: Vec<String>,
+    /// Whether `sorry` and axioms that aren't allowed are errors. The project can set it, and a command can add it, but none can
+    /// take it away.
+    pub strict: bool,
     /// Axioms that proofs may rest on, besides the three of Lean's library. A `*` at the end stands for any rest.
     pub axioms: Vec<String>,
     /// Other folders in which Lake has built a version of the project. Only their compiled files are read.
@@ -78,6 +82,7 @@ impl Settings {
             Some(Value::Count(count)) => json!(count),
             _ => json!(null),
         };
+        let strict = matches!(project.get(&("", "strict")), Some(Value::Flag(true)));
         let store = StoreMode::from_name(&machine.text("store", "mode").unwrap_or_default())?;
         // A project whose files are to be checked in its own folder stays one, whatever the variable says.
         let is_this = |folder: &String| Path::new(folder).canonicalize().is_ok_and(|folder| folder == root);
@@ -90,6 +95,7 @@ impl Settings {
             earlier_workers: EarlierWorkers::decided(),
             jobs: Jobs::choose(jobs, std::env::var(VARIABLE).ok().as_deref(), &project_jobs)?,
             arguments,
+            strict,
             axioms,
             compiled: machine.texts("checks", "use_compiled_files_of").into_iter().map(PathBuf::from).collect(),
             worker: folder("worker", "program"),

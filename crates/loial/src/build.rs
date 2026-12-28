@@ -110,7 +110,9 @@ pub struct Summary {
     pub incomplete_uses: Vec<String>,
     /// Why recordings of another checkout were of no use.
     pub recordings_problem: Option<String>,
-    /// Finished files that rest on `sorry` or additional axioms.
+    /// Whether that is an error.
+    pub strict: bool,
+    /// Finished files with `sorry` or additional axioms.
     pub unproved: Vec<(PathBuf, String)>,
     /// Files that import something unfinished.
     pub waiting: Vec<String>,
@@ -133,7 +135,7 @@ impl Summary {
 
     pub fn exit_code(&self) -> u8 {
         let is_rejected = |file: &Unfinished| file.reason.is_none();
-        if !self.unproved.is_empty() || self.unfinished.iter().any(is_rejected) {
+        if self.strict && !self.unproved.is_empty() || self.unfinished.iter().any(is_rejected) {
             1
         } else if self.unfinished.is_empty() {
             0
@@ -375,7 +377,7 @@ pub fn build(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<S
         memory::set_in_build(kept.worker.process_id(), false);
     }
     kept.cores = None;
-    result
+    result.map(|summary| Summary { strict: request.settings.strict, ..summary })
 }
 
 fn build_in_rounds(request: &BuildRequest, kept: &mut Kept, asker: &Asker) -> Result<Summary, String> {

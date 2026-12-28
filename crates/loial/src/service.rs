@@ -43,6 +43,8 @@ const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Passed,
+    /// Lean has no errors for it, but it rests on `sorry` or on an axiom that isn't allowed.
+    Unproved,
     Failed,
     /// Nothing can be said about the file.
     Incomplete,
@@ -68,6 +70,13 @@ pub struct Report {
     /// Why it isn't checked, or why it is rejected although Lean has no error for it.
     pub reason: Option<String>,
     pub messages: Vec<Message>,
+    /// Whether something that isn't proved is an error.
+    pub strict: bool,
+    /// What isn't proved in the file and its imports: the modules, and why. In the first entry, it is the file itself, if that has
+    /// something.
+    pub unproved: Vec<(String, String)>,
+    /// The same for the files that import it, and what else these import.
+    pub importers_unproved: Vec<(String, String)>,
     /// What could help with the errors.
     pub hints: Vec<String>,
     /// All declarations of the file, also those that Lean makes itself.
@@ -98,12 +107,15 @@ pub struct Report {
 }
 
 impl Report {
-    fn new(file: &Path) -> Report {
+    fn new(file: &Path, strict: bool) -> Report {
         Report {
             file: file.into(),
             verdict: Verdict::Incomplete,
             reason: None,
             messages: Vec::new(),
+            strict,
+            unproved: Vec::new(),
+            importers_unproved: Vec::new(),
             hints: Vec::new(),
             declarations: 0,
             reused: 0,
@@ -367,7 +379,7 @@ impl Service {
         let mut reports = Vec::new();
         let mut started = request.started;
         for file in &request.files {
-            let mut report = Report::new(file);
+            let mut report = Report::new(file, request.settings.strict);
             self.laps.start(started);
             self.laps.end("start");
             let mut result = self.check_file(file, request, false, asker, &mut report);
@@ -375,11 +387,12 @@ impl Service {
                 asker.say(&format!(
                     "{name} can be the name of a helper, so everything is checked without earlier proofs"
                 ));
-                report = Report::new(file);
+                report = Report::new(file, request.settings.strict);
                 result = self.check_file(file, request, true, asker, &mut report);
             }
             report.verdict = match result {
-                Ok(()) => Verdict::Passed,
+                Ok(()) if report.unproved.is_empty() => Verdict::Passed,
+                Ok(()) => Verdict::Unproved,
                 Err(Problem::Failed(reason)) => {
                     report.reason = reason;
                     Verdict::Failed
@@ -528,14 +541,19 @@ impl Service {
         // In every answer, also if nothing is checked anew.
         self.look_for_axioms(check, target)?;
         self.laps.end("axioms");
-        match self.refusals(check).into_iter().next() {
+        let refusals = self.refusals(check);
+        let result = match refusals.first().filter(|_| check.request.settings.strict) {
             None => Ok(()),
-            Some((number, reason)) if number == target => Err(Problem::Failed(Some(reason))),
+            Some((number, reason)) if *number == target => Err(Problem::Failed(Some(reason.clone()))),
             Some((number, reason)) => {
-                let name = &check.seen.module(number).name;
+                let name = &check.seen.module(*number).name;
                 Err(Problem::Failed(Some(format!("its import {name} has {reason}"))))
             }
-        }
+        };
+        let (own, others): (Vec<_>, Vec<_>) = refusals.into_iter().partition(|(number, _)| *number == target);
+        let named = |(number, reason): (usize, String)| (check.seen.module(number).name.clone(), reason);
+        check.report.unproved = own.into_iter().chain(others).map(named).collect();
+        result
     }
 
     /// The modules in which something isn't proved, with the reasons.
@@ -736,7 +754,13 @@ impl Service {
                 self.look_for_axioms(check, last)?;
             }
             for (number, reason) in self.refusals(check) {
-                check.report.importers_failed.push(format!("{} has {reason}", check.seen.module(number).name));
+                let name = check.seen.module(number).name.clone();
+                if check.request.settings.strict {
+                    check.report.importers_failed.push(format!("{name} has {reason}"));
+                }
+                if !check.report.unproved.iter().any(|(known, _)| *known == name) {
+                    check.report.importers_unproved.push((name, reason));
+                }
             }
             let changed = self.changed_since(&check.seen);
             if !changed.is_empty() {

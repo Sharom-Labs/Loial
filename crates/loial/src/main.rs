@@ -85,7 +85,7 @@ fn recordings_of(folder: &Path) -> Result<PathBuf, String> {
 
 fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
     let (mut files, mut since, mut importers, mut recordings) = (Vec::new(), None, false, None);
-    let (mut json, mut fresh, mut other) = (false, false, None);
+    let (mut json, mut fresh, mut strict, mut other) = (false, false, false, None);
     let mut arguments = arguments.iter();
     while let Some(&argument) = arguments.next() {
         let mut value = || arguments.next().copied().ok_or_else(|| format!("{argument} needs a value"));
@@ -95,6 +95,7 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
             "--recordings-from" => other = Some(value()?),
             "--importers" => importers = true,
             "--fresh" => fresh = true,
+            "--strict" => strict = true,
             "--json" => json = true,
             _ if argument.starts_with('-') => return Err(format!("unknown option {argument}")),
             _ => files.push(PathBuf::from(argument)),
@@ -114,7 +115,8 @@ fn build_command(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
         return Err("--fresh replays nothing, so --recordings-from can't be used with it".into());
     }
     let recordings_from = other.map(|folder| recordings_of(&here.join(folder))).transpose()?;
-    let settings = Settings::read(&root, jobs)?;
+    let mut settings = Settings::read(&root, jobs)?;
+    settings.strict |= strict;
     let recorded = Recorded::choose(recordings)?;
     let request = BuildRequest { root, targets, importers, recordings: recorded, recordings_from, fresh, settings };
     // A build of everything can need all the memory that it may have, and nobody waits for the next one.
@@ -169,6 +171,7 @@ fn question(arguments: &[&str], jobs: Option<&str>) -> Result<Question, String> 
         files: Vec::new(),
         limit: Duration::from_secs(60),
         fresh: false,
+        strict: false,
         importers: false,
         jobs: jobs.map(String::from),
         style: Style::default(),
@@ -177,6 +180,7 @@ fn question(arguments: &[&str], jobs: Option<&str>) -> Result<Question, String> 
     while let Some(&argument) = arguments.next() {
         match argument {
             "--fresh" => question.fresh = true,
+            "--strict" => question.strict = true,
             "--importers" => question.importers = true,
             "--full" => question.style.full = true,
             "--json" => question.style.json = true,

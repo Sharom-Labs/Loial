@@ -120,7 +120,7 @@ impl Worktree {
 
     pub fn build_command(&self, arguments: &[&str]) -> Command {
         let mut command = self.command(env!("CARGO_BIN_EXE_loial"));
-        command.args(["build", "--json"]).args(arguments);
+        command.args(["build", "--json", "--strict"]).args(arguments);
         command
     }
 
