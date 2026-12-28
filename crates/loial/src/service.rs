@@ -28,7 +28,7 @@ use crate::workspace::Workspace;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -197,6 +197,14 @@ pub struct Service {
 
 /// Numbers the versions that workers have made. A worker knows them by these numbers, whichever worktree they are from.
 static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Whether the beginning of a compiled file names the same version of Lean, given as Lake writes it: `Lean 4.36.0, commit ...`.
+fn has_commit(path: &Path, lean: &str) -> bool {
+    let mut start = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(128).read_to_end(&mut start));
+    let commit = lean.rsplit(' ').next().unwrap_or_default();
+    read.is_ok() && memchr::memmem::find(&start, commit.as_bytes()).is_some()
+}
 
 /// Which file has recordings of which theorems. Files that are still the same aren't read again.
 #[derive(Default)]
@@ -614,7 +622,13 @@ impl Service {
         let found: Vec<Option<InFile>> = (0..check.seen.versions.len()).map(found).collect();
         let explained = axioms_in(found.iter().flatten().map(|found| &found.own));
         let reasons = found.into_iter().enumerate();
-        reasons.filter_map(|(number, found)| Some((number, refusal(&found?.settled(&explained), allowed)?))).collect()
+        let reasons = reasons.filter_map(|(number, found)| {
+            let skip = check.seen.plan.kernel_skip(number).filter(|_| check.seen.plan.is_own(number));
+            let refusal = refusal(&found?.settled(&explained), allowed);
+            let reasons: Vec<String> = refusal.into_iter().chain(skip).collect();
+            (!reasons.is_empty()).then(|| (number, reasons.join("; ")))
+        });
+        reasons.collect()
     }
 
     /// Finds or makes a version of a module whose imports are known. Returns whether it was checked now.
@@ -910,7 +924,9 @@ impl Service {
         // The last build, whatever it was made from. It says what has changed, and has proofs that may still fit.
         let compiled = plan.record(module, None, &self.cache).and_then(|record| {
             let paths = plan.locate(module, None, &record, &self.cache)?;
-            Some(Version::compiled(paths, record.outputs.parts.clone()))
+            // The project can have used another version of Lean, which writes files that this one can't read.
+            let is_readable = has_commit(paths.first()?, &plan.workspace.lean_text);
+            is_readable.then(|| Version::compiled(paths, record.outputs.parts.clone()))
         });
         let earlier_text = compiled
             .as_ref()
@@ -998,12 +1014,14 @@ impl Service {
             "reasons",
         ];
         self.laps.parts.push(details.iter().map(|name| (name.to_string(), answer[name].clone())).collect());
-        if answer["refused"].is_string() {
-            // Another file has left something in the process that this one could notice.
+        let mut is_new = false;
+        while answer["refused"].is_string() && !is_new {
+            // Another file has left something in the process that this one could notice. The next one from the pool can have
+            // the same.
             if let Some(running) = &mut self.running {
                 running.refuse(&self.root);
             }
-            self.start_worker(check, module)?;
+            is_new = self.start_worker(check, module)?;
             answer = self.exchange(check, module, &quick, is_target)?;
         }
         if answer["misfits"].as_array().is_some_and(|misfits| !misfits.is_empty()) {
@@ -1017,6 +1035,11 @@ impl Service {
             return Err(Problem::Stopped(reason.into()));
         }
         if let Some(problem) = answer["problem"].as_str() {
+            if let Some(path) = self.damaged_import(check, module, problem) {
+                let path = path.display();
+                let advice = "Delete it, and `loial build` makes it again";
+                return Err(Problem::Stopped(format!("{path} isn't the file that was built. {advice}")));
+            }
             return Err(Problem::Failed(Some(problem.into())));
         }
         if answer["stopped"] == true {
@@ -1163,8 +1186,33 @@ impl Service {
         }
     }
 
-    /// Makes sure that a worker runs that fits the settings, and that has no other versions of the packages in memory.
-    fn start_worker(&mut self, check: &mut Check, module: usize) -> Result<(), Problem> {
+    /// A compiled file below a module that isn't as its record says. Then a problem with it says nothing about the sources. Files of
+    /// packages are read only if the problem names them, because there can be thousands.
+    fn damaged_import(&self, check: &Check, module: usize, problem: &str) -> Option<PathBuf> {
+        let plan = &check.seen.plan;
+        let files = plan.closure(module).into_iter().filter(|&number| number != module).filter_map(|number| {
+            if let Some(Version::Made(_)) = &check.seen.versions[number] {
+                return None;
+            }
+            let record = plan.record(number, None, &self.cache)?;
+            let paths = plan.locate(number, None, &record, &self.cache)?;
+            Some((number, paths, record.outputs.parts.clone()))
+        });
+        let mut files = files.flat_map(|(number, paths, hashes)| {
+            let is_own = plan.is_own(number);
+            paths.into_iter().zip(hashes).map(move |(path, hash)| (is_own, path, hash))
+        });
+        files
+            .find(|(is_own, path, hash)| {
+                (*is_own || problem.contains(&*path.to_string_lossy()))
+                    && std::fs::read(path).ok().map(|bytes| hash_of_bytes(&bytes)) != Some(*hash)
+            })
+            .map(|(_, path, _)| path)
+    }
+
+    /// Makes sure that a worker runs that fits the settings, and that has no other versions of the packages in memory. The answer
+    /// is whether it is a new one.
+    fn start_worker(&mut self, check: &mut Check, module: usize) -> Result<bool, Problem> {
         let settings = &check.request.settings;
         let plan = &check.seen.plan;
         let workspace = plan.workspace.clone();
@@ -1198,13 +1246,13 @@ impl Service {
         };
         if let Some(running) = self.running.as_mut().filter(|running| fits(running)) {
             running.packages.extend(seen);
-            return Ok(());
+            return Ok(false);
         }
         self.running = self.pool.exchange(self.running.take(), &self.root, fits);
         if let Some(running) = &mut self.running {
             running.serve(&self.root, self.cores.get());
             running.packages.extend(seen);
-            return Ok(());
+            return Ok(false);
         }
         let own = settings.jobs.count();
         let limit =
@@ -1238,7 +1286,7 @@ impl Service {
         let mut running = Running::new(worker, key, seen.into_iter().collect());
         running.serve(&self.root, self.cores.get());
         self.running = Some(running);
-        Ok(())
+        Ok(true)
     }
 }
 

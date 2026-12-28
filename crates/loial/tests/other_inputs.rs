@@ -197,3 +197,18 @@ fn a_macro_that_includes_a_file() {
         project.expect("build", 1, &["P/B.lean:2:"]);
     }
 }
+
+/// The project isn't wrong then, so it isn't rejected.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_damaged_compiled_file() {
+    let project = Project::new("damaged", &format!("defaultTargets = [\"P\"]\n{}", globs("P")));
+    project.write("P/A.lean", "theorem one : 1 = 1 := rfl\n");
+    project.write("P/B.lean", "import P.A\ntheorem two : 1 = 1 := one\n");
+    project.expect("build", 0, &["2 built"]);
+    project.write(".lake/build/lib/lean/P/A.olean", "nonsense");
+    project.expect("check P/B.lean", 2, &["not checked", "P/A.olean isn't the file that was built"]);
+    std::fs::remove_file(project.0.join(".lake/build/lib/lean/P/A.olean")).unwrap();
+    project.expect("build", 0, &["finished"]);
+    project.expect("check P/B.lean", 0, &["checked"]);
+}

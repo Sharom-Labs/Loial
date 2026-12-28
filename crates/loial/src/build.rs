@@ -720,8 +720,9 @@ impl Build<'_> {
         };
         add_note(&self.request.root, &name, &note)?;
         self.notes.insert(name, note);
-        if self.plan.record(module, None, &self.cache).is_some_and(|record| record.inputs == inputs.hash) {
-            let record = self.plan.compiled_path(module, "trace");
+        // The plan doesn't show a record that a check has found to be wrong already.
+        let record = self.plan.compiled_path(module, "trace");
+        if self.cache.record(&record).is_some_and(|record| record.inputs == inputs.hash) {
             at(std::fs::remove_file(&record), &record)?;
         }
         Ok(())
@@ -1960,9 +1961,11 @@ impl Build<'_> {
             let reason = refusal(&found.settled(&explained), &self.request.settings.axioms);
             let has_sorry = self.plan.record(module, None, &self.cache).is_some_and(|record| record.has_sorry);
             let unnamed = || has_sorry.then(|| "`sorry` in a command without a name".to_string());
-            if let Some(reason) = reason.or_else(unnamed) {
+            let reasons: Vec<String> =
+                reason.or_else(unnamed).into_iter().chain(self.plan.kernel_skip(module)).collect();
+            if !reasons.is_empty() {
                 let file = self.plan.modules[module].source.path.clone();
-                self.summary.unproved.push((file, reason));
+                self.summary.unproved.push((file, reasons.join("; ")));
             }
         }
         Ok(())

@@ -34,9 +34,14 @@ pub struct Source {
     /// Something in the text takes away what Lake's record of a compiled file would say: another file can be a part of
     /// it, or warnings about `sorry` can be switched off.
     pub hides_something: bool,
+    /// The text has the name of the option that keeps proofs from the kernel. Nothing in the compiled file tells.
+    pub names_kernel_skip: bool,
     /// The file can have a macro that includes another file wherever it is used.
     pub can_pass_on_includes: bool,
 }
+
+/// A part of the name `debug.skipKernelTC`.
+pub const KERNEL_SKIP: &str = "skipKernelTC";
 
 /// What was read from files, with their stamps.
 type Known<T> = Mutex<HashMap<PathBuf, (Stamp, T)>>;
@@ -95,6 +100,7 @@ impl Cache {
             bytes: text.len() as u64,
             header,
             hides_something: hides_something(&text),
+            names_kernel_skip: text.contains(KERNEL_SKIP),
             can_pass_on_includes: text.contains("include_str")
                 && ["macro", "notation", "syntax", "elab"].iter().any(|word| text.contains(word)),
         });

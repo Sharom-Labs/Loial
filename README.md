@@ -121,7 +121,8 @@ built, but 1 not proved: 3 files, 0 built, 3 up to date; ...
 ```
 
 **So exit code 0 alone doesn't mean that everything is proved.** With `--strict` it does: then `sorry` is an error, and so is every axiom
-that the project doesn't allow. `strict = true` in a file `loial.toml` in the project's folder makes that the rule for everyone. We
+that the project doesn't allow. [docs/usage.md](docs/usage.md#what-loial-doesnt-notice) lists the few things that no answer can tell.
+`strict = true` in a file `loial.toml` in the project's folder makes that the rule for everyone. We
 recommend it for CI and for agents.
 
 | Exit code | Meaning |

@@ -49,6 +49,32 @@ everything is finished and nothing is in that list, and `ok` only says whether t
 off. `allowed_axioms` in the same file allows some axioms, but `sorry` is never allowed. An answer always follows the command and the
 project that it is for, whatever other commands or worktrees have asked for.
 
+## What Loial doesn't notice
+
+An answer depends on the project's files, the packages, the options, and the version of Lean. If one of these changes, Loial checks again
+what depends on it. These things it doesn't notice:
+
+- **What code in a file reads by itself.** A tactic, `run_cmd`, `#eval`, or a macro can read a file, the clock, or an environment
+  variable. Lean tells nobody, so neither Lake nor Loial knows. If only such a thing changes, a file that depends on it stays as it is.
+  `include_str` in the project's own files is noticed, also through a macro of the project, but not through a macro of a package.
+- **A lakefile that reads something.** `lakefile.lean` is a program, too. Loial asks Lake again if the lakefile, the manifest, or a variable
+  whose name begins with `LAKE` or `ELAN` changes, but not for another file or variable that the lakefile reads. After such a
+  change, delete `.lake/build/loial/project.json`.
+- **`sorry` in an `example` whose message something catches**, such as `#guard_msgs`. Nothing is left of an `example`, so only the message
+  tells of it. Nothing can depend on it either. `sorry` in a theorem or a definition is always noticed. An additional axiom in an
+  `example`, for example through `native_decide`, isn't noticed.
+- **Proofs that were kept from the kernel in another way than by name.** With `--strict`, a file of the project that has the text
+  `skipKernelTC` is refused, also in a comment. If a macro of a package sets this option, or if the package itself was built with it,
+  Loial doesn't see that.
+- **An axiom in a package that only another constructor names.** Before Lean 4.38, `#print axioms` can miss an axiom that stands only in the
+  type of another constructor of the same inductive type, and for packages, Loial says what Lean has written down. No proof can hide
+  this way: whatever uses the constructor with the axiom, or the recursor, is named.
+- **Compiled files that something else has changed.** Records and compiled files are believed if they fit together. `loial build` doesn't read
+  all compiled files again to compare them with their records.
+
+If you have changed something of the kind, `loial check --fresh FILE...` runs the text of a file again. For the whole project, use a new
+worktree, or delete `.lake/build`, and run `loial build --fresh`.
+
 ## Using Lake and Loial together
 
 Both can be used in the same folder, in any order. Neither builds again what the other one has built, because Lake's records

@@ -7,7 +7,7 @@ use crate::cores::Cores;
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
 use crate::module_graph::relative_module_path;
 use crate::notes::Faulty;
-use crate::project::{Cache, Source, similar_names, stamp};
+use crate::project::{Cache, KERNEL_SKIP, Source, similar_names, stamp};
 use crate::workspace::{Library, Package, Workspace};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -333,6 +333,15 @@ impl Plan {
         let locate =
             |(hash, extension): (&u64, &str)| locate(&folder, &self.workspace.artifacts, name, extension, *hash, cache);
         record.outputs.parts.iter().zip(PARTS).map(locate).collect()
+    }
+
+    /// Why nobody can say that the kernel has checked a file of the project.
+    pub fn kernel_skip(&self, module: usize) -> Option<String> {
+        let library = self.library(module);
+        let is_named = self.modules[module].source.names_kernel_skip
+            || library.options.iter().any(|(name, ..)| name.contains(KERNEL_SKIP))
+            || library.all_arguments().iter().chain(&self.arguments).any(|argument| argument.contains(KERNEL_SKIP));
+        is_named.then(|| "`debug.skipKernelTC` is used, which can keep proofs from the kernel".into())
     }
 
     /// This doesn't look at packages: files of Mathlib need such macros, and then no record of Lake would count.

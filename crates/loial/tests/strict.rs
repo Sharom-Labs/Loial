@@ -129,3 +129,16 @@ fn worktrees_with_different_settings_share_a_server() {
     assert!(!text(&output).1.contains("no server is running"));
     let _ = std::fs::remove_dir_all(&place);
 }
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn both_kinds_and_the_kernel() {
+    let worktrees = Worktrees::new("kinds");
+    let worktree = worktrees.add("one", json!({}));
+    let both = "axiom wish : 1 = 2\ntheorem open_end : 3 = 4 := sorry\n";
+    worktree.write_module("Leaf", both);
+    expect_both(&worktree, "`sorry` in open_end; additional axioms: wish (wish)");
+    let skipped = "set_option debug.skipKernelTC true in\ntheorem skipped : 1 = 1 := rfl\n";
+    worktree.write_module("Leaf", skipped);
+    expect_both(&worktree, "`debug.skipKernelTC` is used");
+}

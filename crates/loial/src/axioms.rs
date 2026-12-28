@@ -5,6 +5,7 @@
 //! Whatever else in the project rests on one has such a file among its imports. For the visible declarations of a package, Lean
 //! has written down which axioms they rest on.
 
+use crate::install::worker_version;
 use crate::lake::hash_of_text;
 use crate::plan::in_parallel;
 use serde_json::{Value, json};
@@ -54,7 +55,7 @@ pub fn findings_from_json(list: &Value) -> Findings {
 pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
     let is_open = |axiom: &String| axiom == "sorryAx";
     let open: Vec<&str> =
-        findings.iter().filter(|(_, axioms)| axioms.iter().any(is_open)).map(|(name, _)| name.as_str()).collect();
+        findings.iter().filter(|(_, axioms)| axioms.iter().any(is_open)).map(|(name, _)| as_in_text(name)).collect();
     let is_allowed = |axiom: &String| {
         let fits = |pattern: &String| match pattern.strip_suffix('*') {
             Some(start) => axiom.starts_with(start),
@@ -67,7 +68,7 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
         let axioms: Vec<&str> =
             axioms.iter().filter(|axiom| !is_open(axiom) && !is_allowed(axiom)).map(String::as_str).collect();
         if !axioms.is_empty() {
-            others.push(format!("{name} ({})", axioms.join(", ")));
+            others.push(format!("{} ({})", as_in_text(name), axioms.join(", ")));
         }
     }
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
@@ -79,6 +80,12 @@ pub fn refusal(findings: &Findings, allowed: &[String]) -> Option<String> {
         reasons.push(format!("additional axioms: {}. `allowed_axioms` in loial.toml allows some", some_of(&others)));
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// Without what Lean puts before a private name, such as `_private.Small.Leaf.0.last`.
+fn as_in_text(name: &str) -> &str {
+    let rest = name.strip_prefix("_private.").and_then(|rest| rest.split_once(".0."));
+    rest.map_or(name, |(_, name)| name)
 }
 
 fn some_of(names: &[&str]) -> String {
@@ -109,7 +116,11 @@ pub struct KnownFindings {
 
 impl KnownFindings {
     pub fn read(path: PathBuf) -> KnownFindings {
-        let known = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok());
+        let known: Option<Value> =
+            std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok());
+        // Another version of the worker can have looked for less.
+        let known = known.filter(|known| known["worker"] == worker_version());
+        let known = known.and_then(|known| serde_json::from_value(known["known"].clone()).ok());
         KnownFindings { path, known: known.unwrap_or_default(), foreign: Vec::new() }
     }
 
@@ -234,7 +245,7 @@ impl KnownFindings {
 
     /// Without the file, the next process looks again.
     pub fn write(&self) {
-        let _ = std::fs::write(&self.path, json!(self.known).to_string());
+        let _ = std::fs::write(&self.path, json!({"worker": worker_version(), "known": self.known}).to_string());
     }
 }
 

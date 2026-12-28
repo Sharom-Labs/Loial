@@ -56,6 +56,9 @@ These are the changes since the last published commit, ce88282:
 - `loial build` also says how many proofs earlier builds have replayed in files that are up to date or come from the store.
 - An option for `sorry` in the lakefile's `moreLeanArgs`, and `include_str` through a macro of an imported file, are noticed, too.
 - If less than 10 GB are free, no files are added to the store. `loial build` says so now.
+- An answer names both `sorry` and additional axioms, not only the first kind. `debug.skipKernelTC` counts as not proved, too.
+- If a compiled file was damaged, `loial check` says "not checked", and which one it is. It said "rejected".
+- `loial check` could say "was initialized for another file" although nothing was wrong, if several projects shared the server.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

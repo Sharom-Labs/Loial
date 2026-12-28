@@ -29,7 +29,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 /// What a stopped build has left behind is deleted after this time.
 const ABANDONED: Duration = Duration::from_secs(3600);
 /// Nothing is added to a volume with less free space than this.
-const FREE_BYTES: u64 = 10_000_000_000;
+pub const FREE_BYTES: u64 = 10_000_000_000;
 
 /// What builds do with the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,7 +397,7 @@ fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
     Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
 }
 
-fn free_bytes(path: &Path) -> std::io::Result<u64> {
+pub fn free_bytes(path: &Path) -> std::io::Result<u64> {
     let path = c_path(path)?;
     // SAFETY: zeros are a valid `statvfs`, and both pointers live for the whole call.
     let data = unsafe {
