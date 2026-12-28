@@ -30,6 +30,13 @@ These are the changes since the last published commit, ce88282:
 - **`loial build` didn't see what comes from a package.** If a theorem of the project used something of a downloaded package that rests
   on an axiom or on `sorry`, `loial build` said "finished", also with `--strict`. `loial check` reported it for the file itself, but not
   for files that import it. Now both say what `#print axioms` says.
+- **A text that Lean never saw could count as built.** If a file was changed during a build and then changed back, as with `git stash`
+  and `git stash pop`, the compiled file of the other text could get the record of this one, and could go to other worktrees through
+  the store. Now Lean gets exactly the text that the record is about. The same holds for files that are read with `include_str`, and a
+  build notices if another program builds the same project, or if a lakefile changes while Lake reads it.
+
+  Because of these mistakes, nothing that earlier versions have built counts as finished. The first `loial build` builds the project's
+  files again. Recorded proofs are still used.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

@@ -24,6 +24,8 @@ open Lean Elab
 
 public structure CheckRequest where
   public source : System.FilePath
+  /-- What is in the file. The driver has read it for the record, and the worker must not see anything else. -/
+  public text : String
   public setup : ModuleSetup
   public olean : System.FilePath
   public ilean : System.FilePath
@@ -162,10 +164,12 @@ private def elabIncludeStr : Term.TermElab := fun stx expected? => do
   set coreState
   set metaState
   let path := folder / path
-  let content := hash (← IO.FS.readBinFile path)
+  -- Not read here, because the file could be another one by then.
+  let read ← Term.elabIncludeStr stx expected?
+  let .lit (.strVal text) := read | throwError "`include_str` has given something else than a text"
   let module := (← getEnv).mainModule
-  filesRead.modify fun all => all.insert module (((all.find? module).getD #[]).push (path, content))
-  Term.elabIncludeStr stx expected?
+  filesRead.modify fun all => all.insert module (((all.find? module).getD #[]).push (path, hash text.toUTF8))
+  return read
 
 initialize Term.termElabAttribute.addBuiltin ``includeStr `Loial.elabIncludeStr elabIncludeStr
 
@@ -274,7 +278,7 @@ Prepares the check of a file, and returns the rest as an action that can run bes
 after the other, because imports can run initializers.
 -/
 public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker × IO Json) := do
-  let source ← IO.FS.readFile request.source
+  let source := request.text
   let setup := request.setup
   let inputCtx := Parser.mkInputContext source request.source.toString
   let (header, parserState, messages) ← Parser.parseHeader inputCtx

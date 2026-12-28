@@ -491,7 +491,15 @@ impl Service {
     fn changed_since(&self, seen: &Seen) -> Vec<String> {
         let is_changed = |&number: &usize| {
             let then = &seen.module(number).source;
-            let is_made = |version: &Version| matches!(version, Version::Made(made) if !made.is_current());
+            // Another program can have built it, before or after the worker has read it.
+            let is_replaced = |paths: &[PathBuf], then: &[u64]| {
+                paths.first().is_some_and(|path| *path == seen.plan.compiled_path(number, PARTS[0]))
+                    && seen.plan.record(number, None, &self.cache).is_none_or(|now| now.outputs.parts != then)
+            };
+            let is_made = |version: &Version| match version {
+                Version::Made(made) => !made.is_current(),
+                Version::Compiled { paths, parts, .. } => is_replaced(paths, parts),
+            };
             !self.cache.source(&then.path).is_ok_and(|now| now.hash == then.hash)
                 || seen.versions[number].as_ref().is_some_and(is_made)
         };

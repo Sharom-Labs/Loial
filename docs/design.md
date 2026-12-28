@@ -887,6 +887,19 @@ has to find out for all files of the project, whoever has built them. Its answer
 Until ce88282, builds didn't look at packages, and searched only the last of the three parts of a file with `module`. But a later part
 refers to names in an earlier one. The warning in Lean's log still showed that there was a `sorry`, but not if `warn.sorry` was off.
 
+**Each input is read once.** A record says that Lean has seen a text, so it must be about the bytes that Lean got. Until ce88282, the
+driver read a file, and then the worker did, and in the end the driver compared the text with the first one. A file that changed and
+changed back in between, as with `git stash` and `git stash pop`, got a record for a text that Lean had never seen, and so did the store.
+Now:
+
+- The worker gets the text from the driver and doesn't read the file.
+- A `lean` process reads the file itself. Its result counts only if the system says that nobody has written to the file since the driver
+  read it: the inode, the size, and the time of the last change of status are the same.
+- For `include_str`, the worker hashes the text that Lean has put into the term.
+- Compiled imports are read by the worker, while their hashes are in the records. If the record of an import was written again since the
+  build has seen it, the file fails. Loial's own builds of a project wait for each other, so that takes a `lake build` at the same time.
+- The lakefiles are read by Lake. If one is written meanwhile, the answer doesn't count.
+
 **Files with the same module name.** A module's name has to lead back to the file that a command names. Two libraries of a
 project can have different source folders and a module of the same name, and until ce88282, `loial check` and `loial build` read the
 file that the name found, which could be the other one. So a false theorem was called checked. Now, a check reads the file that was

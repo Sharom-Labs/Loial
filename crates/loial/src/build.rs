@@ -17,7 +17,7 @@ use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::places::Processes;
 use crate::plan::{Plan, Plans, in_parallel, in_parallel_on};
-use crate::project::{Cache, stamp};
+use crate::project::{Cache, Stamp, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::resident::{find_file, join_cores};
 use crate::settings::{Settings, Watched};
@@ -293,6 +293,8 @@ struct Build<'request> {
     kept_worker: &'request mut Option<KeptWorker>,
     /// What each finished module shows to its importers.
     interfaces: Vec<Option<Interface>>,
+    /// The records of the project's finished files, as this build has seen them.
+    stamps: HashMap<usize, Option<Stamp>>,
     /// How many of a module's imports aren't finished.
     open_imports: Vec<usize>,
     importers: Vec<Vec<usize>>,
@@ -473,6 +475,7 @@ fn build_with(
         exact,
         more_exact: HashSet::new(),
         interfaces: vec![None; count],
+        stamps: HashMap::new(),
         open_imports: Vec::new(),
         importers,
         chains: Vec::new(),
@@ -519,6 +522,12 @@ fn build_with(
     }
     let _ = std::fs::remove_dir_all(build.folder.join("new"));
     result?;
+    // A file that has failed because of it says more.
+    if build.summary.unfinished.is_empty()
+        && let Some(&module) = build.finished.iter().find(|&&module| !build.is_as_seen(module))
+    {
+        return Err(format!("another program has built {} during the build. Build again", build.name(module)));
+    }
     build.look_for_axioms()?;
     if let Some(kept) = build.kept_worker.as_ref() {
         let usage = kept.worker.usage();
@@ -692,6 +701,7 @@ impl Build<'_> {
     fn set_interface(&mut self, module: usize, interface: Interface) {
         self.interfaces[module] = Some(interface);
         if self.plan.is_own(module) {
+            self.stamps.insert(module, stamp(&self.plan.compiled_path(module, "trace")));
             self.finished.push(module);
         }
     }
@@ -1287,7 +1297,8 @@ impl Build<'_> {
                     break;
                 }
                 let module = self.ready.swap_remove(place);
-                let (check, mut request) = self.start_check(&kind, module, None)?;
+                let Some(text) = self.text_of(module) else { continue };
+                let (check, mut request) = self.start_check(&kind, module, None, &text)?;
                 request["origins"] = self.new_versions(&self.finished[told..], &mut kept.told);
                 told = self.finished.len();
                 running.push(check);
@@ -1349,7 +1360,8 @@ impl Build<'_> {
             if is_failed_replay {
                 // A replayed proof may be the reason. Without recordings, everything is searched.
                 self.write_log(&json!({"step": "failed replay", "module": self.name(check.module)}))?;
-                let (check, request) = self.start_check(&kind, check.module, Some(Vec::new()))?;
+                let Some(text) = self.text_of(check.module) else { continue };
+                let (check, request) = self.start_check(&kind, check.module, Some(Vec::new()), &text)?;
                 running.push(check);
                 if let Err(problem) = worker.send(&request) {
                     break Err(problem);
@@ -1649,11 +1661,33 @@ impl Build<'_> {
         inputs.ok_or_else(|| format!("{} was started before its imports", self.name(module)))
     }
 
+    /// The text of a module, if it is still the one that the build began with. The worker gets this one and doesn't read the
+    /// file, so the record can't be about another text. Otherwise the module has failed.
+    fn text_of(&mut self, module: usize) -> Option<String> {
+        let source = self.plan.modules[module].source.clone();
+        let text = std::fs::read_to_string(&source.path).ok().filter(|text| source_hash(text) == source.hash);
+        if text.is_none() {
+            self.fail(module, Some(CHANGED.into()), Vec::new());
+        }
+        text
+    }
+
+    /// Whether another program has built an import since this build has seen it. The files that Lean has read can be others then.
+    fn changed_import(&self, module: usize) -> Option<String> {
+        let mut imports = self.plan.modules[module].imports.iter().flatten().copied();
+        imports.find(|&import| !self.is_as_seen(import)).map(|import| self.name(import).to_string())
+    }
+
+    fn is_as_seen(&self, module: usize) -> bool {
+        self.stamps.get(&module).is_none_or(|then| stamp(&self.plan.compiled_path(module, "trace")) == *then)
+    }
+
     fn start_check(
         &self,
         kind: &Kind,
         module: usize,
         known: Option<Vec<Recording>>,
+        text: &str,
     ) -> Result<(Running, Value), String> {
         // Without recordings, all proofs are to be searched.
         let continues = self.keeps && known.is_none() && !self.is_fresh(module);
@@ -1663,10 +1697,12 @@ impl Build<'_> {
             None => self.read_recordings(module),
         };
         let new = self.new_folder(module)?;
+        let source = &self.plan.modules[module].source;
         let request = json!({
             "command": "check",
             "id": module,
-            "source": self.plan.modules[module].source.path,
+            "source": source.path,
+            "text": text,
             "setup": self.setup(kind, Some(module), json!({})),
             "olean": new.join("M.olean"),
             "ilean": new.join("M.ilean"),
@@ -1738,7 +1774,12 @@ impl Build<'_> {
         let new = self.new_folder(module)?;
         let source = self.plan.modules[module].source.clone();
         if std::fs::read_to_string(&source.path).ok().map(|text| source_hash(&text)) != Some(source.hash) {
-            self.fail(module, Some("the file has changed during the build".into()), Vec::new());
+            self.fail(module, Some(CHANGED.into()), Vec::new());
+            return Ok(None);
+        }
+        if let Some(import) = self.changed_import(module) {
+            let reason = format!("another program has built its import {import} at the same time");
+            self.fail(module, Some(reason), Vec::new());
             return Ok(None);
         }
         let extensions = if source.header.is_module { &PARTS[..] } else { &PARTS[..1] };
@@ -1968,6 +2009,10 @@ impl Build<'_> {
             self.summary.processor_time += usage.processor_time;
             self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
             self.write_log(&json!({"step": "lean", "module": self.name(module), "ok": is_accepted}))?;
+            let Some(is_accepted) = is_accepted else {
+                self.fail(module, Some(CHANGED.into()), Vec::new());
+                continue;
+            };
             let inputs = self.inputs(module)?;
             let name = self.name(module).to_string();
             let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);
@@ -1990,7 +2035,7 @@ impl Build<'_> {
         module: usize,
         artifacts: &Value,
         processes: &Processes,
-    ) -> Result<(bool, Vec<Value>, crate::usage::Usage), String> {
+    ) -> Result<(Option<bool>, Vec<Value>, Usage), String> {
         let kind = self.kind(module);
         let new = self.new_folder(module)?;
         let setup = new.join("M.setup.json");
@@ -2004,6 +2049,9 @@ impl Build<'_> {
         }
         command.arg("--setup").arg(&setup).arg("--json").stdin(Stdio::null()).stdout(output);
         self.set_environment(&mut command, 1);
+        let source = &self.plan.modules[module].source;
+        let is_the_same = || stamp(&source.path) == Some(source.stamp);
+        let was_the_same = is_the_same();
         let mut process = processes.start(|| {
             let process = command.spawn().map_err(|problem| format!("can't start lean: {problem}"))?;
             Ok((process.id(), process))
@@ -2013,8 +2061,12 @@ impl Build<'_> {
         let (status, usage) = result.map_err(|problem| problem.to_string())?;
         let text = at(std::fs::read(&output_path), &output_path)?;
         let text = String::from_utf8_lossy(&text);
+        // `lean` reads the file itself.
+        if !was_the_same || !is_the_same() {
+            return Ok((None, Vec::new(), usage));
+        }
         let messages = text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
-        Ok((status.success(), messages, usage))
+        Ok((Some(status.success()), messages, usage))
     }
 }
 

@@ -4,7 +4,7 @@
 
 use crate::lake::hash_of_text;
 use crate::module_graph::relative_module_path;
-use crate::project::{find_sources, module_name};
+use crate::project::{find_sources, module_name, stamp};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -218,7 +218,18 @@ impl Workspace {
         let is_first = !root.join("lake-manifest.json").is_file() && CONFIGURATION_FILES[..2].iter().any(requires);
         let downloads = if is_first { ". It first downloads the packages that the project requires" } else { "" };
         say(&format!("asking Lake about the project{downloads}"));
+        let files = || {
+            let folders = std::iter::once(root).chain(packages.iter().map(|(_, folder, _)| folder.as_path()));
+            folders.flat_map(|folder| CONFIGURATION_FILES.map(|name| stamp(&folder.join(name)))).collect::<Vec<_>>()
+        };
+        let before = files();
         let description = ask_lake(root)?;
+        // Lake itself writes only the manifest, if there was none.
+        if files().iter().zip(&before).any(|(now, then)| now != then && then.is_some()) {
+            return Err(
+                "the project's lakefile, or that of a package, was changed while Lake was reading it. Try again".into(),
+            );
+        }
         let workspace = parse(root, &key, &description).ok_or("Lake's description of the project is incomplete")?;
         check_version(&workspace.lean_version)?;
         known.retain(|answer| answer["key"] != key);
