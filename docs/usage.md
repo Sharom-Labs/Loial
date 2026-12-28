@@ -68,7 +68,10 @@ what depends on it. These things it doesn't notice:
   Loial doesn't see that.
 - **An axiom in a package that only another constructor names.** Before Lean 4.38, `#print axioms` can miss an axiom that stands only in the
   type of another constructor of the same inductive type, and for packages, Loial says what Lean has written down. No proof can hide
-  this way: whatever uses the constructor with the axiom, or the recursor, is named.
+  this way: whatever uses the constructor with the axiom, or the recursor, is named. For packages whose private declarations the project uses
+  through `import all`, `loial build` looks itself, so it can name such a type where `loial check` doesn't.
+- **Copies of files behind links that lead in a circle.** A link to a folder above isn't followed. Lake follows it, and builds the same files
+  again under longer and longer names, until the system refuses. If two folders have links to each other, both do that.
 - **Compiled files that something else has changed.** Records and compiled files are believed if they fit together. `loial build` doesn't read
   all compiled files again to compare them with their records.
 
