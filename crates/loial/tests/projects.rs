@@ -202,3 +202,54 @@ fn messages_say_what_to_do() {
     std::fs::remove_file(project.0.join("lakefile.toml")).unwrap();
     project.expect("check P/A.lean", 2, &["is in no Lake project", "Go to the project's folder"]);
 }
+
+/// Lean would look for all of its own modules where the project's are.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn modules_with_names_like_those_of_lean() {
+    for (name, module, import) in [
+        ("shadow", "Std.Data.HashMap", "Std.Data.HashSet"),
+        ("beside", "Std.Beside", "Std.Data.HashMap"),
+        ("lean", "Lean.Beside", "Lean"),
+        ("init", "Init.Beside", "Init"),
+    ] {
+        let lakefile = format!(
+            "defaultTargets = [\"P\"]\n{}{}",
+            library("P", ""),
+            library("Own", &format!("roots = [{module:?}]\n"))
+        );
+        let project = Project::new(name, &lakefile);
+        let file = format!("{}.lean", module.replace('.', "/"));
+        project.write(&file, RIGHT);
+        project.write("P.lean", &format!("import {module}\nimport {import}\ntheorem p : 1 + 1 = 2 := sum\n"));
+        assert!(!project.lake(&["build"]));
+        for (command, code) in [("build".to_string(), 2), ("check P.lean".into(), 1), (format!("check {file}"), 1)] {
+            project.expect(&command, code, &["name begins like those of Lean's own modules"]);
+        }
+        // Without it, Lean's own module is meant.
+        project.write("P.lean", &format!("import {import}\ntheorem p : 1 + 1 = 2 := by decide\n"));
+        project.expect("check P.lean", 0, &["checked P.lean"]);
+    }
+}
+
+/// Where `x.lean` and `X.lean` are the same file, each name is a module of its own.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn names_that_differ_in_upper_and_lower_case() {
+    let project = Project::new("case", &format!("defaultTargets = [\"P\"]\n{}{}", library("P", ""), library("X", "")));
+    project.write("x.lean", WRONG);
+    if !project.0.join("X.lean").exists() {
+        return;
+    }
+    project.write("P.lean", "import X\ntheorem p : 1 + 1 = 3 := sum\n");
+    assert!(!project.lake(&["build"]));
+    project.expect("build", 1, &["X.lean:1:"]);
+    for file in ["P.lean", "x.lean", "X.lean"] {
+        project.expect(&format!("check {file}"), 1, &["error in sum"]);
+    }
+    project.write("x.lean", RIGHT);
+    project.write("P.lean", "import x\ntheorem p : 1 + 1 = 2 := sum\n");
+    assert!(!project.lake(&["build"]));
+    project.expect("build", 2, &["no package has the module x"]);
+    project.expect("check P.lean", 1, &["no package has the module x"]);
+}

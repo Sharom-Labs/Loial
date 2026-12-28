@@ -101,6 +101,9 @@ impl Plans {
     }
 }
 
+/// Lean looks for a module in the first folder that has anything with the first part of the name.
+const ROOTS_OF_LEAN: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
+
 struct Found {
     library: usize,
     source: Arc<Source>,
@@ -117,6 +120,13 @@ impl Plan {
             open.dedup_by(|(one, _), (other, _)| one == other);
             let read = in_parallel(&open, threads, |(module, importer)| {
                 let Some(library) = workspace.library_of(module) else { return Ok(None) };
+                if let Some(root) = ROOTS_OF_LEAN.iter().find(|&&root| module.split('.').next() == Some(root)) {
+                    return Err(format!(
+                        "{module} is a file of the package {}, and its name begins like those of Lean's own modules. Once it is \
+                         built, Lean looks for all modules of {root} there and doesn't find its own. Give it another name",
+                        workspace.packages[workspace.libraries[library].package].name
+                    ));
+                }
                 let path = workspace.libraries[library].source.join(relative_module_path(module, "lean"));
                 if !path.is_file() {
                     let by = importer.as_ref().map(|importer| format!(", imported by {importer}")).unwrap_or_default();

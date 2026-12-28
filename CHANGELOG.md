@@ -46,6 +46,10 @@ These are the changes since the last published commit, ce88282:
   refuses the import.
 
   Projects in which every module name belongs to one file weren't affected by these two mistakes.
+- **A build could go on forever.** If a file's imports couldn't be loaded, and no other file was being checked, `loial build` tried again
+  without end.
+- Modules with names like those of Lean's own, such as `Std.More`, are refused. With such a module, Lean doesn't find its own ones, so
+  `lake build` fails, but `loial check` could say "checked".
 - **`loial stop --all` could end the servers of other work.** If `TMPDIR` was too long for a socket, Loial used the place of commands
   with `TMPDIR=/tmp`. Now it has a place of its own.
 - A build without any files in its default targets said "finished". It is an error now.

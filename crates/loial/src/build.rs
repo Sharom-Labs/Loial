@@ -1390,6 +1390,13 @@ impl Build<'_> {
         if let Err(problem) = result {
             // One of these can be the reason, and `lean` finds out which one.
             (self.say)(&format!("{problem}; its files are checked by lean now"));
+            if running.is_empty()
+                && let Some(place) = self.best_ready(|module| self.kind(module) == kind)
+            {
+                // Nothing was running, so the next worker would have the same problem with it.
+                let module = self.ready.swap_remove(place);
+                self.leave_to_lean(module, &problem);
+            }
             running.iter().for_each(|check| self.leave_to_lean(check.module, &problem));
         }
         self.refused.extend(&refused);

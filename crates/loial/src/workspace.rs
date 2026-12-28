@@ -457,7 +457,12 @@ fn ask_lake(root: &Path) -> Result<Value, String> {
         .map_err(|problem| format!("{}: {problem}", script.display()))?;
     let library = format!("{}Lake_shared{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     let mut command = Command::new("lake");
-    command.args(["env", "lean"]).arg(format!("--plugin={system_root}/lib/lean/{library}")).arg("--run").arg(&script);
+    // Without the project's compiled files: one with a name like those of Lean's own would hide these.
+    command
+        .args(["env", "env", "-u", "LEAN_PATH", "lean"])
+        .arg(format!("--plugin={system_root}/lib/lean/{library}"))
+        .arg("--run")
+        .arg(&script);
     let answer = run(&mut command);
     let _ = std::fs::remove_dir_all(&folder);
     let answer = answer?;

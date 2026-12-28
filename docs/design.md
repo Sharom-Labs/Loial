@@ -909,6 +909,10 @@ such libraries as default targets it builds only the first of the two files.
 A project and a package that it requires, or two packages, can have the same module, too. Lake builds the module of each, and
 refuses an import unless they are the same. Loial took the first. Now it refuses such an import always.
 
+**Names like those of Lean's own modules.** Lean looks for a module in the first folder that has anything with the first part of its
+name. If a project has a module `Std.More`, then Lean doesn't find its own modules of `Std` once that one is built, and Lake's build fails.
+Loial's worker finds both, so `loial check` accepted such files. Now names that begin with `Init`, `Std`, `Lean`, or `Lake` are refused.
+
 ## Checking while editing
 
 An agent or a person edits one file, asks, reads the answer, and edits again. `loial check FILE` is made for that.
