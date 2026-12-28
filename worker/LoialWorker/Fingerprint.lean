@@ -3,6 +3,7 @@ module
 public import Lean.Meta.Basic
 import Lean.Util.FoldConsts
 import Lean.PrivateName
+import LoialWorker.Versions
 
 /-!
 # Fingerprints of goals and tactics
@@ -124,8 +125,10 @@ private unsafe def ofExprUnsafe (e : Expr) : FingerprintM Fingerprint := do
     | .letE name type value body isHave => do
       let print := (← binder 25 name type body).mix (← ofExprUnsafe value)
       pure <| if isHave && !(← get).isCode then print.mix (seeded 30) else print
-    | .lit (.natVal number) => pure <| (seeded 26).mix (fingerprintText (toString number))
-    | .lit (.strVal text) => pure <| (seeded 27).mix (fingerprintText text)
+    | .lit literal => pure <| match valueOfLiteral literal with
+      | .number number => (seeded 26).mix (fingerprintText (toString number))
+      | .text text => (seeded 27).mix (fingerprintText text)
+      | .bytes bytes => bytes.foldl (init := (seeded 32).mix (seeded bytes.size.toUInt64)) (·.mix <| seeded ·.toUInt64)
     | .proj type index value => do pure <| (← ofConstant type).mix (seeded index.toUInt64) |>.mix (← ofExprUnsafe value)
     | .mdata notes inner => do
       let print ← ofExprUnsafe inner

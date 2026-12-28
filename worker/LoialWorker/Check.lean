@@ -3,6 +3,7 @@ module
 public import Lean.Elab.Frontend
 import all Lean.Elab.Frontend
 public import LoialWorker.Imports
+import LoialWorker.Axioms
 import LoialWorker.Versions
 public import LoialWorker.Recording
 public import LoialWorker.Passed
@@ -298,6 +299,7 @@ public def prepareCheck (worker : Worker) (request : CheckRequest) : IO (Worker 
     let reason := s!"code can change {name}, so it needs a process of its own"
     return (worker, return json% {
       "ok": false, "refused": $(reason), "unknownState": $(name), "unknownStateIn": $(mod) })
+  noteModules setup.name worker.modules
   let env ← state.startFile setup imports
   let env := installSearches env
   let options ← Language.Lean.reparseOptions worker.settings.options

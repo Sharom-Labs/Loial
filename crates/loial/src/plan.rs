@@ -408,12 +408,17 @@ impl Plan {
 
     /// Why Loial can't check a module that Lake can build.
     pub fn only_lake(&self, module: usize) -> Option<String> {
-        // Libraries of packages are linked only if they are precompiled. Most projects have none.
+        // Libraries of packages are linked only if they are precompiled. And in a library that generates its code later, Lake
+        // makes some of the compiled files in another way, and importers see that. Most projects have neither.
+        let is_special = |library: &Library| library.is_precompiled || library.postpones_code();
         let closure = || self.closure(module);
-        let has_some = self.workspace.libraries.iter().any(|library| library.is_precompiled);
+        let has_some = self.workspace.libraries.iter().any(is_special);
         let mut imported = has_some.then(closure).into_iter().flatten().map(|module| self.library(module));
-        if let Some(library) = imported.find(|library| library.is_precompiled) {
-            return Some(format!("{} is loaded as machine code", library.name));
+        if let Some(library) = imported.find(|library| is_special(library)) {
+            return Some(match library.is_precompiled {
+                true => format!("{} is loaded as machine code", library.name),
+                false => format!("{} sets compiler.postponeCompile", library.name),
+            });
         }
         let own = self.library(module);
         if own.has_targets {

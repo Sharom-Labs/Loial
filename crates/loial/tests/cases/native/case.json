@@ -4,5 +4,8 @@
  "check": [
   "F"
  ],
+ "options": {
+  "weak.trustEvalAsAxioms": true
+ },
  "jobs": 1
 }

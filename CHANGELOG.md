@@ -4,7 +4,7 @@
 
 The first release. It has `loial check` for files that are being edited, `loial build` for files and whole projects, recorded
 proofs that are replayed instead of searched, a store of built files for all worktrees, and one server that keeps to a number of
-cores and an amount of memory. It supports Lean <!-- GAP: supported versions. --> **[to be filled in]**.
+cores and an amount of memory. It supports Lean 4.35.0, 4.36.0, 4.37.0, 4.37.1, and 4.38.0-rc2.
 
 These are the changes since the last published commit, ce88282:
 

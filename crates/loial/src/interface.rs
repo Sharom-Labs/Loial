@@ -30,6 +30,8 @@ struct Imported {
     all: u64,
     /// For files without `module`.
     legacy: u64,
+    /// What code generation reads.
+    signatures: u64,
 }
 
 /// How a file sees an import.
@@ -39,6 +41,7 @@ enum View {
     Meta,
     All,
     Legacy,
+    Signatures,
 }
 
 impl Interface {
@@ -55,6 +58,9 @@ impl Interface {
             View::Meta => [(" transitive imports (meta)", self.imports.meta), (":importArts (meta)", of(&[0, 3, 4]))],
             View::All => [(" transitive imports (all)", self.imports.all), (":importAllArts", of(all))],
             View::Legacy => [(" transitive imports (legacy)", self.imports.legacy), (":importAllArts", of(all))],
+            View::Signatures => {
+                [(" transitive imports (leanir)", self.imports.signatures), (":importArts (leanir)", of(&[0, 3]))]
+            }
         }
     }
 }
@@ -81,8 +87,9 @@ impl Inputs {
         imports: &[(&Import, &Interface)],
     ) -> Inputs {
         let package = &workspace.packages[library.package];
-        let mut imported = Imported { public: START, meta: START, all: START, legacy: START };
+        let mut imported = Imported { public: START, meta: START, all: START, legacy: START, signatures: START };
         let mut direct = Vec::new();
+        let mut signatures = Vec::new();
         for (import, interface) in imports {
             let add = |hash: &mut u64, view: View| {
                 *hash = interface.seen(view).iter().fold(*hash, |hash, (_, part)| mix(hash, *part));
@@ -93,29 +100,37 @@ impl Inputs {
                 (_, true) => View::All,
                 _ => own,
             };
-            direct.extend(interface.seen(view).map(|(name, hash)| (format!("{}{name}", import.module), hash)));
+            let named = |view: View| {
+                interface.seen(view).map(|(name, hash)| Tree::Leaf((format!("{}{name}", import.module), hash)))
+            };
+            direct.extend(named(view));
+            signatures.extend(named(if import.import_all { View::All } else { View::Signatures }));
             add(&mut imported.legacy, View::Legacy);
             add(&mut imported.all, if import.import_all { View::All } else { own });
             add(&mut imported.meta, View::Meta);
             if import.is_exported {
                 add(&mut imported.public, own);
+                add(&mut imported.signatures, View::Signatures);
             }
+        }
+        let mut dependencies = vec![
+            Tree::Node(
+                format!("{}/{}:extraDep", package.name, library.name),
+                vec![Tree::Leaf((format!("@{}:extraDep", package.name), START))],
+            ),
+            Tree::Node("imports".into(), direct),
+        ];
+        // From 4.38 on, Lean also reads the signatures of the imports' code. `Plan::only_lake` leaves the libraries to Lake that
+        // postpone the generation of code.
+        if header.is_module && workspace.minor_version() >= 38 {
+            dependencies.push(Tree::Node("imports (leanir)".into(), signatures));
         }
         let nothing = |name: &str| (name.to_string(), START);
         let arguments = format!("Module.leanArgs: #[{}]", library.arguments.join(", "));
         let options = library.options.iter().map(|(name, _, value)| format!("-D{name}={value}"));
         let is_module = if header.is_module { 11 } else { 13 };
         let tree = [
-            Tree::Node(
-                "deps".into(),
-                vec![
-                    Tree::Node(
-                        format!("{}/{}:extraDep", package.name, library.name),
-                        vec![Tree::Leaf(nothing(&format!("@{}:extraDep", package.name)))],
-                    ),
-                    Tree::Node("imports".into(), direct.into_iter().map(Tree::Leaf).collect()),
-                ],
-            ),
+            Tree::Node("deps".into(), dependencies),
             Tree::Node(
                 "libs".into(),
                 ["import dynlibs", "package external libraries", "module dynlibs", "module plugins"]

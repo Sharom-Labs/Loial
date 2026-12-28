@@ -7,6 +7,7 @@ import LoialWorker.Initializers
 import LoialWorker.Places
 import LoialWorker.Quick
 import LoialWorker.Recording
+import LoialWorker.Versions
 
 /-!
 # The worker: requests on standard input, answers on a pipe
@@ -37,6 +38,7 @@ private def load (options : Options) (request : LoadRequest) : IO (Worker × Jso
   let options := options.mergeBy (fun _ _ fromSetup => fromSetup) setup.options.toOptions
   -- See `shareForever`.
   let options ← unsafe Runtime.markPersistent options
+  discard <| whyOtherRestrictions? options
   let settings := { options, isModule := request.isModule }
   let modules ← ReadModules.new setup.importArts
   recordsProofs.set (request.recordsProofs?.getD true)
@@ -70,8 +72,8 @@ private def axiomsOfPackages (worker : Worker) (request : Json) : IO (Worker × 
   if let .ok whole := request.getObjValAs? (Array System.FilePath) "wholeFile" then
     let foreign ← IO.ofExcept ((request.getObjVal? "foreign").bind foreignOfJson)
     return (worker, json% { "axioms": $(#[← axiomsOfWholeFile foreign whole]) })
-  let files ← IO.ofExcept (request.getObjValAs? (Array System.FilePath) "files")
-  return (worker, json% { "axioms": $(← files.mapM axiomsOfPackageFile) })
+  let files ← IO.ofExcept (request.getObjValAs? (Array (Array System.FilePath × Bool)) "files")
+  return (worker, json% { "axioms": $(← files.mapM fun (parts, namesSorry) => axiomsOfPackageFile parts namesSorry) })
 
 /-- Lists the unknown state that comes with some imports, so that somebody can review it. -/
 private def listState (worker : Worker) (request : Json) : IO (Worker × Json) := do

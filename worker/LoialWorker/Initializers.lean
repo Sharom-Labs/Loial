@@ -10,6 +10,7 @@ import all Lean.LibrarySuggestions.SymbolFrequency
 import all Lean.LibrarySuggestions.SineQuaNon
 import Std.Sync.Mutex
 import LoialWorker.Fingerprint
+import all LoialWorker.Versions
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.Old
 
@@ -36,7 +37,7 @@ private def hasInitializers (data : ModuleData) : Bool :=
 
 /-- Whether the module has any initializers that this kind of import can see. -/
 private def hasVisibleInitializers (mod : ImportedModule) : Bool :=
-  [mod.mainModule?, mod.irData? false].any (·.any hasInitializers)
+  [mod.mainModule?, codeOf? mod].any (·.any hasInitializers)
 
 /--
 How many of a module's initializers Lean runs for an import: none (0), those marked with `meta` (1), or all (2). See

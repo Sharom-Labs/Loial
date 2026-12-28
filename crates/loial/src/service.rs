@@ -615,7 +615,12 @@ impl Service {
     fn refusals(&self, check: &Check) -> Vec<(usize, String)> {
         let allowed = &check.request.settings.axioms;
         let found = |number: usize| match check.seen.versions[number].as_ref()? {
-            Version::Made(made) => Some(InFile { own: made.findings.clone(), ..InFile::default() }),
+            Version::Made(made) => {
+                let in_file = self.findings.as_ref().and_then(|findings| findings.get(&made.interface.parts));
+                let mut own = made.findings.clone();
+                own.extend(in_file.unwrap_or_default().own.into_iter().filter(|found| !made.findings.contains(found)));
+                Some(InFile { own, ..InFile::default() })
+            }
             Version::Compiled { parts, .. } if check.seen.plan.is_own(number) => self.findings.as_ref()?.get(parts),
             Version::Compiled { .. } => None,
         };
@@ -743,12 +748,13 @@ impl Service {
         let open = findings.unknown_packages(&packages);
         if !open.is_empty() {
             let plan = &check.seen.plan;
-            let first_part = |file: &CompiledFile| {
+            let data_of = |file: &CompiledFile| {
                 let record = plan.record(file.module, None, &self.cache)?;
-                plan.locate(file.module, None, &record, &self.cache)?.into_iter().next()
+                Some(plan.locate(file.module, None, &record, &self.cache)?.into_iter().take(3).collect())
             };
-            let paths: Option<Vec<PathBuf>> = open.iter().map(first_part).collect();
-            let request = request_for_packages(&paths.ok_or("a package has no compiled file")?);
+            let paths: Option<Vec<Vec<PathBuf>>> = open.iter().map(data_of).collect();
+            let paths = paths.ok_or("a package has no compiled file")?;
+            let request = request_for_packages(&paths, plan.workspace.writes_axioms(), self.cores.now());
             for (file, found) in open.iter().zip(self.ask_for_axioms(check, target, &request, open.len())?) {
                 findings.add_package(file, found);
             }
@@ -756,12 +762,15 @@ impl Service {
         }
         findings.set_packages(&packages);
         let opened = check.seen.plan.opened_packages();
+        let writes_axioms = check.seen.plan.workspace.writes_axioms();
         for file in &packages {
-            if !opened.contains(&file.module) && !findings.is_incomplete(file) {
+            let is_whole = opened.contains(&file.module) || findings.is_incomplete(file);
+            if !is_whole && (writes_axioms || !findings.has_foreign()) {
                 continue;
             }
             let plan = &check.seen.plan;
-            let record = plan.record(file.module, None, &self.cache);
+            let is_open = !findings.knows_whole(file);
+            let record = is_open.then(|| plan.record(file.module, None, &self.cache)).flatten();
             let paths = record.and_then(|record| plan.locate(file.module, None, &record, &self.cache));
             let paths = || Ok(paths.ok_or("a package has no compiled file")?.into_iter().take(3).collect());
             let mut problem = None;
@@ -772,11 +781,21 @@ impl Service {
                     Err(String::new())
                 }
             };
-            let result = findings.add_whole(file, &mut ask, paths);
+            let result = findings.add_whole(file, !is_whole, &mut ask, paths);
             if let Some(problem) = problem {
                 return Err(problem);
             }
             result?;
+        }
+        if !writes_axioms && findings.has_foreign() {
+            // The worker knows of the files checked here only what they declare and name themselves, and not what is behind the
+            // declarations of packages.
+            for (module, version) in check.seen.versions.iter().enumerate() {
+                if let Some(Version::Made(made)) = version {
+                    paths_of.insert(module, made.paths.iter().take(3).cloned().collect());
+                    files.push(CompiledFile { module, parts: made.interface.parts.clone() });
+                }
+            }
         }
         let open = findings.unknown(&files);
         if !open.is_empty() {

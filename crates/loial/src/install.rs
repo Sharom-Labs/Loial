@@ -15,8 +15,9 @@ macro_rules! sources {
     ($($name:literal),* $(,)?) => { [$(($name, include_str!(concat!("../../../worker/", $name)))),*] };
 }
 
-const SOURCES: [(&str, &str); 17] = sources![
+const SOURCES: [(&str, &str); 18] = sources![
     "LoialWorker/Above.lean",
+    "LoialWorker/Axioms.lean",
     "LoialWorker/Check.lean",
     "LoialWorker/Facts.lean",
     "LoialWorker/Fingerprint.lean",
@@ -34,9 +35,6 @@ const SOURCES: [(&str, &str); 17] = sources![
     "lake-manifest.json",
     "lakefile.toml",
 ];
-
-/// The version of Lean that the worker was written for.
-const TOOLCHAIN: &str = include_str!("../../../worker/lean-toolchain");
 
 /// The version of the worker, for whatever depends on what it does. It doesn't contain the version of Lean.
 pub fn worker_version() -> String {
@@ -136,12 +134,7 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
         let text = [output.stdout, output.stderr].concat();
         let text = String::from_utf8_lossy(&text);
         let errors: Vec<&str> = text.lines().filter(|line| line.contains("error")).take(5).collect();
-        let written_for = TOOLCHAIN.trim();
-        let hint = if version == written_for { "" } else { ". Loial doesn't support other versions yet" };
-        return Err(format!(
-            "the worker can't be built with {version}; it was written for {written_for}{hint}\n{}",
-            errors.join("\n")
-        ));
+        return Err(format!("the worker can't be built with {version}\n{}", errors.join("\n")));
     }
     std::fs::write(folder.join("done"), "").map_err(at)?;
     Ok(worker)

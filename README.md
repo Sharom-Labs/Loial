@@ -19,7 +19,8 @@ which a whole team gets the same one.
 
 **What it runs on:**
 
-- <!-- GAP: supported versions of Lean. --> Lean **[to be filled in]**, and no other versions yet. The project's `lean-toolchain` says which one a project uses.
+- Lean 4.35.0, 4.36.0, 4.37.0, 4.37.1, and 4.38.0-rc2, and no others: Loial uses Lean's internal functions, so each version is
+  tested on its own. The project's `lean-toolchain` says which one a project uses.
 - macOS on Apple silicon, where it is developed and tested.
 - <!-- GAP: Linux. Fill in the result of the Linux test. --> Linux: **[to be filled in]**
 

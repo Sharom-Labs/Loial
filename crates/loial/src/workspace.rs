@@ -130,6 +130,13 @@ impl Library {
         LeanArguments::parse(&self.all_arguments())
     }
 
+    /// Whether the machine code is made in a second step, by another program, and importers wait for it only if they need it.
+    pub fn postpones_code(&self) -> bool {
+        let name = "compiler.postponeCompile";
+        self.options.iter().any(|(option, _, value)| option.ends_with(name) && value == "true")
+            || self.all_arguments().iter().any(|argument| argument.ends_with(&format!("{name}=true")))
+    }
+
     fn has(&self, module: &str) -> bool {
         let is_chosen = |module: &str| self.globs.iter().any(|glob| glob.matches(module));
         is_chosen(module)
@@ -188,6 +195,16 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// The 38 of Lean 4.38.0-rc2.
+    pub fn minor_version(&self) -> u32 {
+        self.lean_version.split('.').nth(1).and_then(|part| part.parse().ok()).unwrap_or(0)
+    }
+
+    /// Whether Lean writes into a compiled file which axioms its visible declarations rest on.
+    pub fn writes_axioms(&self) -> bool {
+        self.minor_version() < 38
+    }
+
     pub fn read(root: &Path, say: &dyn Fn(&str)) -> Result<Workspace, String> {
         let toolchain = Toolchain::of(root)?;
         // Before Lean is asked anything, because `elan` would download a version first that is of no use here.
@@ -461,16 +478,17 @@ fn is_overridden(root: &Path) -> bool {
 }
 
 /// Which versions of Lean the worker is written and tested for.
-const SUPPORTED: [&str; 2] = ["4.35.0", "4.36.0"];
+const SUPPORTED: [&str; 5] = ["4.35.0", "4.36.0", "4.37.0", "4.37.1", "4.38.0-rc2"];
 
 fn check_version(version: &str) -> Result<(), String> {
     if SUPPORTED.contains(&version) {
         return Ok(());
     }
-    let supported = SUPPORTED.join(" and ");
+    let supported = SUPPORTED.join(", ");
     Err(format!(
-        "the project uses Lean {version}, and this version of Loial supports only {supported}. The file lean-toolchain says which \
-         version a project uses. `lake build` works with any"
+        "the project uses Lean {version}, and this version of Loial supports only {supported}. It uses Lean's internal functions, \
+         and these can change with every version. The file lean-toolchain says which version a project uses. `lake build` works \
+         with any"
     ))
 }
 

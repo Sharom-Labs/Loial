@@ -97,8 +97,12 @@ pub struct Trace {
 }
 
 /// The names that Lake gives to the combined hashes of an import, and the parts that are in them.
-const IMPORT_KINDS: [(&str, &[usize]); 3] =
-    [(":importArts", &[0]), (":importArts (meta)", &[0, 3, 4]), (":importAllArts", &[0, 1, 2, 3, 4])];
+const IMPORT_KINDS: [(&str, &[usize]); 4] = [
+    (":importArts", &[0]),
+    (":importArts (leanir)", &[0, 3]),
+    (":importArts (meta)", &[0, 3, 4]),
+    (":importAllArts", &[0, 1, 2, 3, 4]),
+];
 
 impl Trace {
     pub fn read(path: &Path, module: &str) -> Option<Trace> {

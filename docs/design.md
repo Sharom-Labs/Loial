@@ -6,7 +6,7 @@ What exists: `loial check` for files that are being edited, `loial build` for fi
 built files, and one server for all worktrees. [usage.md](usage.md) says how to use them. This page says why they are made as they
 are. Sections that begin with "Idea", and those at the end, are plans.
 
-Statements about Lean and Lake come from the sources of v4.36.0; paths are relative to `src/lean` of the toolchain,
+Statements about Lean and Lake come from the sources of v4.36.0, unless another version is named; paths are relative to `src/lean` of the toolchain,
 with Lake below `lake/`. Numbers about "our library" are from a library of about 3,600 files that builds on Mathlib
 and uses the module system.
 
@@ -113,7 +113,7 @@ mean something else. A state that was extended has the added modules last, which
 So the worker knows the place that each module has in the file's own order. An extension's state is computed again in that
 order if both an added module and a kept one after it have entries, or if the kept ones with entries come in another
 order. Otherwise the state continues from where it was. The numbers of the modules stay as they are. Four extensions
-use the place of entries as the module's number (initializers, `indirectModUseExt`, `exportedAxiomsExt`, and
+use the place of entries as the module's number (initializers, `indirectModUseExt`, up to 4.37 `exportedAxiomsExt`, and
 `namespacesExt`), and get their entries by number.
 
 **What depends on how a module is imported.** A kept state can be used for a file that sees more of a module, for example
@@ -255,7 +255,7 @@ What this rests on, and what we do about it:
   `loial build` leaves them to `lean`.
 - *The worker is compiled with the project's version of Lean.* Its sources are the same for all versions. What differs in
   Lean's functions is in `LoialWorker/Versions.lean`, where `from_lean 36 then a else b` chooses when the worker is compiled.
-  Between 4.35 and 4.36 that is three functions. Whether another version really gives the same files as `lean` has to be
+  [Versions of Lean](#versions-of-lean) lists what that is. Whether another version really gives the same files as `lean` has to be
   shown by the tests, with a worker for that version: they use the one in `worker/lean-toolchain`. A new version of Mathlib
   can also have other state, which somebody has to review (`all_state_of_mathlib_was_reviewed` finds it).
 - *Elaboration reads nothing else.* `include_str` does, and Lake doesn't notice it. Loial does: such files are part of a
@@ -1041,6 +1041,45 @@ Someone who tries Loial has a project that `lake new` or a Mathlib template has 
   are in `/tmp`, in a folder whose name has a hash of the other path. At first, they were in the same place as those of commands
   that have their temporary files in `/tmp`, so `loial stop --all` in a test ended the server of the user's own work.
 
+## Versions of Lean
+
+Loial supports a list of versions, and refuses all others, also a new patch release, a nightly, and another release candidate, with
+a message that names the list. It calls internal functions of Lean, and that the worker can be compiled doesn't show that they
+still mean the same. A version gets into the list when all tests have passed with a worker for it. What differs for the worker is in
+`Versions.lean`, and for the driver in `interface.rs`.
+
+**4.37** no longer makes one table of all constants for an import. Each compiled file has a table of its own, and a tree of modules
+finds a name's module when somebody asks for it. So a state that grows gets a new tree over all of its modules: that takes a step for
+each module, and not for each constant. If two modules declare the same name, the first one in the file's order of imports counts, so
+the tree gets the modules in that order, whatever their numbers are, and conflicts are looked for in the same order. Two other changes
+matter for a state that grows:
+
+- Extensions for instances and `simp` keep a summary of each module in its compiled file, and look at the entries only when a search gets
+  there. The summaries have numbers of modules in them, and their order decides which lemma comes first. Such an extension is therefore
+  made anew for each state, from a list of the modules in the file's order. That is cheap, because it only collects summaries.
+- The syntax of imports is parsed into tables on demand, by functions that keep the environment that they were made for. So the parser's
+  extension is also made anew.
+
+**4.38** changes what can be known about imports.
+
+- *Axioms* are no longer written into compiled files. `#print axioms` in a file with `module` starts another process that imports the same
+  with all proofs, and remembers its answers by the names of the imports. In a worker, a later version of an import would get the
+  answer for an earlier one. The worker has the files itself, so it looks there, and says the same with the same words.
+  For what isn't proved, Loial reads those files of packages as a whole that declare an axiom, or have the name of `sorry` or of
+  something that rests on an axiom in their bytes. Otherwise nothing in a file can rest on one. That is done once for each file. What
+  Lake's own modules declare isn't looked at: they have axioms about types in lakefiles, and only files that import `Lake` see them.
+- *Bytes* are a third kind of literal. Fingerprints and recorded proofs have a form of their own for them. The worker is written so that it
+  can't be compiled when Lean adds a fourth.
+- *`native_decide`* is an error unless the option `trustEvalAsAxioms` is set. The proof names an axiom that is made for it, and such a proof
+  is never recorded, so there is none that could be replayed without the option.
+- *`meta.restrict`* keeps the files of a library from running their own code. Lean sets it for the rest of a process, so a process that has
+  had such a file refuses others.
+- *Code of imports* is loaded for each file, also if it isn't imported for macros. Lake's records name it as `imports (leanir)`, and Loial
+  computes the same.
+
+Since 4.36, Lake can leave the generation of code to a second program (`compiler.postponeCompile`). The compiled files are then made in
+another way, and Loial leaves such libraries to Lake.
+
 ## Settings
 
 A machine has `settings.toml`, and a project can have `loial.toml`. They were JSON files at first. TOML has comments, and its tables say
@@ -1373,7 +1412,7 @@ Four cores, one run each, on a machine with other builds, so the times are provi
 
 ## Next steps
 
-1. More versions of Lean.
+1. A way to try a version of Lean that Loial wasn't tested with, for those who ask for it.
 2. Installation without a Rust compiler.
 3. `loial check`: faster first answers, and messages that say what to do next.
 4. What a first search spends its time on, for example Mathlib's tactics that aren't compiled to machine code.

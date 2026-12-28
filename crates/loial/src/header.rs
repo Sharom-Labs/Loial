@@ -1,6 +1,6 @@
 //! Reading the header of a Lean file: `module`, `prelude`, and the import lines.
 //!
-//! This follows `Lean.Parser.Module.header` and `Lean.Elab.HeaderSyntax.imports` (Lean v4.36.0). Loial needs the
+//! This follows `Lean.Parser.Module.header` and `Lean.Elab.HeaderSyntax.imports` (Lean v4.35.0 to v4.38.0-rc2). Loial needs the
 //! header before any Lean process runs, so it can't ask Lean for it.
 
 use std::fmt;

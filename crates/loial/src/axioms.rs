@@ -3,11 +3,13 @@
 //! What a theorem rests on is known where it is checked. For compiled files, it is enough to know which axioms each file of the
 //! project declares, and which declarations name `sorry` themselves or something of a package that rests on an additional axiom.
 //! Whatever else in the project rests on one has such a file among its imports. For the visible declarations of a package, Lean
-//! has written down which axioms they rest on.
+//! has written down which axioms they rest on. From 4.38 on, it hasn't, so all files of packages count as a whole that declare an
+//! axiom, or name `sorry` or something that rests on one.
 
 use crate::install::worker_version;
 use crate::lake::hash_of_text;
 use crate::plan::in_parallel;
+use memchr::memmem::Finder;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -181,22 +183,39 @@ impl KnownFindings {
         self.foreign.dedup();
     }
 
+    pub fn knows_whole(&self, file: &CompiledFile) -> bool {
+        self.known.contains_key(&self.whole_key(file))
+    }
+
+    /// Whether something in packages rests on an additional axiom.
+    pub fn has_foreign(&self) -> bool {
+        !self.foreign.is_empty()
+    }
+
     /// Whether Lean hasn't written down for all declarations of a package's file what they rest on.
     pub fn is_incomplete(&self, file: &CompiledFile) -> bool {
         self.known.get(&KnownFindings::package_key(file)).is_none_or(Value::is_null)
     }
 
-    /// Adds all declarations of a package's file, after those of the files that it imports. If nobody has looked, `ask` does.
+    /// Adds all declarations of a package's file, after those of the files that it imports. If nobody has looked, `ask` does. With
+    /// `only_if_named`, it is known that the file declares no axiom itself.
     pub fn add_whole(
         &mut self,
         file: &CompiledFile,
+        only_if_named: bool,
         ask: &mut dyn FnMut(&Value) -> Result<Value, String>,
         paths: impl FnOnce() -> Result<Vec<PathBuf>, String>,
     ) -> Result<(), String> {
         let key = self.whole_key(file);
         let found = match self.known.get(&key) {
             Some(found) => found.clone(),
-            None => ask(&json!({"command": "axiomsOfPackages", "foreign": self.foreign, "wholeFile": paths()?}))?,
+            None => {
+                let paths = paths()?;
+                match only_if_named && !NamesOfOpen::new(self).are_in(&paths) {
+                    true => json!([]),
+                    false => ask(&json!({"command": "axiomsOfPackages", "foreign": self.foreign, "wholeFile": paths}))?,
+                }
+            }
         };
         let list = found.as_array().ok_or("the worker's answer about a package is incomplete")?;
         self.foreign.extend(list.iter().cloned());
@@ -249,27 +268,40 @@ impl KnownFindings {
     }
 }
 
-/// The worker's request for files of the project with these data parts.
-pub fn request_for(files: &[Vec<PathBuf>], known: &KnownFindings, threads: usize) -> Value {
-    // For visible declarations, the worker knows without a look at terms which axioms they rest on. Any other can rest on `sorry`,
-    // or on something in `foreign`, only if the name is in the file. Reading bytes is faster than looking at terms. A later part
-    // refers to what is in an earlier one, so the name can be in any of them.
-    let mut names: BTreeSet<&str> =
-        known.foreign.iter().filter_map(|entry| entry[0].as_array()?.last()?.as_str()).collect();
-    names.insert("sorryAx");
-    let has_all_names = known
-        .foreign
-        .iter()
-        .all(|entry| entry[0].as_array().is_some_and(|name| name.last().is_some_and(Value::is_string)));
-    let searches: Vec<_> = names.iter().map(|name| memchr::memmem::Finder::new(name.as_bytes())).collect();
-    let can_rest_on_one = |parts: &Vec<PathBuf>| {
+/// Searches files for the names of what isn't proved: `sorry`, and declarations of packages. Something can rest on one of them, if
+/// Lean hasn't said so already, only if the name is in the file. Reading bytes is faster than looking at terms.
+struct NamesOfOpen<'a> {
+    searches: Vec<Finder<'a>>,
+    /// Some names are only numbers.
+    has_all: bool,
+}
+
+impl NamesOfOpen<'_> {
+    fn new(known: &KnownFindings) -> NamesOfOpen<'_> {
+        let last = |entry: &'_ Value| entry[0].as_array().and_then(|name| name.last()).is_some_and(Value::is_string);
+        let mut names: BTreeSet<&str> =
+            known.foreign.iter().filter_map(|entry| entry[0].as_array()?.last()?.as_str()).collect();
+        names.insert("sorryAx");
+        NamesOfOpen {
+            searches: names.iter().map(|name| Finder::new(name.as_bytes())).collect(),
+            has_all: known.foreign.iter().all(last),
+        }
+    }
+
+    /// A later part refers to what is in an earlier one, so the name can be in any of them.
+    fn are_in(&self, parts: &[PathBuf]) -> bool {
         let is_in = |path: &PathBuf| {
             let bytes = std::fs::read::<&Path>(path);
-            bytes.map_or(true, |bytes| searches.iter().any(|search| search.find(&bytes).is_some()))
+            bytes.map_or(true, |bytes| self.searches.iter().any(|search| search.find(&bytes).is_some()))
         };
-        !has_all_names || searches.len() > MOST_SEARCHES || parts.is_empty() || parts.iter().any(is_in)
-    };
-    let found = in_parallel(files, threads, can_rest_on_one);
+        !self.has_all || self.searches.len() > MOST_SEARCHES || parts.is_empty() || parts.iter().any(is_in)
+    }
+}
+
+/// The worker's request for files of the project with these data parts.
+pub fn request_for(files: &[Vec<PathBuf>], known: &KnownFindings, threads: usize) -> Value {
+    let names = NamesOfOpen::new(known);
+    let found = in_parallel(files, threads, |parts: &Vec<PathBuf>| names.are_in(parts));
     let files: Vec<Value> = files.iter().zip(found).map(|(parts, looks)| json!([parts, looks])).collect();
     json!({"command": "axioms", "foreign": known.foreign, "files": files})
 }
@@ -277,8 +309,13 @@ pub fn request_for(files: &[Vec<PathBuf>], known: &KnownFindings, threads: usize
 /// With more names than this, looking at all terms isn't slower.
 const MOST_SEARCHES: usize = 50;
 
-/// The worker's request for files of packages. Of each, only the first data part is needed.
-pub fn request_for_packages(files: &[PathBuf]) -> Value {
+/// The worker's request for files of packages. If Lean writes down the axioms, only the first data part of each is needed.
+pub fn request_for_packages(files: &[Vec<PathBuf>], writes_axioms: bool, threads: usize) -> Value {
+    let nothing = KnownFindings::default();
+    let names = NamesOfOpen::new(&nothing);
+    let names_sorry = |parts: &Vec<PathBuf>| !writes_axioms && names.are_in(parts);
+    let found = in_parallel(files, threads, names_sorry);
+    let files: Vec<Value> = files.iter().zip(found).map(|(parts, names_sorry)| json!([parts, names_sorry])).collect();
     json!({"command": "axiomsOfPackages", "files": files})
 }
 

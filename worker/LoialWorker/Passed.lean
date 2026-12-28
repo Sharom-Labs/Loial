@@ -3,6 +3,7 @@ module
 public import Lean.CoreM
 import all Lean.Environment
 import all Lean.AddDecl
+import LoialWorker.Versions
 import Lean.PrivateName
 
 /-!
@@ -36,7 +37,7 @@ open Lean
 private structure Passed where
   proof : TheoremVal
   maxHeartbeats : Nat
-  maxRecDepth : Nat
+  maxRecDepth : USize
 
 /-- What the kernel has accepted in one version of a file. -/
 public structure PassedProofs where
@@ -147,7 +148,7 @@ public def addReusedProof (levelParams : List Name) (theoremName : Name) (type v
     if isSameProof passed.proof proof then
       proof := passed.proof
   let asked : Passed := {
-    proof, maxHeartbeats := Core.getMaxHeartbeats options, maxRecDepth := maxRecDepth.get options }
+    proof, maxHeartbeats := Core.getMaxHeartbeats options, maxRecDepth := kernelDepth options }
   let before := (← getEnv).checked
   let async ← (← getEnv).addConstAsync (reportExts := false) name .thm (exportedKind? := none)
   async.commitConst async.asyncEnv (some (.thmInfo proof))
@@ -157,7 +158,7 @@ public def addReusedProof (levelParams : List Name) (theoremName : Name) (type v
     try
       let env ← getEnv
       let isKnown ← session.knows env.checked.get.constants asked
-      let result := env.addDeclCore asked.maxHeartbeats.toUSize asked.maxRecDepth.toUSize (.thmDecl proof)
+      let result := env.addDeclCore asked.maxHeartbeats.toUSize asked.maxRecDepth (.thmDecl proof)
         (← read).cancelTk? (doCheck := !isKnown)
       setEnv (← ofExceptKernelException result)
       if isKnown then

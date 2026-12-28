@@ -2015,19 +2015,30 @@ impl Build<'_> {
     fn set_packages(&self, findings: &mut KnownFindings, packages: &[CompiledFile]) -> Result<(), String> {
         findings.set_packages(packages);
         let opened = self.plan.opened_packages();
-        for file in packages {
-            if !opened.contains(&file.module) && !findings.is_incomplete(file) {
-                continue;
-            }
-            let mut ask = |request: &Value| {
-                let mut worker = self.start_empty_worker()?;
-                let answer = worker.ask(request, LOAD_LIMIT);
-                worker.stop();
-                found_in(&answer?.value, 1)?.pop().ok_or_else(|| "no answer about a package".to_string())
+        let writes_axioms = self.plan.workspace.writes_axioms();
+        let mut worker = None;
+        let mut ask = |request: &Value| {
+            let worker = match &mut worker {
+                Some(worker) => worker,
+                none => none.insert(self.start_empty_worker()?),
             };
-            findings.add_whole(file, &mut ask, || self.data_of(file.module))?;
+            let answer = worker.ask(request, LOAD_LIMIT)?;
+            found_in(&answer.value, 1)?.pop().ok_or_else(|| "no answer about a package".to_string())
+        };
+        let mut add_all = || {
+            for file in packages {
+                let is_whole = opened.contains(&file.module) || findings.is_incomplete(file);
+                if is_whole || !writes_axioms && findings.has_foreign() {
+                    findings.add_whole(file, !is_whole, &mut ask, || self.data_of(file.module))?;
+                }
+            }
+            Ok(())
+        };
+        let result = add_all();
+        if let Some(worker) = worker {
+            worker.stop();
         }
-        Ok(())
+        result
     }
 
     /// The parts with data of a compiled file.
@@ -2057,7 +2068,7 @@ impl Build<'_> {
                 paths.push(self.data_of(*module)?);
             }
             let request = if in_packages {
-                request_for_packages(&paths.iter().filter_map(|paths| paths.first().cloned()).collect::<Vec<_>>())
+                request_for_packages(&paths, self.plan.workspace.writes_axioms(), self.cores.now().max(1))
             } else {
                 request_for(&paths, findings, self.cores.now().max(1))
             };

@@ -113,7 +113,7 @@ fn messages_say_what_to_do() {
     // Nothing of this version is downloaded.
     project.write("lean-toolchain", "leanprover/lean4:v4.19.0\n");
     for command in ["build", "check P/A.lean"] {
-        project.expect(command, 2, &["uses Lean 4.19.0", "supports only 4.35.0 and 4.36.0"]);
+        project.expect(command, 2, &["uses Lean 4.19.0", "supports only 4.35.0, 4.36.0, "]);
     }
     std::fs::copy(worker_folder().join("lean-toolchain"), project.0.join("lean-toolchain")).unwrap();
     // Lake has made the folder of a package, and then the download was stopped.

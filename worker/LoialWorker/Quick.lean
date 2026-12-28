@@ -2,6 +2,7 @@ module
 
 public import LoialWorker.Check
 import all LoialWorker.Check
+import LoialWorker.Axioms
 import LoialWorker.Facts
 import LoialWorker.Passed
 import LoialWorker.Recording
@@ -10,6 +11,7 @@ import all Lean.Environment
 import all Lean.CompactedRegion
 import all Lean.Elab.Frontend
 import all Lean.DeclarationRange
+import LoialWorker.Versions
 import Lean.PrivateName
 import all Lean.OriginalConstKind
 import all Lean.Util.CollectAxioms
@@ -193,12 +195,12 @@ private def moduleOf (env : Environment) : IO ReadModule := do
     root := unsafe unsafeCast () }
   let entries ← computeExtEntries env
   let part (level : OLeanLevel) : IO (ModuleData × CompactedRegion) :=
-    return (← mkModuleData env level entries, region)
+    return (finishModuleData (← mkModuleData env level entries), region)
   if !env.header.isModule then
-    return { parts := #[(← mkModuleData env, region)] }
+    return { parts := #[(finishModuleData (← mkModuleData env), region)] }
   return {
     parts := #[← part .exported, ← part .server, ← part .private]
-    irParts := #[(default, region), (mkIRData env, region)] }
+    irParts := #[(finishModuleData default, region), (finishModuleData (mkIRData env), region)] }
 
 /-- Writes the same files as `writeModule`, which would do the work of `moduleOf` again. -/
 private def ReadModule.write (module : ReadModule) (name : Name) (olean : System.FilePath) : IO Unit := do
@@ -327,6 +329,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let options ← request.arguments.foldlM addOption worker.settings.options
   let options := options.mergeBy (fun _ _ fromProject => fromProject) request.options.toOptions
   let settings := { worker.settings with options, isModule := HeaderSyntax.isModule header }
+  if let some reason ← whyOtherRestrictions? options then
+    return (worker, json% { "ok": false, "refused": $(reason) })
   worker.modules.addOrigins (areOwn := true) request.origins
   worker.modules.addOrigins (areOwn := false) request.packageOrigins
   let made ← (makeState (wantsSyntax := !request.recordings.isEmpty) settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
@@ -357,6 +361,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     | some file => pure (file.start, file.parserState)
     | none =>
       let setup := { name, package? := request.package, isModule := settings.isModule }
+      noteModules name worker.modules
       let env ← state.startFile setup imports
       -- Lean then keeps the results of single commands, as it does for an editor.
       let options := internal.cmdlineSnapshots.set options false

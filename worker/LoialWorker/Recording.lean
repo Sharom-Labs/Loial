@@ -6,9 +6,9 @@ public import LoialWorker.Above
 import LoialWorker.Initializers
 import LoialWorker.Places
 import LoialWorker.ProofText
+import LoialWorker.Versions
 import Lean.ExtraModUses
 import Lean.ReservedNameAction
-import all Lean.Util.CollectAxioms
 import all Lean.ScopedEnvExtension
 import all Lean.ExtraModUses
 import all Lean.Environment
@@ -403,11 +403,7 @@ Whether the proof itself names an axiom beyond those of Lean's library. `sorry` 
 like axioms, too, where only their statement is visible.
 -/
 private def hasAdditionalAxiom (env : Environment) (proof : Expr) : Bool :=
-  let known := exportedAxiomsExt.getState (asyncMode := .local) env
-  proof.getUsedConstants.any fun name =>
-    name ∉ [``propext, ``Classical.choice, ``Quot.sound] && (env.findAsync? name).any (·.kind matches .axiom)
-      -- A real axiom rests on itself.
-      && (known.find? env name).all (·.contains name)
+  proof.getUsedConstants.any fun name => name ∉ [``propext, ``Classical.choice, ``Quot.sound] && isAxiom env name
 
 /--
 Extensions that change when Lean makes a definition for a `match` in a proof: how it is compiled, what it matches, and its

@@ -160,6 +160,10 @@ fn nothing_hides_it() {
     let cases = cases();
     let add = |name: &str| {
         let worktree = worktrees.add(name, json!({}));
+        // Since 4.38, `native_decide` is an error without this option.
+        let lakefile = std::fs::read_to_string(worktree.folder.join("lakefile.toml")).unwrap();
+        let options = "[leanOptions]\nweak.trustEvalAsAxioms = true\n";
+        worktree.write("lakefile.toml", &lakefile.replace("[leanOptions]\n", options));
         for Case(name, text, _) in &cases {
             worktree.write_module(name, text);
         }

@@ -2,6 +2,7 @@ module
 
 public import Lean.Expr
 public import Lean.Data.Json
+import LoialWorker.Versions
 
 /-!
 # Finished proofs as text
@@ -69,8 +70,10 @@ private partial def writeExpr (e : Expr) : WriteM Nat := do
       add #["forall", ← writeName name, ← writeExpr type, ← writeExpr body, binderInfoNumber info]
     | .letE name type value body nonDep => do
       add #["let", ← writeName name, ← writeExpr type, ← writeExpr value, ← writeExpr body, nonDep]
-    | .lit (.natVal number) => add #["nat", toString number]
-    | .lit (.strVal text) => add #["text", text]
+    | .lit literal => match valueOfLiteral literal with
+      | .number number => add #["nat", toString number]
+      | .text text => add #["text", text]
+      | .bytes bytes => add #["bytes", .arr (bytes.data.map fun byte => toJson byte.toNat)]
     | .proj type index value => do add #["proj", ← writeName type, index, ← writeExpr value]
     -- Notes for messages and later tactics. A finished proof doesn't need them.
     | .mdata _ inner => writeExpr inner
@@ -132,6 +135,12 @@ public def proofOfText (text : String) : Except String Expr := do
         let some number := (← (← field 1).getStr?).toNat? | throw "a number is broken"
         pure <| .expression (mkRawNatLit number)
       | "text" => pure <| .expression (.lit (.strVal (← (← field 1).getStr?)))
+      | "bytes" =>
+        let numbers ← (← (← field 1).getArr?).mapM (·.getNat?)
+        if numbers.any (· > 255) then
+          throw "a byte is broken"
+        let some literal := literalOfBytes? ⟨numbers.map (·.toUInt8)⟩ | throw "this version of Lean has no literals of bytes"
+        pure <| .expression (.lit literal)
       | "proj" => pure <| .expression (mkProj (← name 1) (← (← field 2).getNat?) (← expr 3))
       | tag => throw s!"there is no node '{tag}'"
     read := read.push next

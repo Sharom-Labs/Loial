@@ -5,14 +5,13 @@ public import Lean.Data.Json
 import Std.Data.HashMap.AdditionalOperations
 public import LoialWorker.Initializers
 public import LoialWorker.Fingerprint
-import LoialWorker.Versions
+import all LoialWorker.Versions
 import all LoialWorker.Initializers
 import all Lean.Environment
 import all Lean.ScopedEnvExtension
 import all Lean.Compiler.InitAttr
 import Lean.Compiler.InitAttr
 import Lean.Compiler.ModPkgExt
-import all Lean.Util.CollectAxioms
 import all Lean.ExtraModUses
 import all Lean.Namespace
 import Lean.Parser.Extension
@@ -150,8 +149,8 @@ and an extension can reach the environment that it was made in. If another threa
 time, the counts are wrong afterwards, and something is freed that is still in use. So whatever a new environment has in
 common with running threads must have gone through here before, while only one thread knew it.
 -/
-private def shareForever (value : α) : BaseIO α :=
-  unsafe Runtime.markPersistent value
+@[implemented_by Runtime.markPersistent]
+private def shareForever (value : α) : BaseIO α := return value
 
 public def ReadModules.add (modules : ReadModules) (key : String) (module : ReadModule) : BaseIO Unit := do
   let module ← shareForever module
@@ -313,7 +312,7 @@ where
       let importAll := level == .private || importAll && i.importAll
       let isExported := isExported && i.isExported
       let needsIRTrans := needsIRTrans || needsData && i.isMeta
-      let needsIR := needsIRTrans || importAll || level > .exported
+      let needsIR := needsIRTrans || importAll || level > .exported || (readsAllCode && needsData)
       if !needsData && !needsIR then
         continue
       let irPhases := if importAll then .all else if needsIRTrans then .comptime else .runtime
@@ -325,7 +324,7 @@ where
         let isExported := isExported || known.isExported
         let needsData := needsData || known.hasData
         let needsIRTrans := needsIRTrans || known.needsIRTrans
-        let needsIR := needsIRTrans || importAll
+        let needsIR := needsIRTrans || importAll || (readsAllCode && needsData)
         let irPhases := if irPhases == known.irPhases then irPhases else .all
         if importAll != known.importAll || isExported != known.isExported || needsIRTrans != known.needsIRTrans ||
             needsData != known.hasData || irPhases != known.irPhases then
@@ -446,9 +445,6 @@ private def sortedByPlace (places : Array Nat) : Array Nat :=
   let numbers := Array.replicate (places.foldl (max · <| · + 1) 0) none
   (places.zipIdx.foldl (fun numbers (place, number) => numbers.set! place (some number)) numbers).filterMap id
 
-private instance : Inhabited ImportedModule :=
-  ⟨{ module := .anonymous, irPhases := .runtime, hasData := false, needsIRTrans := false, parts := #[], irParts := #[] }⟩
-
 /-- How a file sees a module, as one number. Comparing these is much faster than comparing modules. -/
 private def viewOf (mod : ImportedModule) : Nat :=
   let bit (condition : Bool) (value : Nat) := if condition then value else 0
@@ -488,20 +484,6 @@ private def KeptState.fits (state : KeptState) (wanted : WantedModules) : IO (Ex
       places := places.push position
   return { state, missing, missingFacts, widened, places, isInOrder }
 
-/-- Adds a module's constants to a map, with the checks that `finalizeImport` makes. -/
-private def addConstants (constants : Std.HashMap Name ConstantInfo) (data : ModuleData) :
-    IO (Std.HashMap Name ConstantInfo) := do
-  let mut constants := constants
-  for name in data.constNames, info in data.constants do
-    if let some previous := constants[name]? then
-      if subsumesInfo constants info previous then
-        constants := constants.insert name info
-      else if !subsumesInfo constants previous info then
-        throw <| IO.userError s!"two imported modules contain '{name}'"
-    else
-      constants := constants.insert name info
-  return constants
-
 /--
 Adds the entries of modules to an array of extension states, each with its module's number. `count` is the number of all
 modules. Returns the names of the extensions that got some.
@@ -525,13 +507,18 @@ private unsafe def addEntries (states : Array EnvExtensionState) (count : Nat)
 
 /--
 As `addEntries`, for the entries that only running code needs, each with its module's number. `count` is the number of
-modules. Extensions without any entries keep an empty array.
+modules. Extensions without any entries keep an empty array. A module of which the file sees more now can have its entries
+from another part of it, so the earlier ones go.
 -/
 private unsafe def addIREntries (states : Array EnvExtensionState) (count : Nat)
     (data : Array (ModuleIdx × ModuleData)) : IO (Array EnvExtensionState) := do
   let mut states := states
   let extensions ← persistentEnvExtensionsRef.get
   let numbers ← mkExtNameMap 0
+  for extension in extensions do
+    states := extension.toEnvExtension.modifyStateImpl states fun s =>
+      if s.importedEntries.isEmpty then s
+      else { s with importedEntries := data.foldl (fun entries (module, _) => entries.setIfInBounds module #[]) s.importedEntries }
   for (module, data) in data do
     for (name, entries) in data.entries do
       if let some number := numbers[name]? then
@@ -550,7 +537,7 @@ private def growScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvExte
   let mut scopedEntries := stack.scopedEntries
   for entry in entries.flatten do
     match entry with
-    | .global entry => state := extension.descr.addEntry state (← extension.descr.ofOLeanEntry state entry)
+    | .global entry => state := addImportedEntry extension.descr state (← extension.descr.ofOLeanEntry state entry)
     | .scoped ns entry => scopedEntries := scopedEntries.insert ns (← extension.descr.ofOLeanEntry state entry)
   return { stack with stateStack := [{ top with state }], scopedEntries }
 
@@ -606,7 +593,7 @@ private def importScoped (extension : ScopedEnvExtension EnvExtensionEntry EnvEx
   for place in done...modules.size do
     for entry in modules[place]!.2 do
       match entry with
-      | .global entry => state := extension.descr.addEntry state (← extension.descr.ofOLeanEntry state entry)
+      | .global entry => state := addImportedEntry extension.descr state (← extension.descr.ofOLeanEntry state entry)
       | .scoped ns entry => scopedEntries := scopedEntries.insert ns (← extension.descr.ofOLeanEntry state entry)
     let next := place + 1
     if next % checkpointDistance == 0 || next == modules.size then
@@ -646,7 +633,7 @@ private unsafe def importExtensions (env : Environment) (options : Options) (pri
   let state := description.toEnvExtension.getState (asyncMode := .sync) env
   let attributes ← getNumBuiltinAttributes
   let context := { env, opts := options }
-  let newState ← match (← scopedEnvExtensionsRef.get).find? (·.ext.name == description.name) with
+  let newState ← match (← stepwiseExtensions).find? (·.ext.name == description.name) with
     | some extension =>
       let made ← importScoped extension initializedPrint (unsafeCast (prints.zip state.importedEntries)) context
       pure (unsafeCast made)
@@ -691,7 +678,7 @@ order matters only for `indirectModUseExt`; `sortIndirectUses` takes care of tha
 -/
 private def wantsModuleNumbers : List Name :=
   -- Initializers have run already.
-  [regularInitAttr.ext.name, exportedAxiomsExt.name, indirectModUseExt.name, namespacesExt.name]
+  [regularInitAttr.ext.name, indirectModUseExt.name, namespacesExt.name] ++ axiomExtensions
 
 /--
 Puts the modules that say something about a name into the file's order. `indirectModUseExt` lists their numbers in the order
@@ -731,25 +718,21 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
   let some newData := withNewData.mapM fun (number, mod) => mod.mainModule?.map ((number, ·))
     | throw <| IO.userError "a module has no data"
   let code := (widened ++ numbered).map fun (number, mod) =>
-    (number, mod.irData? false |>.getD default)
-  let mut numbers := base.const2ModIdx
-  let mut privateConstants := base.constants.map₁
-  let mut publicConstants := state.env.base.public.constants.map₁
+    (number, codeOf? mod |>.getD default)
   let mut moduleData := base.header.moduleData ++ added.map fun _ => default
   for (number, data) in newData do
-    privateConstants ← addConstants privateConstants data
     moduleData := moduleData.set! number data
-    for name in data.constNames do
-      numbers := numbers.insertIfNew name number
-  for (number, data) in code do
-    for name in data.extraConstNames do
-      numbers := numbers.insertIfNew name number
+  let mut newPublic := #[]
   if settings.isModule then
     for (number, mod) in widened ++ numbered do
       let wasThere := state.modules[number]?.any fun old => old.isExported && old.hasData == mod.hasData
       if mod.isExported && !wasThere then
         if let some data := mod.publicModule? then
-          publicConstants ← addConstants publicConstants data
+          newPublic := newPublic.push (number, data)
+  let sorted := sortedByPlace places
+  let grown : GrownModules := {
+    imports, isModule := settings.isModule, modules, moduleData, places, sorted, newData, newCode := code, newPublic }
+  let (withConstants, publicConstants) ← growConstants state.env grown
   finish "constants"
   -- Modules of other files can have registered extensions since the state was made.
   let extensions ← EnvExtension.ensureExtensionsArraySize base.extensions
@@ -764,9 +747,7 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
       extensions := extension.toEnvExtension.modifyStateImpl extensions fun s => { s with importedEntries := entries }
   finish "entries"
   let irBaseExts ← addIREntries (← EnvExtension.ensureExtensionsArraySize base.irBaseExts) modules.size code
-  let privateBase ← withCounters base { base with
-    const2ModIdx := numbers
-    constants := .fromHashMap privateConstants false
+  let privateBase ← withCounters base { withConstants with
     extensions, irBaseExts
     header := {
       trustLevel := settings.trustLevel, imports, isModule := settings.isModule
@@ -775,26 +756,35 @@ private unsafe def growState (settings : ImportSettings) (fit : Fit) (imports : 
       regions := base.header.regions ++ withNewData.flatMap (fun (_, mod) => (mod.parts ++ mod.irParts).map (·.2)) } }
   let mut env : Environment := { state.env with
     base.private := privateBase
-    base.public := { privateBase with constants := .fromHashMap publicConstants false, header.regions := #[] }
+    base.public := { privateBase with constants := publicConstants, header.regions := #[] }
     serverBaseExts := extensions
     checked := .pure privateBase
     importRealizationCtx? := none }
-  let sorted := sortedByPlace places
   let isNew := newData.foldl (fun isNew (number, _) => isNew.set! number true) (Array.replicate modules.size false)
   let newInOrder := sorted.filter (isNew[·]!)
   let printsOfData := printsOfData modules prints
   let initializedPrint := printOfInitialized (← initialized.get)
   finish "environment"
-  let scopedExtensions ← scopedEnvExtensionsRef.get
+  let scopedExtensions ← stepwiseExtensions
+  -- Whether the modules that were there kept their numbers and come first.
+  let isAppended := sorted == .range modules.size && newData.all fun (number, _) => first.ble number
+  let mut ordered? : Option Environment := none
   let isMorePublic := widened.any fun (number, mod) => mod.isExported && !state.modules[number]?.any (·.isExported)
   for extension in ← persistentEnvExtensionsRef.get do
     let late := isLate extension
     let hasChanged := changed.contains extension.name || (isMorePublic && extension.name == namespacesExt.name)
-    if !late && isInOrder && !hasChanged then
+    let hasSummary ← hasSummary extension.name
+    if !late && !hasChanged && (if hasSummary then isAppended else isInOrder) then
       continue
     let old := extension.toEnvExtension.getState (asyncMode := .sync) env
-    let context := { env, opts := settings.options }
-    let continues := !late && canContinue old.importedEntries state.places isNew sorted
+    let mut context := { env, opts := settings.options }
+    if hasSummary && sorted != .range modules.size then
+      let ordered ← match ordered? with
+        | some ordered => pure ordered
+        | none => inFileOrder env grown
+      ordered? := some ordered
+      context := { context with env := ordered }
+    let continues := !late && !hasSummary && canContinue old.importedEntries state.places isNew sorted
     if continues && !hasChanged then
       continue
     let scoped? := scopedExtensions.find? (·.ext.name == extension.name)
@@ -885,7 +875,9 @@ private unsafe def syntaxIn (read : ReadModule) : SyntaxEntries := Id.run do
             | .token token => (s!"token {token}", none)
             | .kind kind => (s!"kind {kind}", none)
             | .category category name behavior => (s!"category {category} {name} {repr behavior}", none)
-            | .parser category name priority => (s!"parser {category} {name} {priority}", some name)
+            | .parser .. => match parserText? entry with
+              | some (text, name) => (text, some name)
+              | none => ("parser", none)
           found := { found with texts := found.texts.push s!"{place} {text}", names := found.names ++ name?.toArray }
           if let .kind kind := entry then
             found := { found with defined := found.defined.insert kind }
@@ -1071,8 +1063,7 @@ private def stateOf (isPermanent : Bool) (settings : ImportSettings) (readModule
   -- same modules run at that time, see `shareForever`.
   let review : IO.Ref (Option (Task (Except IO.Error Unit))) ← IO.mkRef none
   let build : IO Environment := do
-    let env ← finalizeImport (leakEnv := isPermanent) (loadExts := false) (level := settings.level) resolved imports
-      settings.options settings.trustLevel
+    let env ← importConstants isPermanent settings.level resolved imports settings.options settings.trustLevel
     noteStep "constants"
     let env ← if new.isEmpty then pure env else shareForever env
     if !new.isEmpty && (← review.get).isNone then

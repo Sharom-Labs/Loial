@@ -406,7 +406,8 @@ fn a_replay_makes_the_same_helpers() {
     std::fs::remove_dir_all(project.folder.join(".lake/build")).unwrap();
     assert!(project.run("lake", &["build"]).status.success());
     assert_eq!(ours, has_helpers());
-    assert_eq!(ours[0], [true, true], "Lean doesn't make this theorem anymore: {ours:?}");
+    // Since 4.38, it is only in the private part.
+    assert!(ours.iter().any(|part| part[1]), "Lean doesn't make this theorem anymore: {ours:?}");
 }
 
 /// Another checkout of the project has other files, and its recordings fit all the same.

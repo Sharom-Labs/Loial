@@ -55,8 +55,9 @@ impl Case {
     fn write(&self, module: &str, text: &str) {
         std::fs::write(self.folder.join(format!("{module}.lean")), text).unwrap();
         let is_module = text.trim_start().starts_with("module");
+        let options = self.about.get("options").cloned().unwrap_or(json!({}));
         let setup = json!({
-            "name": module, "isModule": is_module, "options": {}, "plugins": [], "dynlibs": [], "importArts": {},
+            "name": module, "isModule": is_module, "options": options, "plugins": [], "dynlibs": [], "importArts": {},
         });
         std::fs::write(self.folder.join(format!("{module}.setup.json")), setup.to_string()).unwrap();
     }
