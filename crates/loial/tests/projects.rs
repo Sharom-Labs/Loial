@@ -184,7 +184,7 @@ fn names_that_differ_in_upper_and_lower_case() {
     project.write("lakefile.toml", &format!("name = \"p\"\n{both}"));
     project.write("P.lean", "import x\nimport X\ntheorem p : 1 + 1 = 2 := sum\n");
     project.expect("build", 2, &["differ only in upper and lower case"]);
-    project.expect("check P.lean", 2, &["differ only in upper and lower case"]);
+    project.expect("check P.lean", 1, &["differ only in upper and lower case"]);
 }
 
 /// As Lake does, for files and folders.

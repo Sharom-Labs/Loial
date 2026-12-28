@@ -2,7 +2,10 @@
 //! that it could notice, in a way that Loial's other comparisons don't see: neither the text of the theorem changes, nor
 //! what its text or its proof name.
 
-use crate::changes::{Lake::Agrees, Twins};
+use crate::changes::{
+    Lake::{Accepts, Agrees},
+    Twins,
+};
 use crate::common::settings::{has_server, usual_settings};
 use serde_json::{Value, json};
 
@@ -193,9 +196,13 @@ fn a_proof_that_the_kernel_did_not_see_has_not_passed() {
         format!("either\n{}\nor_else\n{}\nend_either\n\ntheorem goal : 1 = 2 := by forge", option(true), option(false));
     for edit in 0..3 {
         twins.edit(&[("Off", &text(edit, false, &rest))]);
-        // Lean accepts it.
-        twins.expect("Off", &[], 0, Agrees);
-        let skipped = skipped(&twins, "Off");
+        // Lean accepts it, but that proves nothing.
+        assert!(twins.expect("Off", &[], 1, Accepts).contains("`debug.skipKernelTC` is used"));
+        let (code, output) = twins.run(&["check", "P/Off.lean"]);
+        assert!(code == 0 && output.contains("accepted P/Off.lean") && output.contains("skipKernelTC"), "{output}");
+        let answer = answer(&twins, "Off", &[]);
+        assert_eq!(answer["result"], "rejected", "{answer:#}");
+        let skipped = names(&answer, "skipped_names");
         assert!(!has(&skipped, "goal") && !has(&skipped, "other"), "{skipped:?}");
     }
     twins.edit(&[("Off", &text(2, true, &rest))]);
