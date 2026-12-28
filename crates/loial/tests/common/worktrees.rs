@@ -30,6 +30,10 @@ pub struct Worktree {
 
 impl Worktrees {
     pub fn new(name: &str) -> Worktrees {
+        // With less, Loial adds nothing to a store, and the tests would fail in ways that don't tell why.
+        let free = loial::store::free_bytes(&std::env::temp_dir()).unwrap();
+        let least = loial::store::FREE_BYTES;
+        assert!(free >= least, "TMPDIR has {free} bytes free, and these tests need {least}: use another TMPDIR");
         let folder = std::env::temp_dir().join(format!("loial-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();

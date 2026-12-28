@@ -96,12 +96,13 @@ impl Seen {
         found
     }
 
-    /// For each process that has worked for more than two seconds, the longest time in which it did nothing, between its first and
+    /// For each process with at least a tenth of all processor time, which are the workers of the builds, the longest time in which it did nothing, between its first and
     /// its last work. Less than a tenth of a core is nothing.
     fn pauses(&self) -> Vec<Duration> {
         let mut found = Vec::new();
+        let all = self.used.last().unwrap().1;
         for samples in self.each.values() {
-            if samples.last().unwrap().1 < Duration::from_secs(2) {
+            if samples.last().unwrap().1 < all / 10 {
                 continue;
             }
             let mut last_work = None;
