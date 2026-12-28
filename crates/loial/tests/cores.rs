@@ -298,7 +298,8 @@ fn four_builds_take_turns_on_two_cores() {
 fn a_lower_limit_counts_at_once() {
     let (mistake, change) = (Duration::from_secs(10), Duration::from_secs(15));
     let (mut is_wrong, mut is_changed) = (false, false);
-    let add = |folder: &Folder, name: &str| folder.add(name, 14);
+    // Enough that the builds go on for long after the change, also if nothing else runs on the machine.
+    let add = |folder: &Folder, name: &str| folder.add(name, 24);
     let seen = watch_and("lower", 2, 4, false, add, |folder, now, _| {
         if now > change && !std::mem::replace(&mut is_changed, true) {
             set_cores(folder, json!(2));
