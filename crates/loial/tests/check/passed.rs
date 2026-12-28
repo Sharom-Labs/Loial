@@ -3,7 +3,7 @@
 //! what its text or its proof name.
 
 use crate::changes::{Lake::Agrees, Twins};
-use crate::common::settings::usual_settings;
+use crate::common::settings::{has_server, usual_settings};
 use serde_json::{Value, json};
 
 /// `either` elaborates one of two commands, depending on the proof of `switch`. Above a theorem whose proof is reused, only
@@ -348,10 +348,9 @@ fn fresh_checks_and_builds_ask_the_kernel() {
     }
     // Without a server, the worker has now seen the file anew. With one, a fresh check has a process of its own, and the other
     // worker still knows what the kernel has accepted before.
-    let has_server = std::env::var("LOIAL_SERVER").is_ok_and(|value| value == "on");
     for edit in 3..5 {
         twins.edit(&[("Goal", &text(edit, false, rest))]);
-        assert_eq!(has(&skipped(&twins, "Goal"), "goal"), has_server || edit == 4);
+        assert_eq!(has(&skipped(&twins, "Goal"), "goal"), has_server() || edit == 4);
     }
     let compiled = twins.folders[0].join(".lake/build/lib/lean/P/Goal.olean");
     assert!(!compiled.exists());
@@ -425,7 +424,7 @@ fn another_worker_starts_with_nothing() {
     twins.expect("Goal", &[], 0, Agrees);
     let copy = twins.settings.with_file_name("other-worker");
     std::fs::copy(crate::worker_path(), &copy).unwrap();
-    std::fs::write(&twins.settings, usual_settings(&json!({"worker": {"program": copy}}))).unwrap();
+    std::fs::write(&twins.settings, usual_settings(&twins.folders[0], &json!({"worker": {"program": copy}}))).unwrap();
     for edit in 3..6 {
         twins.edit(&[("Goal", &text(edit, false, rest))]);
         let skipped = skipped(&twins, "Goal");

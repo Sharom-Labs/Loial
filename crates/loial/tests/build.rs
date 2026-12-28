@@ -4,12 +4,12 @@
 
 mod common;
 
-use common::settings::usual_settings;
+use common::settings::{end, isolated, usual_settings};
 use common::worker_folder;
 use loial::recordings::{FINGERPRINTS, RecordingFile};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 const BASE: &str = "module
 
@@ -123,7 +123,7 @@ impl Project {
         let head = "name = \"small\"\nversion = \"0.2.0\"\ndefaultTargets = [\"Small\"]\n";
         project.write("lakefile.toml", &format!("{head}{options}{library}"));
         project.write(".gitignore", ".lake\n");
-        std::fs::write(project.settings(), usual_settings(&json!({}))).unwrap();
+        std::fs::write(project.settings(), usual_settings(&project.folder, &json!({}))).unwrap();
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Old", OLD)] {
             project.write_module(file, text);
         }
@@ -143,16 +143,10 @@ impl Project {
     }
 
     fn run(&self, program: &str, arguments: &[&str]) -> Output {
-        let mut command = Command::new(program);
+        let mut command = isolated(program, &self.folder, &self.settings());
         // Another cache could answer for Lake.
         command.env("LAKE_CACHE_DIR", self.folder.join(".lake/artifacts")).env_remove("LAKE_ARTIFACT_CACHE");
-        command
-            .env("LOIAL_SETTINGS", self.settings())
-            .env("LOIAL_JOBS", "2")
-            .args(arguments)
-            .current_dir(&self.folder)
-            .output()
-            .unwrap()
+        command.env("LOIAL_JOBS", "2").args(arguments).output().unwrap()
     }
 
     fn loial(&self, arguments: &[&str]) -> (i32, Value) {
@@ -175,7 +169,7 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
-        let _ = self.run(env!("CARGO_BIN_EXE_loial"), &["stop"]);
+        end(&self.folder, &self.settings());
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.folder);
             let _ = std::fs::remove_file(self.settings());
@@ -978,9 +972,8 @@ fn an_interrupted_request_leaves_nothing_wrong() {
     assert_eq!(project.loial(&leaf).0, 0);
     let endless = "set_option maxHeartbeats 0 in\ntheorem endless : 1 = 2 := by\n  repeat (first | skip)\n";
     project.write_module("Leaf", &format!("{LEAF}\n{endless}"));
-    let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-    command.args(["build", "Small/Leaf.lean"]).current_dir(&project.folder).env("LOIAL_JOBS", "2");
-    let mut child = command.env("LOIAL_SETTINGS", project.settings()).spawn().unwrap();
+    let mut command = isolated(env!("CARGO_BIN_EXE_loial"), &project.folder, &project.settings());
+    let mut child = command.args(["build", "Small/Leaf.lean"]).env("LOIAL_JOBS", "2").spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(child.try_wait().unwrap().is_none());
     child.kill().unwrap();
@@ -1203,7 +1196,11 @@ fn a_worker_that_stands_still_is_replaced() {
         "Small/Sleeps.lean",
         "module\n\nmeta import Lean.Elab.Command\n\nrun_cmd (IO.sleep 12000 : IO Unit)\ntheorem last : 1 + 1 = 2 := by decide\n",
     );
-    std::fs::write(project.settings(), usual_settings(&json!({"builds": {"end_stuck_worker_after": "4s"}}))).unwrap();
+    std::fs::write(
+        project.settings(),
+        usual_settings(&project.folder, &json!({"builds": {"end_stuck_worker_after": "4s"}})),
+    )
+    .unwrap();
     let output = project.run(env!("CARGO_BIN_EXE_loial"), &["build", "--json"]);
     let text = String::from_utf8_lossy(&output.stdout);
     let answer: Value = serde_json::from_str(&text).unwrap_or_default();

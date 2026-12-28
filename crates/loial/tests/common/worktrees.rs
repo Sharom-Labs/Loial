@@ -111,11 +111,10 @@ impl Worktree {
     }
 
     pub fn command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
+        let mut command = settings::isolated(program, &self.folder, &self.settings);
         // Another cache could answer for Lake.
         command.env("LAKE_CACHE_DIR", self.folder.join(".lake/artifacts")).env_remove("LAKE_ARTIFACT_CACHE");
-        command.env("LOIAL_SETTINGS", &self.settings).env("LOIAL_JOBS", "2").env_remove("LOIAL_STORE");
-        command.current_dir(&self.folder);
+        command.env("LOIAL_JOBS", "2");
         command
     }
 
@@ -147,7 +146,7 @@ impl Worktree {
 
 impl Drop for Worktree {
     fn drop(&mut self) {
-        let _ = self.command(env!("CARGO_BIN_EXE_loial")).arg("stop").output();
+        settings::end(&self.folder, &self.settings);
     }
 }
 

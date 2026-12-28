@@ -137,7 +137,12 @@ fn run(arguments: &[&str], jobs: Option<&str>) -> Result<u8, String> {
             Ok(0)
         }
         ["stop"] => run(&["stop", "."], jobs),
-        ["stop", "--all"] => resident::stop_servers().map(|()| 0),
+        ["stop", "--all"] => {
+            if resident::stop_servers()? == 0 {
+                eprintln!("loial: no server is running");
+            }
+            Ok(0)
+        }
         ["stop", folder] => {
             let folder = Path::new(folder).canonicalize().map_err(|problem| format!("{folder}: {problem}"))?;
             resident::stop(&project_root(&folder.join("file"))?).map(|()| 0)

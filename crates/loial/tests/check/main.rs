@@ -9,7 +9,7 @@ mod common;
 mod passed;
 mod replays;
 
-use common::settings::usual_settings;
+use common::settings::{end, isolated, usual_settings};
 use common::{worker_folder, worker_path};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -91,7 +91,7 @@ impl Project {
         project.write("lean-toolchain", &toolchain);
         project.write("lakefile.toml", "name = \"small\"\n[[lean_lib]]\nname = \"Small\"\nglobs = [\"Small.+\"]\n");
         project.write(".gitignore", ".lake\n");
-        project.write("../settings.toml", &usual_settings(&json!({})));
+        project.write("../settings.toml", &usual_settings(&project.folder, &json!({})));
         for (file, text) in [("Base", BASE), ("Middle", MIDDLE), ("Leaf", LEAF), ("Other", OTHER)] {
             project.write_module(file, text);
         }
@@ -125,9 +125,8 @@ impl Project {
     }
 
     fn loial(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-        command.args(arguments).args(["-j", "2"]).current_dir(&self.folder);
-        command.env("LOIAL_SETTINGS", self.path("../settings.toml")).env_remove("LOIAL_JOBS");
+        let mut command = isolated(env!("CARGO_BIN_EXE_loial"), &self.folder, &self.path("../settings.toml"));
+        command.args(arguments).args(["-j", "2"]);
         command
     }
 
@@ -167,7 +166,7 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
-        let _ = self.loial(&["stop"]).output();
+        end(&self.folder, &self.path("../settings.toml"));
         let _ = std::fs::remove_file(self.path("../settings.toml"));
         let _ = std::fs::remove_dir_all(&self.folder);
     }
@@ -540,15 +539,8 @@ fn a_new_version_replaces_the_process_of_the_old_one() {
     let other = project.path("../loial");
     std::fs::copy(env!("CARGO_BIN_EXE_loial"), &other).unwrap();
     let run = |arguments: &[&str]| {
-        let settings = project.path("../settings.toml");
-        let mut command = Command::new(&other);
-        command
-            .args(arguments)
-            .current_dir(&project.folder)
-            .env("LOIAL_SETTINGS", settings)
-            .env("LOIAL_SERVER", "off")
-            .output()
-            .unwrap()
+        let mut command = isolated(&other, &project.folder, &project.path("../settings.toml"));
+        command.args(arguments).env("LOIAL_SERVER", "off").output().unwrap()
     };
     assert_eq!(run(&["check", "Small/Leaf.lean"]).status.code(), Some(0));
     let start = std::time::Instant::now();

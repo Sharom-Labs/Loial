@@ -64,7 +64,10 @@ pub struct Settings {
 impl Settings {
     /// `jobs` is what the command line says.
     pub fn read(root: &Path, jobs: Option<&str>) -> Result<Settings, String> {
-        let machine = MachineSettings::read()?;
+        Settings::with_machine(root, jobs, &MachineSettings::read()?)
+    }
+
+    pub fn with_machine(root: &Path, jobs: Option<&str>, machine: &MachineSettings) -> Result<Settings, String> {
         let mut project = read_project(root)?;
         let mut texts = |key| match project.remove(&("", key)) {
             Some(Value::Texts(texts)) => texts,

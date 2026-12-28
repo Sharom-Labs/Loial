@@ -149,8 +149,8 @@ fn a_mistake_in_the_settings_is_told_by_the_next_command() {
     let folder = new("wrong", json!({}));
     let root = folder.add("one", 1);
     let check = || {
-        let output = folder.loial(&root, &["check", "P/F0.lean"]).stderr(Stdio::piped()).output().unwrap();
-        (output.status.code(), String::from_utf8(output.stderr).unwrap())
+        let output = folder.loial(&root, &["check", "P/F0.lean"]).stdout(Stdio::piped()).output().unwrap();
+        (output.status.code(), String::from_utf8(output.stdout).unwrap())
     };
     assert_eq!(check().0, Some(0));
     let first = servers(PROGRAM);

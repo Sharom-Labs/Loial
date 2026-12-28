@@ -9,6 +9,7 @@ use common::worktrees::{FILES, Worktree, Worktrees, read};
 use loial::build::{Asker, BuildRequest, Kept, Targets, build};
 use loial::experiment::Recorded;
 use loial::install::EarlierWorkers;
+use loial::machine_settings::MachineSettings;
 use loial::notes::read_notes;
 use loial::settings::Settings;
 use loial::store::StoreMode;
@@ -87,6 +88,13 @@ fn some_builds_take_nothing() {
     assert_eq!(landing.build(&[]), (0, 4, 0));
     first.write_module("Base", &base);
     assert_eq!(first.build(&["Small/Middle.lean"]), (0, 0, 2));
+    // The process that stays builds chosen files, and gets the mode with each request.
+    for arguments in [&["Small/Base.lean"][..], &["Small/Base.lean", "--fresh"]] {
+        let landing = worktrees.add(&format!("landing{}", arguments.len()), json!({}));
+        let mut command = landing.build_command(arguments);
+        let mode = if arguments.len() == 1 { "write_only" } else { "on" };
+        assert_eq!(read(&command.env("LOIAL_STORE", mode).output().unwrap()).0, (0, 1, 0));
+    }
     let off = worktrees.add("off", json!({}));
     // The process that stays was started without the variable.
     assert_eq!(off.build(&["Small/Base.lean"]), (0, 0, 1));
@@ -202,7 +210,10 @@ fn entries_of_named_earlier_workers_count() {
         copy
     };
     let old = worker("old");
-    let settings = Settings::read(&worktrees.folder, Some("2")).unwrap();
+    // This process is no `loial` that could start a server.
+    let file = worktrees.add("settings", json!({"server": {"enabled": false}})).settings.clone();
+    let machine = MachineSettings::from_file(Some(file), true).unwrap();
+    let settings = Settings::with_machine(&worktrees.folder, Some("2"), &machine).unwrap();
     let version = |path: &Path| Settings { worker: Some(path.into()), ..settings.clone() }.worker_version();
     // How many files were built, how many came from the store, and which versions have checked them, by the notes and the log.
     let build_with = |name: &str, worker: &Path, earlier_workers: EarlierWorkers| {

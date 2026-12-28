@@ -69,7 +69,7 @@ impl EarlierWorkers {
 pub fn cache_folder() -> Result<PathBuf, String> {
     let of = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
     let folder = of("XDG_CACHE_HOME").or_else(|| Some(of("HOME")?.join(".cache")));
-    Ok(folder.ok_or("there is no home folder for the worker")?.join("loial"))
+    Ok(folder.ok_or("there is no folder for the worker: set HOME or XDG_CACHE_HOME")?.join("loial"))
 }
 
 /// Finds the worker for the project, and builds it if it isn't there.
@@ -87,7 +87,9 @@ pub fn worker_for(root: &Path, say: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if done.is_file() && worker.is_file() {
         return Ok(worker);
     }
-    let at = |problem: std::io::Error| format!("{}: {problem}", folder.display());
+    let at = |problem: std::io::Error| {
+        format!("can't write the worker into {}: {problem}. XDG_CACHE_HOME can name another folder", cache.display())
+    };
     std::fs::create_dir_all(&cache).map_err(at)?;
     let lock = File::create(cache.join(format!("{key}.lock"))).map_err(at)?;
     lock.lock().map_err(at)?;

@@ -1,7 +1,7 @@
 //! Changes in files, options, and imports that an answer has to notice, although the text of the checked file is the
 //! same. Lake builds the same texts in another folder, and has to come to the same result.
 
-use crate::common::settings::usual_settings;
+use crate::common::settings::{end, isolated, usual_settings};
 use crate::read;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ impl Twins {
         std::fs::create_dir_all(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();
         let twins = Twins { folders: ["loial", "lake"].map(|name| folder.join(name)), settings: folder.join("s.toml") };
-        std::fs::write(&twins.settings, usual_settings(&json!({}))).unwrap();
+        std::fs::write(&twins.settings, usual_settings(&twins.folders[0], &json!({}))).unwrap();
         let toolchain =
             std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/lean-toolchain"));
         twins.edit(&[("lakefile.toml", LIBRARY), ("lean-toolchain", &toolchain.unwrap())]);
@@ -54,9 +54,8 @@ impl Twins {
 
     /// Builds with Loial, so that there are recordings.
     pub fn record(&self) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-        command.args(["build", "-j", "2"]).current_dir(&self.folders[0]).env("LOIAL_SETTINGS", &self.settings);
-        let (code, output) = read(command.env_remove("LOIAL_JOBS").output().unwrap());
+        let mut command = self.command(&["build", "-j", "2"]);
+        let (code, output) = read(command.output().unwrap());
         assert_eq!(code, 0, "{output}");
     }
 
@@ -80,9 +79,8 @@ impl Twins {
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_loial"));
-        command.args(arguments).current_dir(&self.folders[0]);
-        command.env("LOIAL_SETTINGS", &self.settings).env_remove("LOIAL_JOBS");
+        let mut command = isolated(env!("CARGO_BIN_EXE_loial"), &self.folders[0], &self.settings);
+        command.args(arguments);
         command
     }
 
@@ -104,11 +102,7 @@ impl Twins {
 
 impl Drop for Twins {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_loial"))
-            .arg("stop")
-            .current_dir(&self.folders[0])
-            .env("LOIAL_SETTINGS", &self.settings)
-            .output();
+        end(&self.folders[0], &self.settings);
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(self.settings.parent().unwrap());
         }

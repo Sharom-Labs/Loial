@@ -57,7 +57,7 @@ const KNOWN: &[Known] = &[
             "server",
             "enabled",
             Kind::Flag,
-            |_| Some(Value::Flag(false)),
+            |_| Some(Value::Flag(true)),
             "one process for all worktrees; without it, each worktree has its own",
         )
     },
@@ -176,8 +176,11 @@ pub fn machine_file() -> Option<PathBuf> {
 
 impl MachineSettings {
     pub fn read() -> Result<MachineSettings, String> {
-        let path = machine_file();
-        let is_chosen = std::env::var_os(MACHINE_FILE_VARIABLE).is_some();
+        MachineSettings::from_file(machine_file(), std::env::var_os(MACHINE_FILE_VARIABLE).is_some())
+    }
+
+    /// A chosen file has to be there.
+    pub fn from_file(path: Option<PathBuf>, is_chosen: bool) -> Result<MachineSettings, String> {
         let found = path.as_deref().map_or(Ok(Found::new()), |path| read_file(path, is_chosen))?;
         MachineSettings::new(found, path, &|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
     }

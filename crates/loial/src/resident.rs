@@ -1,13 +1,13 @@
 //! The process that stays for a project folder, and how the `loial` command talks to it.
 //!
 //! The command sends one line of JSON over a socket. It gets lines back, each with a `line` about what is going on, and in
-//! the end one with the `reports`. If that last one is missing, there is no result.
+//! the end one with the `reports`. If that last one is missing, there is no result, and the command does the work itself.
 
 use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
 use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
-use crate::machine_settings::SERVER_VARIABLE;
+use crate::machine_settings::{SERVER_VARIABLE, STORE_VARIABLE};
 use crate::memory::{Pressure, own_bytes, pressure, set_spare};
 use crate::pool::Pool;
 use crate::project::{Cache, stamp};
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WORKER_IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// While the system is short of memory, whoever is in the middle of editing should still have the open file.
 const EDIT_PAUSE: Duration = Duration::from_secs(30);
+/// How long a process may take to start, and to say that it has heard a request.
 const START_LIMIT: Duration = Duration::from_secs(10);
 const LOOK_INTERVAL: Duration = Duration::from_millis(20);
 /// How often the process looks whether something isn't needed anymore.
@@ -42,11 +43,14 @@ const CARE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How the names of processes that serve all projects begin. It is short, because the path of a socket has to be.
 const SERVER: &str = "all-";
+const LONGEST_SOCKET_PATH: usize = size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path);
 /// How many checks run at the same time in such a process, each with a worker of its own.
 const CHECK_WORKERS: usize = 2;
 
 /// Whether this process is one that serves all projects.
 static IS_SERVER: AtomicBool = AtomicBool::new(false);
+/// Whether this command does its work itself, because it can't use a resident process.
+static IS_ALONE: AtomicBool = AtomicBool::new(false);
 
 /// Where the process for a folder has its socket and its other files.
 struct Place {
@@ -63,7 +67,7 @@ impl Place {
         let problem = |problem: std::io::Error| format!("can't prepare a folder for sockets: {problem}");
         // SAFETY: this only reads a number of the process.
         let user = unsafe { libc::getuid() };
-        let folder = std::env::temp_dir().join(format!("loial-{user}"));
+        let folder = folder_for_sockets(&std::env::temp_dir()).join(format!("loial-{user}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(problem(error)),
             _ => {}
@@ -88,6 +92,15 @@ impl Place {
             }
         };
         Ok(Place { folder, name: format!("{project}-{version}"), project })
+    }
+
+    /// For a command that does its work itself. Nobody else looks there.
+    fn alone() -> Result<Place, String> {
+        let folder = std::env::temp_dir().join(format!("loial-alone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        (std::fs::DirBuilder::new().mode(0o700).create(&folder))
+            .map_err(|problem| format!("can't prepare {}: {problem}", folder.display()))?;
+        Ok(Place { folder, name: "alone".into(), project: "alone".into() })
     }
 
     /// The sockets of all processes for this project.
@@ -119,6 +132,13 @@ impl Place {
     fn path(&self, extension: &str) -> PathBuf {
         self.folder.join(format!("{}.{extension}", self.name))
     }
+}
+
+/// The system refuses long paths of sockets.
+fn folder_for_sockets(temporary: &Path) -> &Path {
+    let longest = format!("loial-{0}/{SERVER}{1:016x}-{1:016x}.sock", u32::MAX, 0);
+    let is_short = temporary.join(longest).as_os_str().len() < LONGEST_SOCKET_PATH;
+    if is_short { temporary } else { Path::new("/tmp") }
 }
 
 fn milliseconds_since_1970() -> u64 {
@@ -170,7 +190,7 @@ fn ask(question: &Question) -> Result<Value, String> {
     });
     // What nothing earlier may decide has a process that no other worktree uses.
     let is_shared = settings.has_server && !question.fresh;
-    talk(connect((!is_shared).then_some(&root))?, &request)
+    request_from((!is_shared).then_some(&root), &root, &request)
 }
 
 /// Lets the process of the project build some files, and prints what comes out. Returns the exit code.
@@ -186,7 +206,8 @@ pub fn build(request: &BuildRequest, recordings: Option<&str>, here: &Path, json
         "recordings": recordings, "recordingsFrom": request.recordings_from, "jobs": request.settings.jobs.count(), "here": here, "json": json,
         "store": request.settings.store.name(),
     });
-    let answers = talk(connect((!request.settings.has_server).then_some(&request.root))?, &question)?;
+    let served = (!request.settings.has_server).then_some(request.root.as_path());
+    let answers = request_from(served, &request.root, &question)?;
     let (Some(text), Some(code)) = (answers[0]["text"].as_str(), answers[0]["code"].as_u64()) else {
         return Err("the answer is incomplete".into());
     };
@@ -215,14 +236,14 @@ fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// What decides which programs a process finds, and what they do. The whole `PATH` would be too much, because it often
-/// differs without a consequence.
+/// differs without a consequence. What a request says by itself doesn't count either.
 fn environment() -> Vec<String> {
     let folders: Vec<PathBuf> = std::env::var_os("PATH").iter().flat_map(std::env::split_paths).collect();
     let find = |name: &&str| folders.iter().map(|folder| folder.join(name)).find(|path| path.is_file());
     let programs = ["lean", "lake", "git"].map(|name| format!("{name}: {:?}", find(&name)));
     let is_relevant = |name: &str| {
         ["ELAN", "LAKE", "LEAN", "LOIAL"].iter().any(|start| name.starts_with(start))
-            && ![crate::jobs::VARIABLE, SERVER_VARIABLE, "LEAN_NUM_THREADS"].contains(&name)
+            && ![crate::jobs::VARIABLE, SERVER_VARIABLE, STORE_VARIABLE, "LEAN_NUM_THREADS"].contains(&name)
     };
     let variables = std::env::vars_os().map(|(name, value)| (name.to_string_lossy().into_owned(), value));
     let mut found: Vec<String> = variables
@@ -239,49 +260,129 @@ pub fn stop(root: &Path) -> Result<(), String> {
     let place = Place::of(Some(root))?;
     for socket in place.all_sockets().into_iter().chain(place.sockets(SERVER)) {
         if let Ok(stream) = UnixStream::connect(socket) {
-            talk(stream, &json!({"command": "stop", "root": root}))?;
+            talk(stream, &json!({"command": "stop", "root": root})).map_err(Failure::reason)?;
         }
     }
     Ok(())
 }
 
-/// Ends the processes that serve all projects.
-pub fn stop_servers() -> Result<(), String> {
+/// Ends the processes that serve all projects. The answer is how many there were.
+pub fn stop_servers() -> Result<usize, String> {
     let place = Place::of(None)?;
+    let mut count = 0;
     for socket in place.sockets(SERVER) {
         if let Ok(stream) = UnixStream::connect(socket) {
-            talk(stream, &json!({"command": "stop"}))?;
+            talk(stream, &json!({"command": "stop"})).map_err(Failure::reason)?;
+            count += 1;
         }
     }
-    Ok(())
+    Ok(count)
 }
 
-fn talk(mut stream: UnixStream, request: &Value) -> Result<Value, String> {
-    writeln!(stream, "{request}").map_err(|problem| problem.to_string())?;
+/// Why there is no answer.
+enum Failure {
+    /// The process says that it can't be done.
+    Problem(String),
+    /// Nobody has worked on the request until the end.
+    Lost(String),
+    /// Nobody has even heard it.
+    Unheard,
+}
+
+impl Failure {
+    fn reason(self) -> String {
+        match self {
+            Failure::Problem(reason) | Failure::Lost(reason) => reason,
+            Failure::Unheard => "it doesn't answer".into(),
+        }
+    }
+}
+
+/// Lets a resident process answer. If there can't be one, or if it fails, this command does the work itself, so that nobody
+/// depends on it.
+fn request_from(served: Option<&Path>, root: &Path, request: &Value) -> Result<Value, String> {
+    let ask = || connect(served).map_err(Failure::Lost).and_then(|stream| talk(stream, request));
+    let start = Instant::now();
+    let mut answer = ask();
+    // It can have ended at this moment, for example because there is a new version. Then the next one answers.
+    if matches!(answer, Err(Failure::Unheard)) && start.elapsed() < START_LIMIT {
+        answer = ask();
+    }
+    match answer {
+        Ok(answer) => Ok(answer),
+        Err(Failure::Problem(problem)) => Err(problem),
+        Err(failure) => {
+            let reason = failure.reason();
+            let name = if served.is_some() { "background process" } else { "server" };
+            eprintln!("loial: the {name} can't be used, so this command works without it: {reason}");
+            answer_alone(root, request)
+        }
+    }
+}
+
+/// The same as in a resident process, which ends after this one request.
+fn answer_alone(root: &Path, request: &Value) -> Result<Value, String> {
+    IS_ALONE.store(true, Ordering::SeqCst);
+    let shared = Shared::new(Place::alone()?, Some(root));
+    let problem = |problem: std::io::Error| problem.to_string();
+    std::fs::create_dir_all(shared.place.path("files")).map_err(problem)?;
+    let (ours, theirs) = UnixStream::pair().map_err(problem)?;
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(&shared, theirs))));
+        talk(ours, request).map_err(Failure::reason)
+    });
+    shared.stopping.store(true, Ordering::SeqCst);
+    shared.end();
+    let _ = std::fs::remove_dir_all(&shared.place.folder);
+    result
+}
+
+fn talk(mut stream: UnixStream, request: &Value) -> Result<Value, Failure> {
+    let lost = |problem: std::io::Error| Failure::Lost(problem.to_string());
+    let control = stream.try_clone().map_err(lost)?;
+    // A process that stands still would let everybody wait forever.
+    control.set_read_timeout(Some(START_LIMIT)).map_err(lost)?;
+    writeln!(stream, "{request}").map_err(lost)?;
+    let mut was_heard = false;
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         let mut answer: Value =
-            serde_json::from_str(&line).map_err(|problem| format!("unreadable answer: {problem}"))?;
+            serde_json::from_str(&line).map_err(|problem| Failure::Lost(format!("unreadable answer: {problem}")))?;
+        if answer["heard"] == true {
+            was_heard = true;
+            control.set_read_timeout(None).map_err(lost)?;
+            continue;
+        }
         if let Some(problem) = answer["problem"].as_str() {
-            return Err(problem.into());
+            return Err(Failure::Problem(problem.into()));
+        }
+        if let Some(reason) = answer["unable"].as_str() {
+            return Err(Failure::Lost(reason.into()));
         }
         if answer["reports"].is_array() {
             return Ok(answer["reports"].take());
         }
         eprintln!("loial: {}", answer["line"].as_str().unwrap_or_default());
     }
-    Err("the resident process ended before its answer was complete".into())
+    Err(if was_heard { Failure::Lost("it ended before its answer was complete".into()) } else { Failure::Unheard })
 }
 
 /// Finds or starts the process of one folder, or the one for all.
 fn connect(served: Option<&Path>) -> Result<UnixStream, String> {
     let place = Place::of(served)?;
     let socket = place.path("sock");
-    if let Ok(stream) = UnixStream::connect(&socket) {
-        return Ok(stream);
+    let is_there = |problem: &std::io::Error| {
+        // Otherwise, the system doesn't let this command connect to anything.
+        !matches!(problem.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+    };
+    match UnixStream::connect(&socket) {
+        Ok(stream) => return Ok(stream),
+        Err(problem) if is_there(&problem) => return Err(format!("can't connect to it: {problem}")),
+        Err(_) => {}
     }
-    let problem = |problem: std::io::Error| format!("can't start the resident process: {problem}");
-    let log = File::create(place.path("log")).map_err(problem)?;
-    Command::new(std::env::current_exe().map_err(problem)?)
+    let problem = |problem: std::io::Error| format!("can't start it: {problem}");
+    let log_path = place.path("log");
+    let log = File::create(&log_path).map_err(problem)?;
+    let mut process = Command::new(std::env::current_exe().map_err(problem)?)
         .arg("serve")
         .args(served)
         // The process for all projects stays when one of them is removed.
@@ -296,25 +397,46 @@ fn connect(served: Option<&Path>) -> Result<UnixStream, String> {
     let start = Instant::now();
     loop {
         match UnixStream::connect(&socket) {
-            Ok(stream) => return Ok(stream),
-            Err(_) if start.elapsed() < START_LIMIT => std::thread::sleep(LOOK_INTERVAL),
-            Err(error) => return Err(problem(error)),
+            Ok(stream) => {
+                if served.is_none() {
+                    eprintln!(
+                        "loial: started a server for all worktrees. It ends by itself, or with `loial stop --all`"
+                    );
+                }
+                return Ok(stream);
+            }
+            Err(error) if start.elapsed() > START_LIMIT => return Err(problem(error)),
+            Err(_) => {}
         }
+        // It also ends if another one was started at the same time. Then that one answers.
+        if let Ok(Some(status)) = process.try_wait()
+            && !status.success()
+        {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let reason = log.lines().last().map(|line| line.trim_start_matches("loial: ").to_string());
+            return Err(reason.unwrap_or_else(|| format!("it ended with {status}")));
+        }
+        std::thread::sleep(LOOK_INTERVAL);
     }
 }
 
 /// Lets a check or a build take part in the common limit, if there is a server. Without one, it has only its own.
 pub fn join_cores(settings: &Settings, rank: Rank) -> SharedCores {
     let most = settings.jobs.count();
-    let place = settings.has_server.then(|| Place::of(None).ok()).flatten();
-    let Some(place) = place else { return SharedCores::alone(most) };
-    if !IS_SERVER.load(Ordering::SeqCst)
-        && let Err(problem) = connect(None)
-    {
-        eprintln!("loial: only the command's own limit on cores counts: {problem}");
+    if !settings.has_server || IS_ALONE.load(Ordering::SeqCst) {
         return SharedCores::alone(most);
     }
-    Cores::join(socket_in(&place.folder), rank, most)
+    let place = Place::of(None).and_then(|place| {
+        let is_server = IS_SERVER.load(Ordering::SeqCst);
+        if is_server { Ok(place) } else { connect(None).map(|_| place) }
+    });
+    match place {
+        Ok(place) => Cores::join(socket_in(&place.folder), rank, most),
+        Err(reason) => {
+            eprintln!("loial: the server can't be used, so only this command's own limit on cores counts: {reason}");
+            SharedCores::alone(most)
+        }
+    }
 }
 
 /// What the next process wants to know about files that are still the same.
@@ -434,11 +556,15 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     let problem = |problem: std::io::Error| format!("can't listen: {problem}");
     let lock = File::create(place.path("lock")).map_err(problem)?;
     let socket = place.path("sock");
+    let start = Instant::now();
     while lock.try_lock().is_err() {
         // Another process is there. If it answers, two commands have started one at the same time, and one is enough.
         // Otherwise, it is about to end or to begin.
         if UnixStream::connect(&socket).is_ok() {
             return Ok(());
+        }
+        if start.elapsed() > START_LIMIT {
+            return Err("another one is there, but it can't be reached".into());
         }
         std::thread::sleep(LOOK_INTERVAL);
     }
@@ -447,17 +573,7 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(problem)?;
     let scratch = place.path("files");
     std::fs::create_dir_all(&scratch).map_err(problem)?;
-    let shared = Shared {
-        place,
-        only: root.map(PathBuf::from),
-        projects: Mutex::default(),
-        pool: Arc::new(Pool::new(if root.is_some() { 1 } else { CHECK_WORKERS })),
-        newest: Mutex::default(),
-        next_number: AtomicU64::new(0),
-        connections: AtomicUsize::new(0),
-        stopping: AtomicBool::new(false),
-        leaving: AtomicBool::new(false),
-    };
+    let shared = Shared::new(place, root);
     shared.place.replace_others();
     let mut last_use = Instant::now();
     // The first time comes at once.
@@ -539,14 +655,43 @@ pub fn serve(root: Option<&Path>) -> Result<(), String> {
             let _ = std::fs::remove_file(&socket);
         }
     });
-    let projects = std::mem::take(&mut *shared.projects());
-    projects.values().for_each(|project| project.end());
-    shared.pool.stop_idle(None);
+    shared.end();
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())
 }
 
+/// Whether this process can write the files of a project. A server can have fewer rights than the command that asks, for example
+/// if it was started in a sandbox.
+fn can_write(root: &Path, number: u64) -> std::io::Result<()> {
+    let folder = root.join(".lake/build/loial");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join(format!("rights.{}.{number}", std::process::id()));
+    File::create(&path)?;
+    std::fs::remove_file(path)
+}
+
 impl Shared {
+    fn new(place: Place, root: Option<&Path>) -> Shared {
+        Shared {
+            place,
+            only: root.map(PathBuf::from),
+            projects: Mutex::default(),
+            pool: Arc::new(Pool::new(if root.is_some() { 1 } else { CHECK_WORKERS })),
+            newest: Mutex::default(),
+            next_number: AtomicU64::new(0),
+            connections: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+        }
+    }
+
+    /// Ends all workers.
+    fn end(&self) {
+        let projects = std::mem::take(&mut *self.projects());
+        projects.values().for_each(|project| project.end());
+        self.pool.stop_idle(None);
+    }
+
     fn projects(&self) -> MutexGuard<'_, HashMap<PathBuf, Arc<Project>>> {
         self.projects.lock().unwrap_or_else(|failed| failed.into_inner())
     }
@@ -561,6 +706,12 @@ impl Shared {
         if let Some(project) = projects.get(&root).filter(|project| !project.stopping.load(Ordering::SeqCst)) {
             project.requests.fetch_add(1, Ordering::SeqCst);
             return Ok(project.clone());
+        }
+        if self.only.is_none()
+            && let Ok(place) = Place::of(Some(&root))
+        {
+            // Older versions had a process for each folder.
+            place.replace_others();
         }
         let cache = Arc::new(Cache::read(&stamps_path(&root)));
         let service = Service::new(&root, &self.place.path("files"), cache.clone(), self.pool.clone());
@@ -694,6 +845,7 @@ fn answer(shared: &Shared, stream: UnixStream) {
     let files: Vec<PathBuf> =
         request["files"].as_array().into_iter().flatten().filter_map(|file| file.as_str().map(PathBuf::from)).collect();
     let mut connection = Connection { stream, shared, project: None, number, files };
+    connection.send(&json!({"heard": true}));
     match request["command"].as_str() {
         // Only one project, if this process has others.
         Some("stop") if shared.only.is_none() && request["root"].is_string() => {
@@ -708,6 +860,11 @@ fn answer(shared: &Shared, stream: UnixStream) {
         }
         Some("leave") => shared.leaving.store(true, Ordering::SeqCst),
         Some(command @ ("build" | "check")) => {
+            if let Some(root) = request["root"].as_str().filter(|_| !IS_ALONE.load(Ordering::SeqCst))
+                && let Err(problem) = can_write(Path::new(root), number)
+            {
+                return connection.send(&json!({"unable": format!("it can't write in {root}: {problem}")}));
+            }
             let project = match shared.project(&request) {
                 Ok(project) => project,
                 Err(problem) => return connection.send(&json!({"problem": problem})),
@@ -850,4 +1007,25 @@ fn check_for(
     };
     let reports = service.check(&check, connection)?;
     Ok(reports.iter().map(|report| answer::to_json(report, &project.root)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_of_sockets_are_short_enough() {
+        for (length, is_kept) in [(4, true), (20, true), (200, false)] {
+            let temporary = PathBuf::from(format!("/{}", "a".repeat(length)));
+            let folder = folder_for_sockets(&temporary);
+            assert_eq!(folder == temporary, is_kept, "{length}");
+        }
+        let folder = std::env::temp_dir().join(format!("loial-socket-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // The system agrees with the number.
+        let path = |length: usize| folder.join("a".repeat(length - folder.as_os_str().len() - 1));
+        assert!(UnixListener::bind(path(LONGEST_SOCKET_PATH - 1)).is_ok());
+        assert!(UnixListener::bind(path(LONGEST_SOCKET_PATH + 1)).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

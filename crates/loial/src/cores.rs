@@ -732,6 +732,8 @@ mod tests {
                 receiver.recv().unwrap();
             });
             let build = Cores::join(socket.clone(), Rank::Build, 8);
+            // On a busy machine, joining can take longer than the time for which it waits.
+            wait_for("the first share", || build.is_paused());
             for _ in 0..100 {
                 assert!(build.is_paused(), "{}", build.now());
                 std::thread::sleep(Duration::from_millis(5));
