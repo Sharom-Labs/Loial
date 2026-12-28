@@ -2,6 +2,7 @@ pub mod answer;
 pub mod axioms;
 pub mod build;
 pub mod cbor;
+pub mod changes;
 pub mod cores;
 pub mod experiment;
 pub mod facts;

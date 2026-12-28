@@ -141,6 +141,8 @@ impl Report {
 
 pub struct CheckRequest {
     pub files: Vec<PathBuf>,
+    /// Files that don't exist anymore. Those that import them are checked, too.
+    pub gone: Vec<PathBuf>,
     /// For each command of a file.
     pub limit: Duration,
     /// Reuse no proofs.
@@ -155,7 +157,7 @@ pub struct CheckRequest {
 impl CheckRequest {
     /// Whether it is about one file, and somebody waits for the answer to go on with that.
     fn is_short(&self) -> bool {
-        self.files.len() < 2 && !self.importers
+        self.files.len() < 2 && self.gone.is_empty() && !self.importers
     }
 }
 
@@ -381,7 +383,13 @@ impl Service {
         self.take_turn(request.is_short(), &request.settings, asker)?;
         let mut reports = Vec::new();
         let mut started = request.started;
-        for file in &request.files {
+        let mut files = request.files.clone();
+        if !request.gone.is_empty() {
+            files.extend(self.importers_of_gone(request, asker)?);
+            files.sort_unstable();
+            files.dedup();
+        }
+        for file in &files {
             let mut report = Report::new(file, request.settings.strict);
             self.laps.start(started);
             self.laps.end("start");
@@ -429,6 +437,21 @@ impl Service {
         }
         self.end_turn();
         Ok(reports)
+    }
+
+    fn importers_of_gone(&self, request: &CheckRequest, asker: &mut dyn Asker) -> Result<Vec<PathBuf>, String> {
+        let asker = std::cell::RefCell::new(asker);
+        let workspace = Workspace::read(&self.root, &|line| asker.borrow_mut().say(line))?;
+        let imports = Plan::read_own(&workspace, &self.cache, self.cores.now())?;
+        let importers = imports.importers_of(&workspace.names_of_all(&request.gone));
+        if request.files.is_empty() && importers.is_empty() {
+            return Err(
+                "only deleted files differ from the last commit, and no file of the project imports them. `loial \
+                        build` builds the project"
+                    .into(),
+            );
+        }
+        Ok(importers.iter().filter_map(|module| workspace.source_of(module)).collect())
     }
 
     /// Notes what a check has spent its time on. It is only for whoever works on Loial, so problems don't matter.

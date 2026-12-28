@@ -20,7 +20,10 @@ from the last commit, and new files that Git doesn't ignore. It writes nothing t
 `loial build` works in every folder of a Lake project. It asks Lake about the project, and writes compiled files where Lake expects
 them, so `lake build` goes on from there. Downloaded packages have to be there already.
 
-- `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import.
+- `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import. `--importers` adds all that import
+  them. CI needs that: a change can break a file that wasn't changed itself.
+- With `--since`, the importers of a deleted or renamed file are always built. A changed file that belongs to no library can't be built.
+  It is named, and the exit code is 2, while the other files are built all the same.
 - A file with an error stops only what depends on it. The next run goes on with what isn't finished.
 - `--fresh` replays no recorded proofs.
 - Programs (`lean_exe`) aren't linked. Loial builds their Lean files, and `lake build NAME` does the rest.

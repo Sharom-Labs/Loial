@@ -6,6 +6,7 @@ use crate::lake::hash_of_text;
 use crate::module_graph::relative_module_path;
 use crate::project::{find_sources, module_name, stamp};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -345,6 +346,21 @@ impl Workspace {
         Ok(found)
     }
 
+    /// All names that these files have, or had, in libraries of the project and of packages in folders of the user.
+    pub fn names_of_all(&self, files: &[PathBuf]) -> HashSet<String> {
+        let local = || self.libraries.iter().filter(|library| self.packages[library.package].is_local);
+        let names = |file: &PathBuf| {
+            let name = |library: &Library| Some(module_name(file.strip_prefix(&library.source).ok()?));
+            local().filter_map(|library| name(library).filter(|name| library.has(name))).collect::<Vec<_>>()
+        };
+        files.iter().flat_map(names).collect()
+    }
+
+    /// Where the file of a module is, or should be. `None` if no package has such a module.
+    pub fn source_of(&self, module: &str) -> Option<PathBuf> {
+        Some(self.libraries[self.library_of(module)?].source.join(relative_module_path(module, "lean")))
+    }
+
     /// Adds a file that belongs to no library, as if it belonged to that of the project's default target, and returns its
     /// module. `None` if it can't belong to the project, or if there is no such library.
     pub fn add_file(&mut self, file: &Path) -> Option<String> {
@@ -364,6 +380,15 @@ impl Workspace {
         self.libraries.push(library);
         self.key.push_str(&format!(" {module}"));
         Some(module)
+    }
+
+    /// All modules of the project's libraries, and of those of packages in folders of the user.
+    pub fn local_modules(&self) -> Vec<String> {
+        let is_local = |library: &&Library| self.packages[library.package].is_local;
+        let mut modules: Vec<String> = self.libraries.iter().filter(is_local).flat_map(Library::modules).collect();
+        modules.sort_unstable();
+        modules.dedup();
+        modules
     }
 
     /// All modules of the project's own libraries.

@@ -5,6 +5,7 @@
 
 use crate::answer::{self, Style};
 use crate::build::{self, BuildRequest, Kept, Targets};
+use crate::changes::{Changes, others_text};
 use crate::cores::{Cores, Keeper, Rank, SharedCores, socket_in};
 use crate::experiment::Recorded;
 use crate::lake::hash_of_text;
@@ -187,11 +188,16 @@ pub fn check(question: &Question) -> u8 {
 fn ask(question: &Question) -> Result<Value, String> {
     let started = milliseconds_since_1970();
     let mut files = question.files.iter().map(|file| find_file(file)).collect::<Result<Vec<_>, _>>()?;
+    let mut gone = Vec::new();
     let here = std::env::current_dir().and_then(|here| here.canonicalize()).map_err(|problem| problem.to_string())?;
     let root = project_root(files.first().unwrap_or(&here.join("file")))?;
     if files.is_empty() {
-        files = changed_files(&root)?;
-        if files.is_empty() {
+        let mut changes = Changes::since(&root, None)?;
+        if let Some(text) = others_text(&changes.take_others(&root)) {
+            eprintln!("loial: {text}");
+        }
+        (files, gone) = (changes.files, changes.gone);
+        if files.is_empty() && gone.is_empty() {
             return Err("no Lean file differs from the last commit; name the files to check".into());
         }
     }
@@ -203,7 +209,7 @@ fn ask(question: &Question) -> Result<Value, String> {
     // Mistakes in the settings should show here, and not in another process.
     let settings = Settings::read(&root, question.jobs.as_deref())?;
     let request = json!({
-        "command": "check", "root": root, "files": files, "limit": question.limit.as_millis() as u64, "fresh": question.fresh,
+        "command": "check", "root": root, "files": files, "gone": gone, "limit": question.limit.as_millis() as u64, "fresh": question.fresh,
         "importers": question.importers, "strict": question.strict, "jobs": settings.jobs.count(), "started": started,
     });
     // What nothing earlier may decide has a process that no other worktree uses.
@@ -239,37 +245,6 @@ pub fn find_file(file: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} is a folder. Name the files", file.display()));
     }
     Ok(found)
-}
-
-/// The Lean files of a project that differ from the last commit, or that Git doesn't know.
-fn changed_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let git = |arguments: &[&str]| -> Result<Vec<PathBuf>, String> {
-        let output = Command::new("git").args(arguments).current_dir(root).output();
-        let output = output.map_err(|problem| format!("can't run git: {problem}"))?;
-        if !output.status.success() {
-            let problem = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!("can't ask Git what has changed: {problem}"));
-        }
-        let names = String::from_utf8(output.stdout).map_err(|problem| problem.to_string())?;
-        Ok(names.split('\0').filter(|name| !name.is_empty()).map(|name| root.join(name)).collect())
-    };
-    if git(&["rev-parse", "--git-dir"]).is_err() {
-        let advice = "Name the files: `loial check FILE...`. `loial build` builds the whole project";
-        return Err(format!(
-            "{} isn't in a Git repository, so it isn't known what has changed. {advice}",
-            root.display()
-        ));
-    }
-    // Before the first commit, everything is new.
-    let has_commit = git(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
-    let changed = ["diff", "HEAD", "--name-only", "--diff-filter=d", "--relative", "-z", "--", "*.lean"];
-    let mut files = git(if has_commit { &changed } else { &["ls-files", "-z", "--", "*.lean"] })?;
-    files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z", "--", "*.lean"])?);
-    files.retain(|file| file.is_file());
-    files.retain(|file| project_root(file).is_ok_and(|other| other == root) && !file.ends_with("lakefile.lean"));
-    files.sort_unstable();
-    files.dedup();
-    Ok(files)
 }
 
 /// What decides which programs a process finds, and what they do. The whole `PATH` would be too much, because it often
@@ -870,6 +845,10 @@ impl Asker for Connection<'_> {
     }
 }
 
+fn paths_in(list: &Value) -> Vec<PathBuf> {
+    list.as_array().into_iter().flatten().filter_map(|path| path.as_str().map(PathBuf::from)).collect()
+}
+
 fn answer(shared: &Shared, stream: UnixStream) {
     let _ = stream.set_nonblocking(false);
     let Ok(copy) = stream.try_clone() else { return };
@@ -879,8 +858,7 @@ fn answer(shared: &Shared, stream: UnixStream) {
     }
     let request: Value = serde_json::from_str(&line).unwrap_or_default();
     let number = shared.next_number.fetch_add(1, Ordering::SeqCst);
-    let files: Vec<PathBuf> =
-        request["files"].as_array().into_iter().flatten().filter_map(|file| file.as_str().map(PathBuf::from)).collect();
+    let files = paths_in(&request["files"]);
     let mut connection = Connection { stream, shared, project: None, number, files };
     connection.send(&json!({"heard": true}));
     match request["command"].as_str() {
@@ -1025,6 +1003,7 @@ fn check_for(
     settings.strict |= request["strict"] == true;
     let check = CheckRequest {
         files: connection.files.clone(),
+        gone: paths_in(&request["gone"]),
         limit: Duration::from_millis(number("limit")?),
         fresh: request["fresh"] == true,
         importers: request["importers"] == true,

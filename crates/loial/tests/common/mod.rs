@@ -1,5 +1,6 @@
 //! The worker that the tests use.
 
+pub mod project;
 pub mod server;
 pub mod settings;
 pub mod worktrees;

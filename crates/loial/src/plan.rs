@@ -198,12 +198,11 @@ impl Plan {
         Some(plan)
     }
 
-    /// The modules of the project's own libraries. Imports from packages have no numbers.
+    /// The imports of all modules in folders of the user.
     pub fn read_own(workspace: &Workspace, cache: &Cache, threads: usize) -> Result<OwnImports, String> {
-        let modules = workspace.own_modules();
+        let modules = workspace.local_modules();
         let read = in_parallel(&modules, threads, |module| {
-            let library = &workspace.libraries[workspace.library_of(module)?];
-            let source = cache.source(&library.source.join(relative_module_path(module, "lean"))).ok()?;
+            let source = cache.source(&workspace.source_of(module)?).ok()?;
             Some(source.header.imports.iter().map(|import| import.module.clone()).collect::<Vec<_>>())
         });
         // A file that can't be read is a problem only for those that need it.
@@ -368,6 +367,12 @@ impl Plan {
 pub struct OwnImports(Vec<(String, Vec<String>)>);
 
 impl OwnImports {
+    /// The modules that import one of these themselves.
+    pub fn importers_of(&self, modules: &HashSet<String>) -> Vec<String> {
+        let importers = self.0.iter().filter(|(_, imports)| imports.iter().any(|import| modules.contains(import)));
+        importers.map(|(module, _)| module.clone()).collect()
+    }
+
     /// The modules, and everything that imports one of them, directly or not.
     pub fn with_importers(&self, modules: Vec<String>) -> Vec<String> {
         let mut importers: HashMap<&str, Vec<&str>> = HashMap::new();

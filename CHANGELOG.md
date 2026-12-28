@@ -38,6 +38,9 @@ These are the changes since the last published commit, ce88282:
   Because of these mistakes, nothing that earlier versions have built counts as finished. The first `loial build` builds the project's
   files again. Recorded proofs are still used.
 - `loial check` missed `sorry` in the default value of a structure's field.
+- **`--since` and `loial check` without files could leave out changes without a word.** For a deleted or renamed file, the files that import
+  it are built now, so the build fails as with Lake. A changed file that belongs to no library is named, and the exit code is 2. Changes
+  in packages in the project's folder count. Changed files of other projects below the folder are named.
 - **A wrong file could be checked.** If two libraries of a project have different source folders (`srcDir`) and a module of the
   same name, `loial check` and `loial build` could read the other file instead of the one that was named, and call a false theorem
   checked. `loial build` without files left one of the two out and said nothing. Now, `loial check` reads the file that was named,

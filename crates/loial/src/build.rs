@@ -7,6 +7,7 @@
 use crate::axioms::{
     self, CompiledFile, InFile, KnownFindings, axioms_in, found_in, refusal, request_for, request_for_packages,
 };
+use crate::changes::{Changes, others_text};
 use crate::cores::{Cores, Rank, SharedCores};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
@@ -446,13 +447,13 @@ fn build_with(
     if cores.is_paused() {
         say(PAUSED);
     }
-    let targets = find_targets(&workspace, request, &cache)?;
+    let (targets, homeless) = find_targets(&workspace, request, &cache, say)?;
     let programs = workspace.default_programs().join(" ");
     if matches!(request.targets, Targets::Default) && !programs.is_empty() {
         say(&format!("only Lean files are built here. `lake build {programs}` links the program"));
     }
     if targets.is_empty() {
-        return Ok((Summary { elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
+        return Ok((Summary { unfinished: homeless, elapsed: start.elapsed(), ..Summary::default() }, HashSet::new()));
     }
     let plan = kept.plans.read(&workspace, &targets, &cache, cores.now().max(1))?;
     let log_path = folder.join("log.jsonl");
@@ -542,11 +543,19 @@ fn build_with(
     let is_waiting =
         |&module: &usize| build.interfaces[module].is_none() && !named.contains(&build.plan.modules[module].name);
     build.summary.waiting = (0..count).filter(is_waiting).map(|m| build.plan.modules[m].name.clone()).collect();
+    build.summary.unfinished.extend(homeless);
     Ok((build.summary, build.more_exact))
 }
 
-fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) -> Result<Vec<String>, String> {
+/// The modules to build, and files that can't be built because no library has them.
+fn find_targets(
+    workspace: &Workspace,
+    request: &BuildRequest,
+    cache: &Cache,
+    say: &dyn Fn(&str),
+) -> Result<(Vec<String>, Vec<Unfinished>), String> {
     let root = &request.root;
+    let mut homeless = Vec::new();
     let mut targets = match &request.targets {
         Targets::Default => workspace.default_modules()?,
         Targets::Files(files) => {
@@ -557,29 +566,45 @@ fn find_targets(workspace: &Workspace, request: &BuildRequest, cache: &Cache) ->
             files.iter().map(find).collect::<Result<_, _>>()?
         }
         Targets::Since(commit) => {
-            let git = |arguments: &[&str]| {
-                let output = Command::new("git").args(arguments).current_dir(root).output();
-                let output = output.map_err(|problem| format!("can't run git: {problem}"))?;
-                if !output.status.success() {
-                    return Err(format!("git: {}", String::from_utf8_lossy(&output.stderr).trim()));
+            let mut changes = Changes::since(root, Some(commit))?;
+            let (mut targets, mut others) = (Vec::new(), Vec::new());
+            for file in changes.take_others(root) {
+                // A package in a folder of the project is part of what is built here.
+                let names = workspace.names_of_all(std::slice::from_ref(&file));
+                let is_found = names.into_iter().find(|name| workspace.source_of(name).as_ref() == Some(&file));
+                is_found.map_or_else(|| others.push(file), |name| targets.push(name));
+            }
+            if let Some(text) = others_text(&others) {
+                say(&text);
+            }
+            for file in changes.files {
+                match workspace.module_to_build(&file)? {
+                    Some(module) => targets.push(module),
+                    None => homeless.push(Unfinished {
+                        module: String::new(),
+                        file,
+                        reason: Some(
+                            "it belongs to no library of the project, so nothing builds it. `loial check` can check it"
+                                .into(),
+                        ),
+                        messages: Vec::new(),
+                    }),
                 }
-                Ok(String::from_utf8_lossy(&output.stdout).split('\0').map(String::from).collect::<Vec<_>>())
-            };
-            let mut files = git(&["diff", "--name-only", "--relative", "-z", commit, "--"])?;
-            files.extend(git(&["ls-files", "--others", "--exclude-standard", "-z"])?);
-            // Files that are gone have nothing to build.
-            let paths = files.iter().filter(|file| file.ends_with(".lean")).map(|file| root.join(file));
-            paths
-                .filter(|path| path.is_file())
-                .filter_map(|path| workspace.module_to_build(&path).transpose())
-                .collect::<Result<_, _>>()?
+            }
+            if !changes.gone.is_empty() {
+                let imports = Plan::read_own(workspace, cache, request.settings.jobs.count())?;
+                targets.extend(imports.importers_of(&workspace.names_of_all(&changes.gone)));
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            targets
         }
     };
     if request.importers && !targets.is_empty() {
         let plan = Plan::read_own(workspace, cache, request.settings.jobs.count())?;
         targets = plan.with_importers(targets);
     }
-    Ok(targets)
+    Ok((targets, homeless))
 }
 
 impl Build<'_> {
