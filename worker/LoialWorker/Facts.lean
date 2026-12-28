@@ -31,30 +31,65 @@ other axioms. Proofs may differ.
 namespace Loial
 open Lean
 
+/-- What a search through declarations has found so far. -/
+private structure Walk (α : Type) where
+  /-- Names for which everything below them was seen. -/
+  finished : Std.HashMap Name α := {}
+  /-- The others, in the order in which the search has met them. -/
+  unfinished : Array Name := #[]
+  /-- Where they are in that list. -/
+  places : Std.HashMap Name Nat := {}
+
+/--
+What `name` and everything below it has, if `look` says what a declaration itself has, and which ones it uses.
+
+An inductive type and its constructors use each other, and so do the declarations of a `mutual` block. The search comes back to a name
+that it hasn't finished then, and doesn't know yet what that one has. So nothing is kept for a name until the first one of
+such a circle is finished. All in the circle have the same then. (This is Tarjan's algorithm.) The second result is the lowest place in the
+list that was met again.
+-/
+private partial def Walk.visit [EmptyCollection α] [Inhabited α] (union : α → α → α) (look : Name → α × Array Name) (name : Name) :
+    StateM (Walk α) (α × Nat) := do
+  let walk ← get
+  let place := walk.unfinished.size
+  if let some found := walk.finished[name]? then
+    return (found, place)
+  if let some earlier := walk.places[name]? then
+    return ({}, earlier)
+  set { walk with unfinished := walk.unfinished.push name, places := walk.places.insert name place }
+  let (own, uses) := look name
+  let mut found := own
+  let mut lowest := place
+  for used in uses do
+    let (more, met) ← visit union look used
+    found := union found more
+    lowest := min lowest met
+  if lowest == place then
+    modify fun walk =>
+      let circle := walk.unfinished.extract place walk.unfinished.size
+      { finished := circle.foldl (·.insert · found) walk.finished
+        unfinished := walk.unfinished.extract 0 place
+        places := circle.foldl (·.erase ·) walk.places }
+  return (found, lowest)
+
 private structure AxiomSearch where
   local? : NameMap ConstantInfo
   env : Environment
   known : ExportedAxiomsState
 
-private partial def AxiomSearch.find (search : AxiomSearch) (name : Name) : StateM (NameMap NameSet) NameSet := do
-  if let some found := (← get).find? name then
-    return found
-  modify (·.insert name {})
-  let found ← match search.local?.find? name with
+private def AxiomSearch.find (search : AxiomSearch) (name : Name) : StateM (Walk NameSet) NameSet :=
+  (·.1) <$> Walk.visit (α := NameSet) (· ++ ·) look name
+where
+  look (name : Name) : NameSet × Array Name :=
+    match search.local?.find? name with
+    | some info => ofConstant info
     | none =>
       match search.known.find? search.env name with
-      | some axioms => pure <| axioms.foldl (·.insert ·) {}
+      | some axioms => (axioms.foldl (·.insert ·) {}, #[])
       -- Not exported, so it comes from an `import all`, and its content is there.
-      | none => (search.env.find? name).elim (pure {}) ofConstant
-    | some info => ofConstant info
-  modify (·.insert name found)
-  return found
-where
-  ofConstant (info : ConstantInfo) : StateM (NameMap NameSet) NameSet := do
-    let mut found : NameSet := if info matches .axiomInfo _ then ({} : NameSet).insert info.name else {}
-    for used in info.getUsedConstantsAsSet do
-      found := found ∪ (← search.find used)
-    return found
+      | none => (search.env.find? name).elim ({}, #[]) ofConstant
+  ofConstant (info : ConstantInfo) : NameSet × Array Name :=
+    (if info matches .axiomInfo _ then ({} : NameSet).insert info.name else {}, info.getUsedConstantsAsSet.toArray)
 
 /--
 Axioms with which Lean's compiler marks code. They are `unsafe`, so the kernel accepts nothing that rests on them, except for
@@ -68,7 +103,7 @@ private def isAdditional (axiomName : Name) : Bool :=
   axiomName ∉ [``propext, ``Classical.choice, ``Quot.sound] && axiomName ∉ axiomsOfCompiler
 
 private def additionalAxiomsOf (search : AxiomSearch) : Array (Name × Array Name) := Id.run do
-  let mut axioms : NameMap NameSet := {}
+  let mut axioms : Walk NameSet := {}
   let mut found := #[]
   let mut ofMadeUp := #[]
   for (name, _) in search.local? do
@@ -178,7 +213,7 @@ public def factsOf (env : Environment) (data : ModuleData) : Facts := Id.run do
   let search : AxiomSearch :=
     { local? := locals, env, known := exportedAxiomsExt.getState (asyncMode := .mainOnly) env }
   let mut prints : State := {}
-  let mut axioms : NameMap NameSet := {}
+  let mut axioms : Walk NameSet := {}
   let mut facts : Std.HashMap Name (String × Array Name) := {}
   let mut leftOut : NameSet := {}
   let hasPlace := data.entries.foldl (init := ({} : NameSet)) fun names (name, entries) =>
@@ -267,25 +302,21 @@ private structure WholeSearch where
   local? : Std.HashMap Name ConstantInfo
   foreign : Std.HashMap Name (Array String)
 
-private partial def WholeSearch.find (search : WholeSearch) (name : Name) :
-    StateM (Std.HashMap Name (Array String)) (Array String) := do
-  if let some found := (← get)[name]? then
-    return found
-  modify (·.insert name #[])
-  let mut found := if name == ``sorryAx then #["sorryAx"] else search.foreign[name]?.getD #[]
-  if let some info := search.local?[name]? then
-    if info matches .axiomInfo _ then
-      found := found.push info.name.toString
-    for used in info.getUsedConstantsAsSet do
-      found := found ++ (← search.find used).filter (!found.contains ·)
-  modify (·.insert name found)
-  return found
+private def WholeSearch.find (search : WholeSearch) (name : Name) : StateM (Walk (Array String)) (Array String) :=
+  (·.1) <$> Walk.visit (fun left right => left ++ right.filter (!left.contains ·)) look name
+where
+  look (name : Name) : Array String × Array Name :=
+    let known := if name == ``sorryAx then #["sorryAx"] else search.foreign[name]?.getD #[]
+    match search.local?[name]? with
+    | some info =>
+      (if info matches .axiomInfo _ then known.push info.name.toString else known, info.getUsedConstantsAsSet.toArray)
+    | none => (known, #[])
 
 /-- The axioms of all declarations of a file, also of those that others can't see. This looks at all terms. -/
 @[noinline] private def findAllAxioms (foreign : Std.HashMap Name (Array String)) (data : ModuleData) : BaseIO String := do
   let search := { local? := .ofList (data.constants.toList.map fun info => (info.name, info)), foreign }
   let mut found := #[]
-  let mut known := {}
+  let mut known : Walk (Array String) := {}
   for info in data.constants do
     let (axioms, newKnown) := (WholeSearch.find search info.name).run known
     known := newKnown

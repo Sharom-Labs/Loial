@@ -246,6 +246,8 @@ fn settings_dont_hide_it() {
     }
 }
 
+const LOOPS: usize = 9;
+
 /// `loial check` and `loial build` say the same about something that comes from a package, and as much as `#print axioms`.
 #[test]
 #[ignore = "needs Lean and a built worker"]
@@ -269,11 +271,25 @@ fn packages_count_where_they_are_used() {
     // Without `module`, and with declarations that others don't see.
     std::fs::write(dep.join("Dep/Old.lean"), "import Dep.More\ntheorem old : 1 = 2 := further\n").unwrap();
     let inner = "module\nset_option warn.sorry false\nprivate theorem hidden : 1 = 2 := sorry\ntheorem inner : 1 = 2 := hidden\n\
-        public theorem shown : 3 = 4 := by have := hidden; omega\npublic theorem clean : 1 = 1 := rfl\n";
+        public theorem shown : 3 = 4 := by have := hidden; omega\npublic theorem clean : 1 = 1 := rfl\nprivate axiom trick : 5 = 6\n";
     std::fs::write(dep.join("Dep/Inner.lean"), inner).unwrap();
     // It passes on what `Dep.Inner` hides, and hides it again.
     let opens = "module\nimport all Dep.Inner\nprivate theorem opened : 1 = 2 := inner\n";
     std::fs::write(dep.join("Dep/Opens.lean"), opens).unwrap();
+    // Declarations that use each other. Only one of each circle names `sorry`.
+    let mut loops =
+        "module\nset_option warn.sorry false\nprivate abbrev P : Prop := (⟨0, sorry⟩ : Fin 1) = 0\n".to_string();
+    for number in 0..LOOPS {
+        loops += &match number % 3 {
+            0 => format!("private inductive Loop{number}\n  | one : P → Loop{number}\n  | two : Loop{number}\n"),
+            1 => format!("private structure Loop{number} where\n  two ::\n  holds : P\n"),
+            _ => format!(
+                "mutual\nprivate inductive Loop{number}\n  | one : Other{number} → Loop{number}\n  | two : Loop{number}\n\
+                 private inductive Other{number}\n  | back : Loop{number} → Other{number}\n  | last : P → Other{number}\nend\n"
+            ),
+        };
+    }
+    std::fs::write(dep.join("Dep/Loops.lean"), loops).unwrap();
     let own = std::fs::read_to_string(worktree.folder.join("lakefile.toml")).unwrap();
     worktree.write(
         "lakefile.toml",
@@ -302,6 +318,27 @@ fn packages_count_where_they_are_used() {
         worktree.write_module(name, text);
         cases.push(Case(name.into(), text.into(), expected));
     }
+    // A file without `module` gets the private declarations of all files below it, and an elaborator can name them.
+    for (name, import, start, secret, statement) in [
+        ("Secret", "Dep.Inner", "", "hidden", "1 = 2"),
+        ("SecretAxiom", "Dep.Inner", "", "trick", "5 = 6"),
+        ("SecretPrivate", "Dep.Inner", "private ", "hidden", "1 = 2"),
+        ("SecretFar", "Dep.Opens", "private ", "trick", "5 = 6"),
+    ] {
+        let text = format!(
+            "import Lean\nimport {import}\nopen Lean Elab Term\nelab \"secretly{name}\" : term => \
+             return .const (mkPrivateNameCore `Dep.Inner `{secret}) []\n\
+             {start}theorem uses{name} : {statement} := secretly{name}\n"
+        );
+        worktree.write_module(name, &text);
+        cases.push(Case(name.into(), text, "uses"));
+    }
+    for number in 0..LOOPS {
+        let name = format!("Loop{number}");
+        let text = format!("module\nimport all Dep.Loops\nprivate def uses{number} := @Loop{number}.two\n");
+        worktree.write_module(&name, &text);
+        cases.push(Case(name, text, "uses"));
+    }
     let publish = || {
         let identity = ["-c", "user.name=test", "-c", "user.email=test@example.org"];
         for arguments in [&["init", "-q", "-b", "main"][..], &["add", "-A"], &["commit", "-qm", "all"]] {
@@ -318,6 +355,13 @@ fn packages_count_where_they_are_used() {
         }
     };
     build("build");
+    // What is known of the package names the harmless part of each circle, too.
+    let known = std::fs::read_to_string(worktree.folder.join(".lake/build/loial/findings.json")).unwrap();
+    for number in 0..LOOPS {
+        for name in [format!("\"Loop{number}\"]"), format!("\"Loop{number}\",\"two\"]")] {
+            assert!(known.contains(&name), "{name}");
+        }
+    }
     let modules: Vec<String> = cases.iter().map(|case| format!("Small.{}", case.0)).collect();
     let said = axioms(&worktree, &modules);
     let rests: BTreeSet<&str> =
@@ -332,6 +376,8 @@ fn packages_count_where_they_are_used() {
     // An import with it counts for `check`, too.
     let all: Vec<(&str, i32)> =
         cases.iter().map(|case| (&*case.0, i32::from(!case.2.is_empty() || case.0 == "Above"))).collect();
+    // A check takes what Lean has written down about the package. Before 4.38, that can be wrong for the harmless part of a circle.
+    let all: Vec<(&str, i32)> = all.into_iter().filter(|(name, _)| !name.starts_with("Loop")).collect();
     check(&all);
     std::fs::remove_dir_all(worktree.folder.join(".lake/build")).unwrap();
     assert!(worktree.command("lake").arg("build").output().unwrap().status.success());

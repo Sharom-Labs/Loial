@@ -900,6 +900,18 @@ Now:
   build has seen it, the file fails. Loial's own builds of a project wait for each other, so that takes a `lake build` at the same time.
 - The lakefiles are read by Lake. If one is written meanwhile, the answer doesn't count.
 
+**Declarations that use each other.** An inductive type and its constructors do, and so do those of a `mutual` block. A search that comes back
+to a name that it hasn't finished doesn't know yet what that one rests on. Loial's searches keep nothing for a name until its whole
+circle is finished, and all of it gets the same axioms. Lean's own `collectAxioms` keeps what it has by then: with
+`inductive T | c1 : P → T | c2 : T`, where `P` contains `sorry`, `#print axioms T.c2` names nothing in 4.36.0, and depending on the order of a
+hash table, `#print axioms T` doesn't either. In 4.38.0-rc2, Lean follows circles, too. Lean writes these lists into compiled files. For the visible declarations of a package, Loial
+says what they say. The constructor that contains the axiom, and the recursor, have complete lists, and a proof can't get at the axiom without
+one of these.
+
+**Private declarations of packages.** A file without `module` has the private declarations of all files below it. Its text can't name them,
+but an elaborator can. What Lean writes into the project's compiled file covers that, because Lean has the terms there. A file with `module`
+gets them only through `import all`, and Loial looks at all terms of such a package file.
+
 **Files with the same module name.** A module's name has to lead back to the file that a command names. Two libraries of a
 project can have different source folders and a module of the same name, and until ce88282, `loial check` and `loial build` read the
 file that the name found, which could be the other one. So a false theorem was called checked. Now, a check reads the file that was
