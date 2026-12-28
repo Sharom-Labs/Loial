@@ -280,7 +280,7 @@ fn a_failed_replay_becomes_a_search() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn a_replay_finds_equation_theorems() {
-    let project = Project::new("equations");
+    let project = Project::new("theorems");
     let base = "def before : Nat → Nat\n  | 0 => 7\n  | n + 1 => n\n";
     project.write_module("Base", base);
     let statement = "theorem middle (g : Nat → Nat) (n : Nat) : g (before (n + 1)) = g n";

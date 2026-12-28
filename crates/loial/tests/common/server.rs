@@ -5,6 +5,7 @@
 use super::worker_folder;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Proofs in pieces that keep a core busy for a while, and that Lean can check side by side.
 fn slow_file(seed: usize) -> String {
@@ -20,14 +21,19 @@ fn slow_file(seed: usize) -> String {
     text
 }
 
+/// The tests of one program look at all processes of that program, so they run one after the other.
+static TURN: Mutex<()> = Mutex::new(());
+
 /// Projects and settings of one test, with a server of its own. Paths of sockets have to be short.
-pub struct Folder(pub PathBuf);
+pub struct Folder(pub PathBuf, #[expect(dead_code)] MutexGuard<'static, ()>);
 
 impl Folder {
     pub fn new(name: &str) -> Folder {
+        // A test that has failed is no reason for others to fail.
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = Path::new("/tmp").join(format!("loial-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        Folder(folder.canonicalize().unwrap())
+        Folder(folder.canonicalize().unwrap(), turn)
     }
 
     pub fn add(&self, name: &str, files: usize) -> PathBuf {

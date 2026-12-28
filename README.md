@@ -143,8 +143,9 @@ for example in a new worktree, without changing them.
 A file that one worktree has built isn't checked again in another one. `loial build` puts what it has built into a store in
 `~/.cache/loial/store`, and takes a file from there if its text, everything that its imports show, the options, and the
 versions of Lean and of Loial's worker are the same. The output counts these files (`from the store`, or `fromStore` with
-`--json`). Each file is compared with its hash when it is taken. The files are clones, so they take little room on the disk. This
-needs a file system that can clone: APFS, or Btrfs or XFS under Linux. Elsewhere, there is no store.
+`--json`). Each file is compared with its hash when it is taken. On a file system that can clone (APFS, or Btrfs or XFS
+under Linux), the files take little room on the disk. Elsewhere, such as on ext4, they are copies: the store then takes room of its
+own, up to `max_size` under `[store]`. Loial adds nothing to it when less than 10 GB are free.
 
 `--fresh` takes nothing from the store. For builds that have to check everything themselves, such as landings, `LOIAL_STORE=write_only`
 only adds files for the others, and `LOIAL_STORE=off` leaves the store alone. In a worktree that the settings of the machine

@@ -820,8 +820,10 @@ there, everything above has another key. That happened with private equation the
 proof term").
 
 **Disk space.** Entries are clones, so they share their blocks with the worktree that built the file, and with all that took
-it. Where the file system can't clone (it can on APFS, and on Btrfs and XFS under Linux), there is no store, because copies
-would fill the disk. When the entries together pass the limit, 40 GB if nothing else is set, those that weren't used for longest go
+it. Where the file system can't clone (it can on APFS, and on Btrfs and XFS under Linux), they are copies. At first, there was no
+store then, because copies take room. But on ext4, that left most Linux users without it, and the limit and the free space bound the
+room. Hard links would take none, but a program that writes into a file of one worktree would change all others. A copy isn't
+made in one step, so it can be torn, but its hash shows that. When the entries together pass the limit, 40 GB if nothing else is set, those that weren't used for longest go
 first. This counts whole files, so what is really taken is less. Nothing is added with less than 10 GB free. The search for
 surplus entries runs at most once an hour, except after builds that wrote a tenth of the limit.
 

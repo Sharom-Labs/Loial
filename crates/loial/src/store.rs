@@ -3,7 +3,7 @@
 //! An entry is everything that a build has made of one file. Its name is Lake's key, which covers the text, everything that
 //! the imports show, the options, and Lean, together with what Lake leaves out, such as the version of the worker. The
 //! files of an entry are clones: they share their blocks with those in the worktrees, and a change of one never reaches
-//! another. Where the file system can't clone, there is no store.
+//! another. Where the file system can't clone, they are copies, which take room of their own. They are never hard links.
 //!
 //! Nothing here is believed before its hashes fit. An entry that can't be read is one that isn't there.
 
@@ -213,13 +213,13 @@ impl Store {
         let mut bytes = 0;
         for (extension, _) in hashes_of(&entry.outputs) {
             let path = new.join(file_name(extension));
-            clone(&files(extension), &path)?;
+            clone_or_copy(&files(extension), &path)?;
             bytes += path.metadata()?.len();
         }
         let mut recordings = None;
         if entry.has_recordings {
             let path = new.join(file_name(RECORDINGS));
-            clone(&files(RECORDINGS), &path)?;
+            clone_or_copy(&files(RECORDINGS), &path)?;
             bytes += path.metadata()?.len();
             recordings = Some(hash_of_file(&path)?);
         }
@@ -297,8 +297,8 @@ impl Store {
         for (extension, hash) in hashes_of(&outputs).into_iter().chain(recordings.map(|hash| (RECORDINGS, hash))) {
             let path = folder.join(file_name(extension));
             let _ = std::fs::remove_file(&path);
-            // What is checked is the clone, which nobody else can change.
-            let found = clone(&place.join(file_name(extension)), &path).and_then(|()| hash_of_file(&path));
+            // What is checked is the new file, which nobody else can change.
+            let found = clone_or_copy(&place.join(file_name(extension)), &path).and_then(|()| hash_of_file(&path));
             if found.map_err(|problem| Problem::of(extension, &problem))? != hash {
                 return Err(Problem::Damaged(format!("{extension} is damaged")));
             }
@@ -403,8 +403,19 @@ fn free_bytes(path: &Path) -> std::io::Result<u64> {
     Ok(u64::from(data.f_bavail) * data.f_frsize as u64)
 }
 
-/// A second file with the same content and the same blocks on the disk. An error if the file system can't do that, since copies
-/// of a whole library would fill the disk.
+/// A second file with the same content. If the source is changed meanwhile, a copy can have parts of both versions. Its hash shows
+/// that before anybody uses it.
+fn clone_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    clone(from, to).or_else(|_| copy(from, to))
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut target = File::options().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut target).map(|_| ())
+}
+
+/// A second file with the same content and the same blocks on the disk. An error if the file system can't do that.
 #[cfg(target_os = "macos")]
 fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from, to) = (c_path(from)?, c_path(to)?);
@@ -437,9 +448,29 @@ fn clone(_: &Path, _: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::surplus;
-    use std::path::PathBuf;
+    use super::{clone_or_copy, copy, surplus};
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
+
+    /// Without clones, the files are apart from each other, too.
+    #[test]
+    fn a_change_of_one_file_never_reaches_another() {
+        let folder = std::env::temp_dir().join(format!("loial-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (from, to) = (folder.join("from"), folder.join("to"));
+        type Way = fn(&Path, &Path) -> std::io::Result<()>;
+        for way in [clone_or_copy as Way, copy] {
+            std::fs::write(&from, "one").unwrap();
+            way(&from, &to).unwrap();
+            // Nothing is overwritten.
+            assert!(way(&from, &to).is_err());
+            std::fs::write(&from, "two").unwrap();
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "one");
+            std::fs::remove_file(&to).unwrap();
+        }
+        assert!(copy(&folder.join("absent"), &to).is_err() && !to.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn the_entries_used_longest_ago_go_first() {
