@@ -345,9 +345,12 @@ fn fresh_checks_and_builds_ask_the_kernel() {
         let fresh = answer(&twins, file, &["--fresh"]);
         assert_eq!((&fresh["skipped"], &fresh["untested"]), (&0.into(), &0.into()), "{fresh:#}");
     }
+    // Without a server, the worker has now seen the file anew. With one, a fresh check has a process of its own, and the other
+    // worker still knows what the kernel has accepted before.
+    let has_server = std::env::var("LOIAL_SERVER").is_ok_and(|value| value == "on");
     for edit in 3..5 {
         twins.edit(&[("Goal", &text(edit, false, rest))]);
-        assert_eq!(has(&skipped(&twins, "Goal"), "goal"), edit == 4);
+        assert_eq!(has(&skipped(&twins, "Goal"), "goal"), has_server || edit == 4);
     }
     let compiled = twins.folders[0].join(".lake/build/lib/lean/P/Goal.olean");
     assert!(!compiled.exists());
