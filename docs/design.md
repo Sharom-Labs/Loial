@@ -21,12 +21,12 @@ The question is "Did we prove what we wanted to prove?" So a result counts as eq
 Steps of a proof search, the finished proofs, the order of modules, and the bytes of compiled files may differ.
 
 **Loial never calls something checked that Lean would reject.** There is one kind of exception, and Loial says when it applies:
-a proof that is reused or replayed is checked by the kernel, now or earlier on the same content, but whether its search
-would still succeed today isn't tested. The answer counts these proofs. `--fresh` and every release run without that.
-This covers only what a search looks up by itself, such as the list of `simp` lemmas. If the goal or something that the
-text names has changed for a tactic, the text runs. Two changes of that kind still get past Loial today: another
-attribute of a declaration that the text names, apart from `reducible` and the like and `elab_as_elim`, and, in `loial
-build`, a change of something that the text names only through a macro. The macro itself counts.
+a recorded proof that `loial build` replays is checked by the kernel for today's statement, but whether its text would still
+work today isn't tested. The answer counts these proofs. `--fresh` runs without that. If the goal or something that the text names has
+changed for a tactic, the text runs. What a search looks up by itself, such as the list of `simp` lemmas, can change
+without that, and so can another attribute of a declaration that the text names, apart from `reducible` and the like and
+`elab_as_elim`, or something that the text names only through a macro. `loial check` replays only in files that were never built, and
+reuses proofs of the last version by a stricter rule (see "Recorded proofs").
 `crates/loial/tests/cases` has all ways we know in which Loial once accepted what Lean rejects, or understood it in
 another way. A test compares both on each of them.
 
@@ -407,7 +407,7 @@ a command that a macro makes runs normally.
 
 **The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
 proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
-same, and if everything that the text or the proof names still says the same. Names and kinds of variables count here,
+same, and if nothing has changed that the text could notice (see below). Names and kinds of variables count here,
 too, which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is
 wrong, although the old proof still fits. The text of the proof isn't run then. The kernel checks the proof in today's
 surroundings, unless it has done exactly that before (see below), and the answer names the theorems whose proofs were
@@ -415,6 +415,35 @@ taken over in this way, in the file and in what it imports. `--fresh` runs all t
 that says nothing about the text, so Loial runs it. Helpers that the text would have made, such as `f.congr_simp`, can
 be missing then. Lean makes them in the file that names them, and `loial build` always makes them again. This needs no
 files of its own, and works for the first check.
+
+**When nothing has changed that the text could notice.** Until ce88282, Loial looked for changed declarations that the text names.
+That missed a changed macro, an argument that had become implicit in an import that was built since, and `include_str`. So now the
+rule is about everything that can differ, and not about the kinds of changes that somebody has thought of:
+
+- A version in memory counts only for the same imports and options.
+- For the last build, Lake's record has one hash of the text, the options, the version of Lean, and everything that the imports show, also
+  those further below. The driver computes it again from the old text and the imports as they are on the disk. If it is the same,
+  these are what Lean saw. If not, nothing of that build is used: an old import is gone, and nobody can say what was different in it.
+- If the check sees a newer version of an import than the one on the disk, the worker compares both. All declarations have to
+  say the same, and so do the entries of all extensions, except for a short list: the places of declarations, messages of linters, the
+  lists for `#print axioms`, and the modules that were used. So only proofs can be different, and helpers in them. A new theorem is
+  a difference, because searches could find it. An extension that isn't in the list counts, also one that Loial doesn't know.
+- In the file itself, the text above has to be the same, except for what follows the names of theorems. So after a new theorem or a
+  comment, the text further down runs. A theorem there that says something else doesn't matter if it has no attribute, and if the last part
+  of its name is neither in the text of the proof nor in the rest of the text above. The last part, because `bar`, `h.bar`, and `.bar` can all mean `Foo.bar`. Tactics that go
+  through all theorems, such as `exact?`, always run.
+- Lean and the kernel can compute with a proof, for example in a definition by recursion on `Acc`. So a proof isn't reused if it uses a
+  definition that contains a theorem with another proof, directly or through the proofs of other theorems. A theorem that the proof itself
+  names is only used for what it says, and the kernel is asked again after such a change.
+- `include_str`, also through a macro of the project, always runs.
+- If anything can't be read or compared, nothing is reused. The driver compares the files with their hashes after the worker has read them,
+  so a build at the same time doesn't get through.
+
+The price is that after a new or changed statement in an import, the files that import it run completely. What still gets past: a macro of a
+package that includes a file, and a macro in an import that makes a name without hygiene which a theorem further down now has.
+
+The rule isn't used for recordings in `loial build`. They are there for the case that something below has changed, and it would drop nearly
+all of them just then.
 
 **Limits are those of the proof.** What Loial does besides the text has heartbeats of its own, and if it reaches a limit, everything is as if
 it had never run. Lean's `try` lets such errors through, so they would become errors of the file. A tactic that Lean runs again after Loial

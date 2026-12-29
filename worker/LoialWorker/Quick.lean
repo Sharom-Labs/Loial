@@ -42,8 +42,11 @@ public structure QuickRequest where
   public compiled : Option ModuleSource
   /-- What `compiled` was made from, if known. Then its proofs can be reused. -/
   public compiledText : Option String
-  /-- Declarations of other files that say something else than in their last build. -/
-  public changed : Array String
+  /-- Modules of the project, imported directly or not, that are another version than the one `compiled` was made with: that one, and
+  the one that the file sees now. -/
+  public changedImports : Array (String × ModuleSource × ModuleSource)
+  /-- Whether the file can use a macro that includes another file. Then no earlier proof is used. -/
+  public readsFiles : Bool
   /-- Reuse nothing. -/
   public fresh : Bool
   /-- Theorems whose earlier proofs don't fit anymore. -/
@@ -234,6 +237,20 @@ private def compareWith (state : KeptState) (now : ModuleData) (earlier : Option
 private def OpenFile.release (file : OpenFile) (others : Array OpenFile) : BaseIO Unit :=
   releaseUnusedCaches (lastEnvironment file.commands) (others.map (lastEnvironment ·.commands))
 
+/--
+The theorems with other proofs in the imports, compared with the last build. If anything else is different there, or if it can't be found
+out, there is no answer, and nothing of that build is used.
+-/
+private def otherProofsInImports? (env : Environment) (scratch : System.FilePath) (modules : ReadModules)
+    (changed : Array (String × ModuleSource × ModuleSource)) : BaseIO (Option NameSet) := do
+  let find : IO (Option NameSet) := do
+    let mut found := {}
+    for (_, before, now) in changed do
+      let some names ← otherProofs? env scratch (← modules.read before) (← modules.read now) | return none
+      found := names.foldl (·.insert ·) found
+    return some found
+  return (← find.toBaseIO).toOption.join
+
 /-- Allocates memory in blocks of many sizes. The result depends on all of them, so that the compiler leaves nothing out. -/
 @[noinline] private def allocateSome (seed : Nat) : BaseIO Nat := do
   let mut sum := 0
@@ -279,7 +296,7 @@ public def Worker.rest (worker : Worker) : BaseIO Worker := do
   forgetCheckpoints
   reusedProofs.set #[]
   wrappedTheorems.set #[]
-  earlierVersions.set #[]
+  offerProofs #[] "" {}
   renewCaches #[]
   return { worker with kept := #[], opened := #[] }
 
@@ -368,15 +385,22 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
       pure (Command.mkState env {} (← Language.Lean.reparseOptions options), parserState)
   let compiled ← request.compiled.mapM fun source => return (← worker.modules.read source).parts.back?.map (·.1)
   let compiled := compiled.join
-  let changed := request.changed.foldl (init := ({} : NameSet)) fun names name => names.insert name.toName
   let session ← startPassing request.text startState.env (last.map (·.passed))
-  let compiledProofs := do
-    guard !request.fresh
-    return Earlier.ofCompiled (← request.compiledText) (← compiled) changed
-  let good := last.bind (·.goodProofs) <|> compiledProofs
+  let ofLast := last.bind (·.goodProofs)
+  let compiledProofs ← match request.compiledText, compiled with
+    | some text, some data => do
+      if request.fresh || request.readsFiles || ofLast.isSome then
+        pure none
+      else
+        let others? ← otherProofsInImports? startState.env (request.olean.addExtension "entries") worker.modules request.changedImports
+        pure <| others?.map (Earlier.ofCompiled text data)
+    | _, _ => pure none
+  let good := ofLast <|> compiledProofs
   reusedProofs.set #[]
   wrappedTheorems.set #[]
-  earlierVersions.set <| ((last.map (·.proofs)).toArray ++ good.toArray).map (·.without request.distrusted)
+  let offered := if request.readsFiles then #[] else (last.map (·.proofs)).toArray ++ good.toArray
+  let ownModules := request.sources.foldl (init := ({} : NameSet)) fun names (name, _) => names.insert name.toName
+  offerProofs (offered.map (·.without request.distrusted)) request.text ownModules
   let canReplay := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
   if canReplay then
     startReplays name request.text report.importedSyntax request.recordings

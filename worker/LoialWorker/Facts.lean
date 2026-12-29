@@ -421,6 +421,52 @@ private def renumber (env : Environment) (entries : Array EnvExtensionEntry) : I
   let (renumbered, _) ← renumbered.toIO { fileName := "", fileMap := default } { env }
   return unsafe unsafeCast renumbered
 
+/-- For each extension of a module, a fingerprint of the entries that count, for importers and for running code. -/
+private def contentsOf (env : Environment) (scratch : System.FilePath) (leftOut : NameSet)
+    (entries code : Array (Name × Array EnvExtensionEntry)) : IO (Array (Name × UInt64)) := do
+  let mut contents := #[]
+  for (name, entries, isCode) in entries.map (fun (name, entries) => (name, entries, false)) ++ code.map (fun (name, entries) => (name, entries, true)) do
+    let entries := entriesThatCount leftOut name entries
+    let entries ← if name ∈ [``Compiler.LCNF.baseExt, ``Compiler.LCNF.monoExt] then renumber env entries else pure entries
+    unless entries.isEmpty do
+      let print ← unsafe fingerprintEntries scratch entries
+      contents := contents.push (if isCode then name ++ `code else name, print)
+  return contents
+
+/--
+What can be different in a module if only proofs in it are: the places of declarations, what linters and `#print axioms` say, and
+which modules are used. Nothing here changes what a text in another file means. Whatever isn't listed can.
+-/
+private def aboutProofs : List Name :=
+  [``declRangeExt, ``Linter.lintLogExt, ``Lean.extraModUses] ++ axiomExtensions
+
+/--
+The theorems with other proofs in the second version of a module, or nothing if the two differ in anything else that a text in another
+file could notice. Helpers of proofs, such as `foo._simp_1`, can come and go.
+-/
+public def otherProofs? (env : Environment) (scratch : System.FilePath) (before now : ReadModule) : IO (Option (Array Name)) := do
+  let (some (old, _), some (new, _)) := (before.parts.back?, now.parts.back?) | return none
+  let importsOf (data : ModuleData) := data.imports.map fun one => (one.module, one.importAll, one.isExported, one.isMeta)
+  unless before.parts.size == now.parts.size && old.isModule == new.isModule && importsOf old == importsOf new do
+    return none
+  let (oldFacts, newFacts) := (factsOf env old, factsOf env new)
+  let sayTheSame := oldFacts.declarations.size == newFacts.declarations.size &&
+    newFacts.declarations.toArray.all fun (name, print, _) => oldFacts.declarations[name]?.any (·.1 == print)
+  unless sayTheSame do
+    return none
+  let contents (facts : Facts) (module : ReadModule) (data : ModuleData) : IO (Array (Name × UInt64)) := do
+    let entries := data.entries.filter fun (name, _) => name ∉ aboutProofs
+    let code := module.irParts.back?.elim #[] (·.1.entries)
+    return (← contentsOf env scratch facts.leftOut entries code).qsort fun left right => left.1.quickLt right.1
+  unless (← contents oldFacts before old) == (← contents newFacts now new) do
+    return none
+  let proofs := old.constants.foldl (init := ({} : Std.HashMap Name Expr)) fun proofs info => match info with
+    | .thmInfo info => proofs.insert info.name info.value
+    | _ => proofs
+  return some <| new.constants.filterMap fun info => match info with
+    | .thmInfo info => if proofs[info.name]?.any (· == info.value) then none else some info.name
+    | _ => none
+
 /-- The facts of a compiled file. -/
 public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json := do
   -- Each part refers to things in those before it, so they have to be read together.
@@ -429,14 +475,8 @@ public def factsOfFile (env : Environment) (olean : System.FilePath) : IO Json :
   let some (data, _) := read.back? | throw <| IO.userError s!"{olean} is empty"
   let facts := factsOf env data
   let code := (← readParts #[olean.withExtension "ir.sig", olean.withExtension "ir"]).back?.elim #[] (·.1.entries)
-  let mut contents := []
-  for (name, entries, isCode) in data.entries.map (fun (name, entries) => (name, entries, false)) ++ code.map (fun (name, entries) => (name, entries, true)) do
-    let entries := entriesThatCount facts.leftOut name entries
-    let entries ← if name ∈ [``Compiler.LCNF.baseExt, ``Compiler.LCNF.monoExt] then renumber env entries else pure entries
-    let name := if isCode then name ++ `code else name
-    unless entries.isEmpty do
-      let print ← unsafe fingerprintEntries (olean.addExtension "entries") entries
-      contents := (name.toString, toJson (toString print)) :: contents
+  let contents ← contentsOf env (olean.addExtension "entries") facts.leftOut data.entries code
+  let contents := contents.toList.map fun (name, print) => (name.toString, toJson (toString print))
   let declarations := facts.declarations.toList.map fun (name, print, axioms) =>
     (name.toString, json% [ $(print), $(axioms.map toString) ])
   let entries := facts.entries.toList.map fun (name, count) => (name, toJson count)

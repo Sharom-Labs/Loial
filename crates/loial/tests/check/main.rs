@@ -8,6 +8,7 @@ mod changes;
 mod common;
 mod passed;
 mod replays;
+mod reuse;
 
 use common::settings::{end, isolated, usual_settings};
 use common::{worker_folder, worker_path};

@@ -156,10 +156,13 @@ The output is short, and `--json` prints it for programs.
 
 ## Reused proofs, and `--fresh`
 
-If a proof is reused, the kernel has checked it for today's statement, but its text wasn't run. So a proof can count as checked although
-its text no longer works, for example because a `simp` lemma that it needs is gone. The theorem is proved all the same. The output
-says how many proofs were reused. `--fresh` runs every text, and is meant for the last check before a release or a merge.
-[docs/usage.md](docs/usage.md#recordings) says when this can happen.
+`loial build` replays recorded proofs, also after something that they build on has changed. **A replayed proof is a proof of today's
+statement, and the kernel has checked it. But its text wasn't run, and may no longer work in `lake build`,** for example because a `simp`
+lemma that it needs is gone. The output says how many proofs were replayed. `--fresh` runs every text and finds such proofs. Use it for
+the last check before a release or a merge. [docs/usage.md](docs/usage.md#recordings) says more.
+
+`loial check` is stricter with proofs of earlier versions: it reuses one only if nothing has changed that its text could notice. But it
+believes what `loial build` has built, and for a file that was never built, it replays recordings, too.
 
 ## Lake and Loial in one folder
 

@@ -18,7 +18,7 @@ pub enum Lake {
 }
 use Lake::{Accepts, Agrees, RejectsText};
 
-const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
+pub const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
 
 pub struct Twins {
     /// One for Loial, and one for Lake.
@@ -59,14 +59,14 @@ impl Twins {
         assert_eq!(code, 0, "{output}");
     }
 
-    fn lake(&self, folder: &Path, target: &str) -> bool {
+    pub fn lake(&self, folder: &Path, target: &str) -> bool {
         let mut command = Command::new("lake");
         command.args(["build", target]).current_dir(folder).env("LAKE_ARTIFACT_CACHE", "false");
         command.output().unwrap().status.success()
     }
 
     /// Lake builds in Loial's folder, too.
-    fn build(&self, target: &str) {
+    pub fn build(&self, target: &str) {
         assert!(self.lake(&self.folders[0], target), "{target}");
     }
 
@@ -273,11 +273,11 @@ fn packages_in_other_folders_can_be_edited() {
 
 #[test]
 #[ignore = "needs Lean and a built worker"]
-fn reused_proofs_are_counted_and_have_to_fit() {
+fn reused_proofs_have_to_fit() {
     let macros =
         |proof: &str| format!("theorem foo : 1 = 1 := rfl\nmacro \"myt\" : tactic => `(tactic| exact {proof})\n");
     let first = [("A", &macros("foo") as &str), ("C", "import P.A\ntheorem c : 1 = 1 := by myt\n")];
-    let twins = after_change("text", &first, &[("A", &macros("(rfl : 1 = 2)"))], 0, RejectsText);
+    let twins = after_change("text", &first, &[("A", &macros("(rfl : 1 = 2)"))], 1, Agrees);
     twins.expect("C", &["--fresh"], 1, Agrees);
     // What the earlier proof uses says something else, but the text finds another proof.
     let first = [
@@ -397,10 +397,16 @@ fn a_text_that_runs_again_starts_with_the_same_goal() {
         "theorem instances : ∀ [Inhabited Nat] {n : Nat}, n = five → n ≤ 5 := by\n  intro i n h\n  simp_all [five]",
     ];
     let file = format!("import P.A\n\n{}\n", theorems.join("\n\n"));
-    let files = [("A", "def five : Nat := 5\n"), ("C", &file)];
-    let twins = after_change("braces", &files, &[("A", "def five : Nat := 2 + 3\n")], 0, Agrees);
-    // The same proofs, reused.
-    twins.edit(&[("A", "def five : Nat := 5\n\ntheorem more : five = 5 := rfl\n")]);
+    let files = [("A", "def five : Nat := 5\n\ntheorem more : 1 ≤ 2 := by decide\n"), ("C", &file)];
+    let twins = after_change(
+        "braces",
+        &files,
+        &[("A", "def five : Nat := 2 + 3\n\ntheorem more : 1 ≤ 2 := by decide\n")],
+        0,
+        Agrees,
+    );
+    // The same proofs, reused, because only another proof is different now.
+    twins.edit(&[("A", "def five : Nat := 5\n\ntheorem more : 1 ≤ 2 := by omega\n")]);
     let output = twins.expect("C", &["--full"], 0, Agrees);
     assert!(output.contains("9 proofs from earlier versions"), "{output}");
 }

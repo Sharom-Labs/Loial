@@ -310,6 +310,11 @@ impl Plan {
 
     /// `None` as long as an import isn't finished.
     pub fn inputs(&self, module: usize, interfaces: &[Option<Interface>]) -> Option<Inputs> {
+        self.inputs_with(module, self.modules[module].source.hash, interfaces)
+    }
+
+    /// The same for a file with another text, but with the same header.
+    pub fn inputs_with(&self, module: usize, text: u64, interfaces: &[Option<Interface>]) -> Option<Inputs> {
         let Module { name, source, imports, .. } = &self.modules[module];
         let header = &source.header;
         let mut seen = Vec::new();
@@ -318,7 +323,7 @@ impl Plan {
                 seen.push((import, interfaces[*number].as_ref()?));
             }
         }
-        Some(Inputs::new(&self.workspace, self.library(module), name, (&source.path, source.hash), header, &seen))
+        Some(Inputs::new(&self.workspace, self.library(module), name, (&source.path, text), header, &seen))
     }
 
     /// The module and all modules of packages that it imports, directly or not.
@@ -377,6 +382,11 @@ impl Plan {
             sees[number] = self.is_own(number) && module.imports.iter().flatten().any(has_one);
         }
         self.sees_includes = sees;
+    }
+
+    /// Whether the file can use a macro of the project that includes another file. Its text doesn't show it.
+    pub fn sees_includes(&self, module: usize) -> bool {
+        self.sees_includes[module]
     }
 
     /// Whether a compiled file says everything that its text says.

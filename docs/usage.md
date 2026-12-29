@@ -63,6 +63,7 @@ what depends on it. These things it doesn't notice:
 - **A lakefile that reads something.** `lakefile.lean` is a program, too. Loial asks Lake again if the lakefile, the manifest, or a variable
   whose name begins with `LAKE` or `ELAN` changes, but not for another file or variable that the lakefile reads. After such a
   change, delete `.lake/build/loial/project.json`.
+- **`weakLeanArgs` in a lakefile.** Lake doesn't build a file again if only these arguments change, and neither does Loial.
 - **`sorry` in an `example` whose message something catches**, such as `#guard_msgs`. Nothing is left of an `example`, so only the message
   tells of it. Nothing can depend on it either. `sorry` in a theorem or a definition is always noticed. An additional axiom in an
   `example`, for example through `native_decide`, isn't noticed.
@@ -106,7 +107,8 @@ records only what searches found, such as `simp only [a, b]`.
 
 A recording is replayed if the goal, the text of the proof, and what the text names are the same for Lean's tactics. The
 kernel checks the proof again. But its text isn't run, so a replayed proof can count as checked although its text no longer
-works, after one of these changes:
+works in `lake build`. `loial build --fresh` finds that out. It can happen after changes in other files or further up in the file, such as
+these:
 
 - What a search looks up by itself has changed, such as the `simp` lemmas or the value of a definition or instance that is
   only in the goal.
@@ -114,8 +116,13 @@ works, after one of these changes:
 - A declaration that the text names has another attribute. Loial notices `reducible` and the like, and `elab_as_elim`.
 - The text uses a macro, and something that the macro's result names has changed. Loial notices a change of the macro itself.
 
-The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions and of
-builds, with the same limits, and names them.
+The output counts the replayed proofs, and `--fresh` runs all texts.
+
+`loial check` replays recordings only for a file that was never built. Otherwise it takes proofs from the last version of the file, and is
+stricter. Such a proof is reused only if its text is the same, and if nothing has changed that the text could notice: no option, nothing in
+an import except for proofs, and nothing above in the file except for the statements and proofs of theorems that have no attribute and that nothing names. If the version of
+an import that the last build used is gone, or if anything can't be compared, the text runs. The answer names the proofs that were reused.
+A file that is up to date after `loial build` isn't checked again, so what was replayed there counts here, too.
 
 After a replay, private helper constants of a proof, such as `foo._simp_1_1`, can be missing from the compiled file. So code that goes
 through all constants can see fewer of them. `--fresh` makes the same file as Lean.

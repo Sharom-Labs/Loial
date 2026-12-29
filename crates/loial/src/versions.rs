@@ -9,7 +9,6 @@ use crate::interface::Interface;
 use crate::lake::string_hash;
 use crate::plan::{Module, Plan};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,8 +24,6 @@ pub struct Made {
     pub key: String,
     pub paths: Vec<PathBuf>,
     pub interface: Interface,
-    /// Declarations that are new or gone, or that say something else than in the last build.
-    pub changed: BTreeSet<String>,
     /// Theorems whose proofs were taken from an earlier version. Their text wasn't run.
     pub untested: Vec<String>,
     /// Those of them that the kernel had accepted in an earlier check. It wasn't asked again.
@@ -59,6 +56,14 @@ impl Version {
         match self {
             Version::Compiled { key, .. } => key,
             Version::Made(made) => &made.key,
+        }
+    }
+
+    /// The hashes of its files.
+    pub fn parts(&self) -> &[u64] {
+        match self {
+            Version::Compiled { parts, .. } => parts,
+            Version::Made(made) => &made.interface.parts,
         }
     }
 

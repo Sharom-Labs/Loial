@@ -16,16 +16,19 @@ import Lean.Elab.Term
 An earlier version of a file already contains its finished proofs. If a theorem's text is the same, and its statement
 still means the same, its proof is taken from there and only checked by the kernel, instead of searching again.
 
-The proof has to be the one that this text gives today, apart from what a search finds. So nothing may have changed that
-the text could notice:
+The proof has to be one that this text gives today. So nothing may have changed that the text could notice:
 
-- everything in the file before the theorem is the same, except for the text of other `theorem` commands, from their
-  name on,
-- every declaration whose name occurs in the text says the same, and no such name is new or gone, and
-- everything that the proof uses says the same.
+- The imports, the options, and the version of Lean are the same. An import may only have other proofs of the same theorems
+  (`otherProofs?`). The driver finds out what the last build was made from.
+- Everything in the file before the theorem is the same, except for the text of other `theorem` commands, from their
+  name on.
+- If one of those says something else, is new, or is gone, it has no attribute, and its name occurs neither in the text nor in what is
+  left of the file above. What sees all theorems, such as `exact?`, always runs.
+- Everything that the proof uses says the same, and no definition that it can compute with contains a theorem with another proof.
+- The text doesn't include another file.
 
-Whether a search would still succeed isn't tested, so the answer says which proofs were reused. The kernel checks them
-again, unless it has accepted them before and would see nothing new (`Passed.lean`).
+The answer says which proofs were reused. The kernel checks them again, unless it has accepted them before and would see nothing
+new (`Passed.lean`).
 -/
 
 namespace Loial
@@ -46,8 +49,8 @@ public structure Earlier where
   /-- The text of each declaration, from its name to its end. -/
   private texts : NameMap String
   private allTexts : Std.HashSet String
-  /-- The last parts of names in other files that are new or gone, or say something else than at that time. -/
-  private changed : Std.HashSet String
+  /-- Theorems in other files with another proof than at that time. -/
+  private otherProofs : NameSet
   /-- Proofs that aren't reused because their commands had messages, which would be lost. -/
   private withMessages : NameSet
   /-- Theorems whose proofs aren't reused because they don't fit anymore. -/
@@ -70,22 +73,21 @@ private def surroundings (text : String) (ranges : Ranges) (isTheorem : Name →
   return "".intercalate (textWithout text intervals before).toList
 
 private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantInfo) (ranges : Ranges)
-    (changed : Std.HashSet String) (withMessages : NameSet) : Earlier := Id.run do
+    (otherProofs : NameSet) (withMessages : NameSet) : Earlier := Id.run do
   let fileMap := text.toFileMap
   let mut texts := {}
   for (declaration, range) in ranges do
     let (first, last) := interval fileMap range
     texts := texts.insert declaration (String.Pos.Raw.extract text first last)
   let allTexts := texts.foldl (init := {}) fun all _ text => all.insert text
-  return { constants, text, ranges, texts, allTexts, changed, withMessages }
+  return { constants, text, ranges, texts, allTexts, otherProofs, withMessages }
 
-public def Earlier.ofCompiled (text : String) (data : ModuleData) (changed : NameSet) : Earlier :=
+public def Earlier.ofCompiled (text : String) (data : ModuleData) (otherProofs : NameSet) : Earlier :=
   let constants := data.constants.foldl (init := {}) fun map info => map.insert info.name info
   let ranges : Array (Name × DeclarationRanges) := data.entries.flatMap fun (name, entries) =>
     if name == ``declRangeExt then unsafe unsafeCast entries else #[]
   let ranges := ranges.foldl (init := ({} : Ranges)) fun ranges (name, range) => ranges.insert name range
-  let changed := changed.foldl (init := {}) fun changed name => changed.insert (lastPart name)
-  .new text constants ranges changed {}
+  .new text constants ranges otherProofs {}
 
 /-- From a check that is finished. Proofs with errors contain `sorry`, and those aren't reused. -/
 public def Earlier.ofEnvironment (text : String) (env : Environment) (withMessages : NameSet) : Earlier :=
@@ -94,7 +96,79 @@ public def Earlier.ofEnvironment (text : String) (env : Environment) (withMessag
   .new text constants (declRangeExt.getState (asyncMode := .sync) env) {} withMessages
 
 /-- Versions of the current file, with the best one first. -/
-public initialize earlierVersions : IO.Ref (Array Earlier) ← IO.mkRef #[]
+private initialize earlierVersions : IO.Ref (Array Earlier) ← IO.mkRef #[]
+
+/-- What can have another proof now than in one of these versions, and which modules can use it. -/
+private structure Unsure where
+  theorems : NameSet := {}
+  ownModules : NameSet := {}
+deriving Inhabited
+
+private initialize unsure : IO.Ref Unsure ← IO.mkRef {}
+
+/-- Declarations that can be computed without a look at one of `unsure`. -/
+private initialize knownSure : IO.Ref NameSet ← IO.mkRef {}
+
+/-- The theorems whose text can be another one in `now`: all that aren't in the part before the first change or after the last one. -/
+private def Earlier.edited (earlier : Earlier) (now : String) : NameSet := Id.run do
+  let (old, new) := (earlier.text.toUTF8, now.toUTF8)
+  let least := min old.size new.size
+  let mut first := 0
+  while first < least && old[first]! == new[first]! do
+    first := first + 1
+  let mut last := 0
+  while last < least && old[old.size - 1 - last]! == new[new.size - 1 - last]! do
+    last := last + 1
+  let fileMap := earlier.text.toFileMap
+  let mut names := {}
+  for (name, range) in earlier.ranges do
+    let (start, stop) := interval fileMap range
+    if stop.byteIdx > first && start.byteIdx < old.size - last then
+      names := names.insert name
+  return names
+
+/-- Sets the versions whose proofs the next check can use, for the text `now`. -/
+public def offerProofs (versions : Array Earlier) (now : String) (ownModules : NameSet) : BaseIO Unit := do
+  let theorems := versions.foldl (init := {}) fun names earlier =>
+    (earlier.edited now).foldl (·.insert ·) (earlier.otherProofs.foldl (·.insert ·) names)
+  earlierVersions.set versions
+  unsure.set { theorems, ownModules }
+  knownSure.set {}
+
+/-- What the kernel can see of a constant. A theorem is unfolded, too, if data comes from it. This can wait for the end of a proof. -/
+private def seenByKernel (info : ConstantInfo) : Array Name :=
+  let inProof := match info with
+    | .thmInfo { value, .. } | .opaqueInfo { value, .. } => value.getUsedConstants
+    | _ => #[]
+  info.getUsedConstantsAsSet.toArray ++ inProof
+
+/--
+Whether a term could be computed in another way because a theorem has another proof now. Lean and the kernel look into a proof where
+data comes from it, as in a definition by recursion on `Acc`, and from there into the proofs that it names. A theorem that `proof`
+itself names is only used for what it says. If that isn't so, the kernel notices, because it is asked again after such a
+change. Packages can't use anything of the project.
+-/
+private partial def Unsure.concerns (unsure : Unsure) (env : Environment) (statement proof : Expr) : BaseIO Bool := do
+  if unsure.theorems.isEmpty then
+    return false
+  let inProof := proof.getUsedConstants.flatMap fun name => match env.findAsync? name with
+    | some info => if info.kind matches .thm then info.sig.get.type.getUsedConstants else #[name]
+    | none => #[name]
+  let (found, seen) ← go (statement.getUsedConstants ++ inProof).toList (← knownSure.get)
+  unless found do
+    knownSure.set seen
+  return found
+where
+  go : List Name → NameSet → BaseIO (Bool × NameSet)
+    | [], seen => return (false, seen)
+    | name :: rest, seen => do
+      if unsure.theorems.contains name then
+        return (true, seen)
+      if seen.contains name || (env.getModuleIdxFor? name).any fun number =>
+          !(env.header.moduleNames[number]?.any unsure.ownModules.contains) then
+        return ← go rest seen
+      let some info := env.findAsync? name | return ← go rest (seen.insert name)
+      go ((seenByKernel info.toConstantInfo).toList ++ rest) (seen.insert name)
 
 /-- Theorems of the current check whose text Loial has wrapped, so that it can reuse the proof. -/
 public initialize wrappedTheorems : IO.Ref (Array Name) ← IO.mkRef #[]
@@ -123,11 +197,22 @@ private def saysTheSame (env : Environment) (now : AsyncConstantInfo) (before : 
 /-- Whether everything that the proof names still says the same. -/
 private def Earlier.stillHolds (earlier : Earlier) (env : Environment) (proof : Expr) : Bool :=
   !proof.hasSorry && proof.getUsedConstants.all fun name =>
-    !earlier.changed.contains (lastPart name) && match env.findAsync? name, earlier.constants[name]? with
+    match env.findAsync? name, earlier.constants[name]? with
       | none, _ => false
       -- From another file.
       | some _, none => true
       | some now, some before => saysTheSame env now before
+
+/-- Tactics that go through all theorems, so that each one that is new or gone can matter. Most of them have messages, too. -/
+private def seeingAll : List String :=
+  ["exact?", "apply?", "rw?", "rw??", "rw_mod?", "hint", "try?", "have?", "observe?", "suggestions", "library_search", "show_suggestions"]
+
+/-- Whether a text names something with this last part. In `«a b»`, a name isn't a word. -/
+private def names (text : String) (words : Std.HashSet String) (last : String) : Bool :=
+  words.contains last || last.any (!isIdRest ·) && (text.splitOn last).length > 1
+
+private def hasAttribute (text : String) (fileMap : FileMap) (range : DeclarationRanges) : Bool :=
+  (String.Pos.Raw.extract text (fileMap.ofPosition range.range.pos) (fileMap.ofPosition range.selectionRange.pos)).any (· == '@')
 
 /-- Whether the theorem's text means today what it meant in the earlier version. -/
 private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : String) (now : String) (env : Environment)
@@ -143,18 +228,23 @@ private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : Strin
   -- It compares messages, and those of a reused proof are gone.
   if (there.splitOn "#guard_msgs").length > 1 then
     return false
-  let words := wordsOf text
-  if words.any earlier.changed.contains then
+  let (words, wordsAbove) := (wordsOf text, wordsOf there)
+  if seeingAll.any words.contains || words.contains "include_str" || wordsAbove.contains "include_str" then
     return false
+  -- Everything above that isn't a theorem has the same text, and so says the same, unless one of the theorems matters for it.
+  let isNamed (other : Name) (isTheorem : Bool) :=
+    names text words (lastPart other) || isTheorem && names there wordsAbove (lastPart other)
   -- What comes after the theorem in the earlier version can't have been meant.
   let start := before.selectionRange.pos
+  let earlierMap := earlier.text.toFileMap
   for (other, range) in earlier.ranges do
-    if other != name && range.selectionRange.pos.lt start && words.contains (lastPart other) then
+    if other != name && range.selectionRange.pos.lt start &&
+        (isNamed other (wasTheorem other) || wasTheorem other && hasAttribute earlier.text earlierMap range) then
       let some before := earlier.constants[other]? | return false
       unless (env.findAsync? other).any (saysTheSame env · before) do
         return false
   for (other, _) in ranges do
-    if other != name && words.contains (lastPart other) then
+    if other != name && isNamed other (isTheorem other) then
       unless (earlier.ranges.find? other).any (·.selectionRange.pos.lt start) do
         return false
   return true
@@ -182,6 +272,8 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   let proof := earlier.expand info.value
   -- The text needn't name what is in the statement: `variable` can bring it in.
   if !(earlier.stillHolds (← getEnv) proof && earlier.stillHolds (← getEnv) statement) then
+    return none
+  if ← (← unsure.get).concerns (← getEnv) statement proof then
     return none
   let holder? ← if canHold then addReusedProof info.levelParams name statement proof else pure none
   -- Last, because nothing is reused if something above fails.

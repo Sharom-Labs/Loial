@@ -10,9 +10,10 @@ use crate::axioms::{
 use crate::build::{find_recordings, last_part, recordings_folder, theorem_names};
 use crate::cores::{Rank, SharedCores};
 use crate::experiment::recording_to_json;
+use crate::header::parse_header;
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record};
-use crate::lake::{Trace, hash_of_bytes, source_hash};
+use crate::lake::{Trace, hash_of_bytes, hash_of_file, source_hash};
 use crate::memory::limit_for_worker;
 use crate::module_graph::relative_module_path;
 use crate::notes::{self, Note, read_notes};
@@ -927,6 +928,46 @@ impl Service {
         !texts_in(&answer["untested"]).is_empty() || check.seen.versions.iter().enumerate().any(is_lacking)
     }
 
+    /// What the last build of a module was made from, if that is known for sure. Without it, none of its proofs is reused.
+    ///
+    /// Lake's record has one hash of the text, the options, the version of Lean, and everything that the imports show, also those
+    /// of imports. So if the hash is the same with the old text and with the imports as they are on the disk now, these are the ones
+    /// that Lean saw. Otherwise one of them was built again, or something else has changed, and nobody can say what.
+    fn last_build(&self, check: &Check, module: usize, now: &str) -> Option<LastBuild> {
+        let plan = &check.seen.plan;
+        let name = &check.seen.module(module).name;
+        let record = plan.record(module, None, &self.cache)?;
+        let source = &check.seen.module(module).source;
+        let text = compiled_text(&plan.compiled_path(module, "trace"), name, now, &source.path)?;
+        if parse_header(&text).ok()? != source.header {
+            return None;
+        }
+        let mut files = Vec::new();
+        let mut note = |number: usize, record: &Record| {
+            let paths = plan.locate(number, None, record, &self.cache)?;
+            files.extend(paths.iter().cloned().zip(record.outputs.parts.iter().copied()));
+            Some(Version::compiled(paths, record.outputs.parts.clone()))
+        };
+        note(module, &record)?;
+        let mut changed = Vec::new();
+        let mut then = check.seen.interfaces.clone();
+        // Each import comes before those that import it.
+        for import in check.seen.local_imports(module) {
+            let old = plan.record(import, None, &self.cache)?;
+            let seen = check.seen.versions[import].as_ref()?;
+            if seen.parts() != old.outputs.parts {
+                // Lean reads a triple as a pair in a pair.
+                let both = json!([note(import, &old)?.to_json(), seen.to_json()]);
+                changed.push(json!([check.seen.module(import).name, both]));
+            }
+            if !changed.is_empty() {
+                then[import] = Some(plan.inputs(import, &then)?.interface(old.outputs.parts.clone()));
+            }
+        }
+        let inputs = plan.inputs_with(module, source_hash(&text), &then)?;
+        (inputs.hash == record.inputs).then_some(LastBuild { text, changed, files })
+    }
+
     /// Checks one module.
     fn check_module(
         &mut self,
@@ -945,16 +986,14 @@ impl Service {
         if source_hash(&text) != source.hash {
             return Err(Problem::Stopped("the file was changed during the check".into()));
         }
-        // The last build, whatever it was made from. It says what has changed, and has proofs that may still fit.
+        // The last build, whatever it was made from. The answer says what has changed since then.
         let compiled = plan.record(module, None, &self.cache).and_then(|record| {
             let paths = plan.locate(module, None, &record, &self.cache)?;
             // The project can have used another version of Lean, which writes files that this one can't read.
             let is_readable = has_commit(paths.first()?, &plan.workspace.lean_text);
             is_readable.then(|| Version::compiled(paths, record.outputs.parts.clone()))
         });
-        let earlier_text = compiled
-            .as_ref()
-            .and_then(|_| compiled_text(&plan.compiled_path(module, "trace"), &name, &text, &source.path));
+        let last_build = compiled.as_ref().and_then(|_| self.last_build(check, module, &text));
         let library = plan.library(module);
         let options: Map<String, Value> =
             library.options.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect();
@@ -962,13 +1001,9 @@ impl Service {
             .lean_arguments()
             .map_err(|other| Problem::Stopped(format!("Lake calls Lean with {other} for it, which Loial can't do")))?;
         let mut sources = Vec::new();
-        let mut changed = BTreeSet::new();
         for import in check.seen.local_imports(module) {
             let version = check.seen.versions[import].as_ref().ok_or("an import isn't known")?;
             sources.push(json!([check.seen.module(import).name, version.to_json()]));
-            if let Version::Made(made) = version {
-                changed.extend(made.changed.iter().cloned());
-            }
         }
         self.let_others_pass(check)?;
         let is_fresh = check.is_fresh_for(module, inputs);
@@ -988,8 +1023,9 @@ impl Service {
             "arguments": arguments.options,
             "sources": sources,
             "compiled": compiled.as_ref().map(Version::to_json),
-            "compiledText": earlier_text,
-            "changed": changed,
+            "compiledText": last_build.as_ref().map(|last| &last.text),
+            "changedImports": last_build.as_ref().map_or(&[][..], |last| &last.changed),
+            "readsFiles": plan.sees_includes(module),
             "fresh": is_fresh,
             "distrusted": [],
             "recordings": [], "origins": [], "packageOrigins": [],
@@ -1027,6 +1063,21 @@ impl Service {
         }
         let before = check.report.clone();
         let mut answer = self.exchange(check, module, &quick, is_target)?;
+        if let Some(last) = &last_build
+            && !last.is_as_recorded()
+        {
+            // Somebody builds at the same time, and nobody knows what the worker has read. So it is as if there were no last build.
+            *check.report = before.clone();
+            for field in ["compiled", "compiledText"] {
+                quick[field] = Value::Null;
+            }
+            quick["changedImports"] = json!([]);
+            if let Some(running) = &mut self.running {
+                running.refuse(&self.root);
+            }
+            self.start_worker(check, module)?;
+            answer = self.exchange(check, module, &quick, is_target)?;
+        }
         self.laps.end("check");
         let details = [
             "stateMilliseconds",
@@ -1105,12 +1156,8 @@ impl Service {
         let file = |file: &Value| Some((PathBuf::from(file[0].as_str()?), file[1].as_str()?.parse().ok()?));
         let files_read = answer["filesRead"].as_array().into_iter().flatten().map(file).collect::<Option<Vec<_>>>();
         let files_read = files_read.ok_or("unreadable names of files")?;
-        let mut changed = BTreeSet::new();
-        if compiled.is_some() {
+        if compiled.is_some() && !quick["compiled"].is_null() {
             answer["compared"] = true.into();
-            for field in ["changed", "removed", "added"] {
-                changed.extend(texts_in(&answer[field]));
-            }
         }
         let made = Made {
             inputs: inputs.hash,
@@ -1119,7 +1166,6 @@ impl Service {
             key,
             paths,
             interface: inputs.interface(parts),
-            changed,
             untested: texts_in(&answer["untested"]),
             skipped: texts_in(&answer["skipped"]),
             findings,
@@ -1314,6 +1360,22 @@ impl Service {
         running.serve(&self.root, self.cores.get());
         self.running = Some(running);
         Ok(true)
+    }
+}
+
+/// The last build of a module, with what it was made from.
+struct LastBuild {
+    text: String,
+    /// Imports, direct or not, that this check sees in another version, with the old one and the new one.
+    changed: Vec<Value>,
+    /// The files that the worker reads for this, with their hashes from Lake's records.
+    files: Vec<(PathBuf, u64)>,
+}
+
+impl LastBuild {
+    /// Whether the files are still those of the records.
+    fn is_as_recorded(&self) -> bool {
+        self.files.iter().all(|(path, hash)| hash_of_file(path).is_ok_and(|now| now == *hash))
     }
 }
 
