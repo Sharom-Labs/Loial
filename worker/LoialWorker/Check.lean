@@ -247,6 +247,9 @@ private def lostError? (env : Environment) (axioms : Array (Name × Array Name))
 /-- Files that are being checked, and whether another one ran at the same time at any point. -/
 private initialize activeFiles : IO.Ref (NameMap Bool) ← IO.mkRef {}
 
+/-- The folder in which this process works. Code in a file can change it, and that must not reach later files. -/
+private initialize startFolder : System.FilePath ← IO.currentDir
+
 /--
 If a shared reference has changed while several files were checked, it isn't known which of them did it, and what the
 others have seen. So none of them counts.
@@ -257,7 +260,7 @@ private def checkingWithOthers (file : Name) (state : KeptState) (check : IO Jso
     (files.isEmpty, others.insert file !files.isEmpty)
   if isAlone then
     renewCaches state.keys
-  let answer ← try check finally pure ()
+  let answer ← try check finally IO.Process.setCurrentDir startFolder
   let hadCompany ← activeFiles.modifyGet fun files => ((files.find? file).getD true, files.erase file)
   if hadCompany then
     if ← areCachesFilled then

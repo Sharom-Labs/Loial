@@ -22,7 +22,7 @@ fn commit(project: &Project) {
 /// `A` imports `F`, and `Z` nothing.
 fn project(name: &str) -> Project {
     let project = Project::new(name, LIBRARY);
-    project.write(".gitignore", ".lake\n");
+    project.write(".gitignore", ".lake*\n");
     project.write("P/F.lean", PROVED);
     project.write("P/A.lean", "import P.F\ntheorem two : 1 = 1 := one\n");
     project.write("P/Z.lean", "theorem three : 1 = 1 := rfl\n");
@@ -101,4 +101,71 @@ fn packages_in_the_project() {
     std::fs::remove_file(project.0.join("dep/Dep/F.lean")).unwrap();
     project.expect("build --since HEAD", 2, &["Dep.F, imported by P.A"]);
     project.expect("check", 1, &["rejected P/A.lean"]);
+}
+
+/// Not only Lean files decide what a build says.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn files_that_are_not_lean_files() {
+    let project = Project::new("others", LIBRARY);
+    let lakefile = std::fs::read_to_string(project.0.join("lakefile.toml")).unwrap();
+    let with_option = format!("leanOptions = {{ maxRecDepth = 5000 }}\n{lakefile}");
+    let decided = "theorem deep : (List.range 300).foldl (· + ·) 0 = 44850 := by decide\n";
+    for (name, text) in [
+        (".gitignore", ".lake*\n"),
+        ("lakefile.toml", &with_option),
+        ("README.md", "one"),
+        ("P/F.lean", PROVED),
+        ("P/D.lean", decided),
+        ("P/d.txt", "aaa"),
+        ("P/e.txt", "aaa"),
+        ("P/C.lean", "def s := include_str \"d.txt\"\nexample : s = \"aaa\" := rfl\n"),
+        ("P/M.lean", "macro \"text!\" : term => `(include_str \"e.txt\")\n"),
+        ("P/N.lean", "import P.M\nexample : text! = \"aaa\" := rfl\n"),
+    ] {
+        project.write(name, text);
+    }
+    git(&project, &["init", "-q"]);
+    commit(&project);
+    project.expect("build", 0, &["5 built"]);
+    let undo = || git(&project, &["checkout", "-q", "."]);
+
+    project.write("README.md", "two");
+    project.expect("build --since HEAD", 0, &["README.md differs, but it isn't a Lean file", "up to date"]);
+    // Also without what earlier builds know.
+    std::fs::rename(project.0.join(".lake"), project.0.join(".lake-before")).unwrap();
+    for (file, module) in [("P/d.txt", "P/C.lean"), ("P/e.txt", "P/N.lean")] {
+        undo();
+        project.write(file, "bbb");
+        project.expect("build --since HEAD", 1, &[module]);
+    }
+    std::fs::remove_dir_all(project.0.join(".lake")).unwrap();
+    std::fs::rename(project.0.join(".lake-before"), project.0.join(".lake")).unwrap();
+    for (file, module) in [("P/d.txt", "P/C.lean"), ("P/e.txt", "P/N.lean")] {
+        undo();
+        project.write(file, "bbb");
+        project.expect("build --since HEAD", 1, &[module]);
+        std::fs::remove_file(project.0.join(file)).unwrap();
+        project.expect("build --since HEAD", 1, &[module]);
+    }
+
+    undo();
+    project.write("lakefile.toml", &lakefile);
+    project.expect("build --since HEAD", 1, &["lakefile.toml differs, so all files count as changed", "P/D.lean"]);
+    undo();
+    project.expect("build", 0, &[]);
+    let toolchain = std::fs::read_to_string(project.0.join("lean-toolchain")).unwrap();
+    project.write("lean-toolchain", &format!("{toolchain}\n"));
+    project.expect("build --since HEAD", 0, &["lean-toolchain differs", "5 files"]);
+    undo();
+    project.write("loial.toml", "strict = true\n");
+    project.expect("build --since HEAD", 0, &["loial.toml differs", "5 files"]);
+    std::fs::remove_file(project.0.join("loial.toml")).unwrap();
+
+    // Its files are built with the others, but Git doesn't say what has changed.
+    project.write("P/Sub/X.lean", "theorem wrong : 1 = 2 := rfl\n");
+    assert_eq!(project.run("git", &["-C", "P/Sub", "init", "-q"]).0, 0);
+    git(&project, &["-C", "P/Sub", "add", "-A"]);
+    git(&project, &["-C", "P/Sub", "commit", "-qm", "all"]);
+    project.expect("build --since HEAD", 0, &["P/Sub", "changes in it weren't considered"]);
 }

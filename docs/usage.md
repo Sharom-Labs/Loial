@@ -22,6 +22,10 @@ them, so `lake build` goes on from there. Downloaded packages have to be there a
 
 - `loial build FILE...` or `loial build --since COMMIT` builds only these files and what they import. `--importers` adds all that import
   them. CI needs that: a change can break a file that wasn't changed itself.
+- With `--since`, all files count as changed if the lakefile, `lean-toolchain`, the manifest, or `loial.toml` differs. If another file that
+  isn't a Lean file differs, the files that can read it with `include_str` are built, unless they are up to date. The output says in one
+  line that such files don't count otherwise, and that changes in nested Git repositories don't count at all. Only what is in the
+  project's folder is compared. `loial check` without files looks only at Lean files.
 - With `--since`, the importers of a deleted or renamed file are always built. A changed file that belongs to no library can't be built.
   It is named, and the exit code is 2, while the other files are built all the same.
 - A file with an error stops only what depends on it. The next run goes on with what isn't finished.
@@ -66,7 +70,10 @@ what depends on it. These things it doesn't notice:
 - **`weakLeanArgs` in a lakefile.** Lake doesn't build a file again if only these arguments change, and neither does Loial.
 - **`sorry` in an `example` whose message something catches**, such as `#guard_msgs`. Nothing is left of an `example`, so only the message
   tells of it. Nothing can depend on it either. `sorry` in a theorem or a definition is always noticed. An additional axiom in an
-  `example`, for example through `native_decide`, isn't noticed.
+  `example`, for example through `native_decide`, isn't noticed, and neither is an `example` that uses a theorem of a package which
+  rests on `sorry` or on an axiom. Lean gives no warning there, either.
+- **Code that changes the current folder**, such as `IO.Process.setCurrentDir`. Files that the same worker checks at that time can fail if they
+  read a file by a relative path. Later files aren't affected.
 - **`sorry` in an `example` that a macro of another file hides in a build**, if the macro also switches off `warn.sorry` and only `lean`
   can check the file, for example because of an `initialize` in an import. Where the file itself has `sorry`, `admit`, `stop`, or
   `warn.sorry`, and `lean` names none, the build says that a `sorry` may be hidden there, and `--strict` rejects that. The word can be in a
@@ -119,6 +126,8 @@ these:
 - A new import brings `simp` lemmas, instances, or rules for a macro that the text uses only through another macro.
 - A declaration that the text names has another attribute. Loial notices `reducible` and the like, and `elab_as_elim`.
 - The text uses a macro, and something that the macro's result names has changed. Loial notices a change of the macro itself.
+
+A replayed text also gives no warnings, so with `warningAsError`, a file can pass although `lake build` rejects it.
 
 The output counts the replayed proofs, and `--fresh` runs all texts.
 

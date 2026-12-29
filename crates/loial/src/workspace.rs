@@ -16,7 +16,7 @@ use toml::de::DeTable;
 const DESCRIBE: &str = include_str!("../lake/describe.lean");
 
 /// Files in a package's folder that decide what Lake says about it.
-const CONFIGURATION_FILES: [&str; 4] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"];
+pub const CONFIGURATION_FILES: [&str; 4] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json", "lean-toolchain"];
 
 /// The variable in which a program that is made with Lean finds the size of its threads' stacks. It means the same as
 /// Lean's option `--tstack`, which wins if both are there.

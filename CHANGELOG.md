@@ -25,6 +25,9 @@ These are the changes since the last published commit, ce88282:
 
 ### Fixed
 
+- **`loial build --since` left out changes in files that aren't Lean files**, and said "finished: 0 files". After a change of the lakefile,
+  `lean-toolchain`, the manifest, or `loial.toml`, all files count as changed now, and files with `include_str` are looked at again. A line
+  names what doesn't count.
 - **`loial build` could miss a `sorry` in an `example`** where `lean` checks the file and `warn.sorry` is off, for example behind a macro or
   with an `initialize` in an import. It is named now, and where Loial can't tell, it says so and `--strict` rejects the file.
 - **`loial build` could miss a `sorry`.** In a file with `module` in which `warn.sorry` is off, a declaration with `sorry` wasn't

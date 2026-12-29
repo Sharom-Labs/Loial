@@ -7,7 +7,7 @@
 use crate::axioms::{
     self, CompiledFile, InFile, KnownFindings, axioms_in, found_in, refusal, request_for, request_for_packages,
 };
-use crate::changes::{Changes, others_text};
+use crate::changes::{Changes, not_lean_text, others_text};
 use crate::cores::{Cores, Rank, SharedCores};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
@@ -18,7 +18,7 @@ use crate::module_graph::relative_module_path;
 use crate::notes::{FORMAT, Note, add_note, read_notes, write_notes};
 use crate::places::Processes;
 use crate::plan::{Plan, Plans, in_parallel, in_parallel_on};
-use crate::project::{Cache, Stamp, stamp};
+use crate::project::{Cache, Source, Stamp, stamp};
 use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
 use crate::resident::{find_file, join_cores};
 use crate::settings::{Settings, Watched};
@@ -26,7 +26,7 @@ use crate::share::Share;
 use crate::store::{Entry, Store, StoreMode, file_name};
 use crate::usage::{Usage, usage_of, wait_with_usage};
 use crate::worker::{Answer, Event, Worker};
-use crate::workspace::{LeanArguments, Workspace};
+use crate::workspace::{CONFIGURATION_FILES, LeanArguments, Workspace};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -558,6 +558,56 @@ fn build_with(
     Ok((build.summary, build.more_exact))
 }
 
+/// Lake writes a manifest by itself, also for a project without packages. Then it says nothing.
+fn is_empty_manifest(file: &Path) -> bool {
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok();
+    file.ends_with("lake-manifest.json")
+        && read().is_some_and(|manifest| manifest["packages"].as_array().is_some_and(Vec::is_empty))
+}
+
+/// The modules for which something besides Lean files has changed.
+fn targets_of_other_files(
+    workspace: &Workspace,
+    request: &BuildRequest,
+    cache: &Cache,
+    changes: &Changes,
+    say: &dyn Fn(&str),
+) -> Result<Vec<String>, String> {
+    let has_settings = |folder: &Path| {
+        folder == request.root || workspace.packages.iter().any(|package| package.is_local && package.folder == folder)
+    };
+    let is_for_all = |file: &&PathBuf| {
+        let names = || CONFIGURATION_FILES.iter().chain(&["loial.toml"]);
+        file.parent().is_some_and(has_settings) && names().any(|name| file.ends_with(name))
+    };
+    let counting = changes.not_lean.iter().filter(|file| !is_empty_manifest(file));
+    let (for_all, others): (Vec<&PathBuf>, Vec<&PathBuf>) = counting.partition(is_for_all);
+    let others: Vec<PathBuf> = others.into_iter().cloned().collect();
+    if let Some(text) = not_lean_text(&others, &changes.repositories) {
+        say(&text);
+    }
+    if let Some(first) = for_all.first() {
+        say(&format!("{} differs, so all files count as changed", first.display()));
+        return Ok(workspace.own_modules());
+    }
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Notes say which files a module has read, but they can be missing or from another text. A module that is up to date costs
+    // nothing here, so all that can have read a file count.
+    let modules = workspace.local_modules();
+    let having = |has: fn(&Source) -> bool| {
+        let source = |module: &str| cache.source(&workspace.source_of(module)?).ok();
+        modules.iter().filter(move |module| source(module).is_some_and(|source| has(&source))).cloned()
+    };
+    let mut readers: Vec<String> = having(|source| source.can_pass_on_includes).collect();
+    if !readers.is_empty() {
+        readers = Plan::read_own(workspace, cache, request.settings.jobs.count())?.with_importers(readers);
+    }
+    readers.extend(having(|source| source.hides_something));
+    Ok(readers)
+}
+
 /// The modules to build, and files that can't be built because no library has them.
 fn find_targets(
     workspace: &Workspace,
@@ -588,6 +638,7 @@ fn find_targets(
             if let Some(text) = others_text(&others) {
                 say(&text);
             }
+            targets.extend(targets_of_other_files(workspace, request, cache, &changes, say)?);
             for file in changes.files {
                 match workspace.module_to_build(&file)? {
                     Some(module) => targets.push(module),

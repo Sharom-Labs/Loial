@@ -935,6 +935,13 @@ without errors has such a mark in a declaration, or a warning about `sorry` in a
 error may have been lost on the way, and `lean` checks the file. This comes before anything is written. A macro that contains `sorry`
 looks the same and only costs time.
 
+**What counts as changed for `--since`.** Files that aren't Lean files can change what a build says, too. The lakefile and the like change
+the inputs of every file, so all of the project's own modules are targets then. A manifest without packages
+says nothing, and Lake writes one by itself, so it doesn't count. For `include_str`, the notes of a build say which
+files were read. But in CI there are no notes, and they can be about another text. So every module that can read a file by its text, or
+through a macro of the project, is a target if any such file has changed. If it is up to date, that costs nothing. Until ce88282, only
+Lean files counted, and a build after a change of the lakefile alone said "finished: 0 files".
+
 **Each input is read once.** A record says that Lean has seen a text, so it must be about the bytes that Lean got. Until ce88282, the
 driver read a file, and then the worker did, and in the end the driver compared the text with the first one. A file that changed and
 changed back in between, as with `git stash` and `git stash pop`, got a record for a text that Lean had never seen, and so did the store.
