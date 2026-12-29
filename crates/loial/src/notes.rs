@@ -130,6 +130,8 @@ pub struct Faulty {
     right: Option<HashMap<String, u64>>,
     /// Files whose texts Lean has rejected.
     fails: HashMap<String, u64>,
+    /// Files of which Lean has run every text.
+    without_replays: HashMap<String, u64>,
 }
 
 impl Faulty {
@@ -140,16 +142,23 @@ impl Faulty {
         let fails =
             notes.iter().filter(|(_, note)| is_failure(note)).map(|(module, note)| (module.clone(), note.inputs));
         let fails = fails.collect();
+        let has_none = notes.iter().filter(|(_, note)| note.replayed == 0);
+        let without_replays = has_none.map(|(module, note)| (module.clone(), note.inputs)).collect();
         let notes = notes.into_iter();
         let (right, wrong): (Vec<_>, Vec<_>) = notes.partition(|(_, note)| is_right(note));
         let inputs =
             |notes: Vec<(String, Note)>| notes.into_iter().map(|(module, note)| (module, note.inputs)).collect();
-        Faulty { wrong: inputs(wrong), right: (!arguments.is_empty()).then(|| inputs(right)), fails }
+        Faulty { wrong: inputs(wrong), right: (!arguments.is_empty()).then(|| inputs(right)), fails, without_replays }
     }
 
     pub fn has(&self, module: &str, inputs: u64) -> bool {
         self.wrong.get(module) == Some(&inputs)
             || self.right.as_ref().is_some_and(|right| right.get(module) != Some(&inputs))
+    }
+
+    /// Whether Loial has built the file with these inputs and hasn't replayed anything.
+    pub fn has_no_replays(&self, module: &str, inputs: u64) -> bool {
+        self.without_replays.get(module) == Some(&inputs)
     }
 
     /// Whether the text was rejected with these inputs when nothing was replayed.

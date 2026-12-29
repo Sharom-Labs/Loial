@@ -7,27 +7,23 @@ use crate::axioms::{
     self, CompiledFile, InFile, KnownFindings, axioms_in, findings_from_json, found_in, refusal, request_for,
     request_for_packages,
 };
-use crate::build::{find_recordings, last_part, recordings_folder, theorem_names};
 use crate::cores::{Rank, SharedCores};
-use crate::experiment::recording_to_json;
 use crate::header::parse_header;
 use crate::hints::hints;
 use crate::interface::{Inputs, PARTS, Record, Sorry};
 use crate::lake::{Trace, hash_of_bytes, hash_of_file, source_hash};
 use crate::memory::limit_for_worker;
-use crate::module_graph::relative_module_path;
 use crate::notes::{self, Note, read_notes};
 use crate::plan::{Plan, Plans, in_parallel_on};
 use crate::pool::{Pool, Running};
-use crate::project::{Cache, Stamp, stamp};
-use crate::recordings::{FINGERPRINTS, Recording, RecordingFile};
+use crate::project::{Cache, stamp};
 use crate::resident::join_cores;
 use crate::settings::Settings;
 use crate::versions::{Made, Seen, Version};
 use crate::worker::{Event, Worker};
 use crate::workspace::Workspace;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -104,6 +100,8 @@ pub struct Report {
     /// Those of them that the kernel had accepted in an earlier check, so that it wasn't asked again.
     pub skipped: u64,
     pub skipped_names: Vec<String>,
+    /// Whether proofs of the last build weren't reused because it had replayed some.
+    pub was_replayed: bool,
     pub importers_checked: u64,
     pub importers_failed: Vec<String>,
     /// Files that import this one, directly or not, and that see a change. They weren't checked.
@@ -133,6 +131,7 @@ impl Report {
             untested_names: Vec::new(),
             skipped: 0,
             skipped_names: Vec::new(),
+            was_replayed: false,
             importers_checked: 0,
             importers_failed: Vec::new(),
             importers_open: 0,
@@ -191,7 +190,6 @@ pub struct Service {
     findings: Option<KnownFindings>,
     /// Modules with compiled files in which proofs were replayed. This is read only if a check depends on it.
     replayed: BTreeSet<String>,
-    recordings: RecordingIndex,
     /// What the current check has spent its time on, for the log.
     laps: Laps,
 }
@@ -205,48 +203,6 @@ fn has_commit(path: &Path, lean: &str) -> bool {
     let read = File::open(path).and_then(|file| file.take(128).read_to_end(&mut start));
     let commit = lean.rsplit(' ').next().unwrap_or_default();
     read.is_ok() && memchr::memmem::find(&start, commit.as_bytes()).is_some()
-}
-
-/// Which file has recordings of which theorems. Files that are still the same aren't read again.
-#[derive(Default)]
-struct RecordingIndex {
-    theorems: HashMap<PathBuf, (Option<Stamp>, HashSet<String>)>,
-}
-
-impl RecordingIndex {
-    /// The recordings of a file: its own ones, and for theorems without any those of theorems with the same names.
-    fn find(&mut self, root: &Path, module: &str, text: &str) -> Vec<Recording> {
-        let folder = recordings_folder(root);
-        let read = |path: &Path| {
-            let file = RecordingFile::read(path).ok().filter(|file| file.fingerprints == FINGERPRINTS);
-            file.map(|file| file.recordings).unwrap_or_default()
-        };
-        let own = folder.join(relative_module_path(module, "cbor"));
-        let mut found = read(&own);
-        let mut names = theorem_names(text);
-        for recording in &found {
-            names.remove(&last_part(&recording.declaration));
-        }
-        if names.is_empty() {
-            return found;
-        }
-        let mut files = Vec::new();
-        find_recordings(&folder, &mut files);
-        files.sort();
-        for path in files.iter().filter(|path| **path != own) {
-            let now = stamp(path);
-            if self.theorems.get(path).is_none_or(|(known, _)| *known != now) {
-                let declarations = RecordingFile::declarations(path).unwrap_or_default();
-                self.theorems.insert(path.clone(), (now, declarations.iter().map(|name| last_part(name)).collect()));
-            }
-            if !self.theorems[path].1.is_disjoint(&names) {
-                found.extend(read(path).into_iter().filter(|one| names.contains(&last_part(&one.declaration))));
-            }
-        }
-        let mut seen = HashSet::new();
-        found.retain(|recording| seen.insert((recording.goal, recording.tactic)));
-        found
-    }
 }
 
 /// The parts of a check, one after the other, in milliseconds.
@@ -336,7 +292,6 @@ impl Service {
             arguments: Vec::new(),
             findings: None,
             replayed: BTreeSet::new(),
-            recordings: RecordingIndex::default(),
             laps: Laps::default(),
         }
     }
@@ -568,7 +523,7 @@ impl Service {
         }
         for module in 0..check.seen.plan.modules.len() {
             if module != target {
-                self.resolve(check, module)?;
+                self.resolve(check, module, false)?;
             }
         }
         self.laps.end("compiled files");
@@ -643,9 +598,9 @@ impl Service {
     }
 
     /// Finds or makes a version of a module whose imports are known. Returns whether it was checked now.
-    fn resolve(&mut self, check: &mut Check, module: usize) -> Result<bool, Problem> {
+    fn resolve(&mut self, check: &mut Check, module: usize, is_asked_for: bool) -> Result<bool, Problem> {
         let inputs = check.inputs(module)?;
-        if let Some((version, parts)) = self.find(check, module, &inputs)? {
+        if let Some((version, parts)) = self.find(check, module, &inputs, is_asked_for)? {
             check.seen.set(module, version, inputs.interface(parts));
             return Ok(false);
         }
@@ -663,8 +618,15 @@ impl Service {
         Ok(true)
     }
 
-    /// A version that was made from exactly these inputs.
-    fn find(&mut self, check: &Check, module: usize, inputs: &Inputs) -> Result<Option<(Version, Vec<u64>)>, Problem> {
+    /// A version that was made from exactly these inputs. One with replayed proofs is enough for an import, because the kernel has
+    /// checked what it says, but not for a file that the check `is_asked_for`.
+    fn find(
+        &mut self,
+        check: &Check,
+        module: usize,
+        inputs: &Inputs,
+        is_asked_for: bool,
+    ) -> Result<Option<(Version, Vec<u64>)>, Problem> {
         let plan = &check.seen.plan;
         if !check.seen.plan.is_own(module) {
             let record = plan.record(module, None, &self.cache);
@@ -694,6 +656,7 @@ impl Service {
             if let Some(record) = plan.record(module, folder, &self.cache)
                 && record.inputs == inputs.hash
                 && record.sorry == Sorry::NotNamed
+                && !(is_asked_for && plan.can_have_replays(module, folder, &self.cache))
                 && let Some(paths) = plan.locate(module, folder, &record, &self.cache)
             {
                 let parts = record.outputs.parts.clone();
@@ -876,7 +839,7 @@ impl Service {
                 }
                 continue;
             }
-            match self.resolve(check, module) {
+            match self.resolve(check, module, is_importer) {
                 Ok(is_checked) => check.report.importers_checked += u64::from(is_checked && is_importer),
                 Err(Problem::Failed(reason)) => {
                     let reason = reason.unwrap_or_default();
@@ -993,7 +956,10 @@ impl Service {
             let is_readable = has_commit(paths.first()?, &plan.workspace.lean_text);
             is_readable.then(|| Version::compiled(paths, record.outputs.parts.clone()))
         });
-        let last_build = compiled.as_ref().and_then(|_| self.last_build(check, module, &text));
+        // A replay says nothing about the text. So whatever Lean hasn't accepted for its text doesn't count here.
+        let was_replayed = compiled.is_some() && plan.can_have_replays(module, None, &self.cache);
+        let last_build =
+            compiled.as_ref().filter(|_| !was_replayed).and_then(|_| self.last_build(check, module, &text));
         let library = plan.library(module);
         let options: Map<String, Value> =
             library.options.iter().map(|(name, value, _)| (name.clone(), value.clone())).collect();
@@ -1028,7 +994,6 @@ impl Service {
             "readsFiles": plan.sees_includes(module),
             "fresh": is_fresh,
             "distrusted": [],
-            "recordings": [], "origins": [], "packageOrigins": [],
             "limitMilliseconds": check.request.limit.as_millis() as u64,
             "key": key,
             "olean": folder.join("M.olean"),
@@ -1039,28 +1004,6 @@ impl Service {
             running.fit_memory(&check.request.settings)?;
         }
         self.laps.end("worker");
-        // What decides whether the worker can go on from its last version of the file.
-        let seen =
-            json!([source.header.is_module, format!("{:?}", source.header.imports), quick["sources"]]).to_string();
-        let is_kept = self.running.as_ref().is_some_and(|running| running.has_open(&self.root, &name, &seen));
-        if compiled.is_none() && !is_kept && !is_fresh {
-            let recordings = self.recordings.find(&self.root, &name, &text);
-            if !recordings.is_empty() {
-                quick["recordings"] = recordings.iter().map(recording_to_json).collect();
-                let key = |import: usize| {
-                    Some(json!([check.seen.module(import).name, check.seen.versions[import].as_ref()?.key()]))
-                };
-                quick["origins"] = check.seen.local_imports(module).into_iter().filter_map(key).collect();
-                let origin = |number: usize| {
-                    let record = check.seen.plan.record(number, None, &self.cache)?;
-                    Some(json!([check.seen.module(number).name, format!("{:016x}", record.inputs)]))
-                };
-                let packages =
-                    check.seen.plan.closure(module).into_iter().filter(|&number| !check.seen.plan.is_own(number));
-                quick["packageOrigins"] = packages.filter_map(origin).collect();
-            }
-            self.laps.end("recordings");
-        }
         let before = check.report.clone();
         let mut answer = self.exchange(check, module, &quick, is_target)?;
         if let Some(last) = &last_build
@@ -1079,15 +1022,8 @@ impl Service {
             answer = self.exchange(check, module, &quick, is_target)?;
         }
         self.laps.end("check");
-        let details = [
-            "stateMilliseconds",
-            "checkedMilliseconds",
-            "totalMilliseconds",
-            "steps",
-            "refused",
-            "replayed",
-            "reasons",
-        ];
+        check.report.was_replayed |= is_target && was_replayed && !is_fresh && answer["hasEarlier"] == false;
+        let details = ["stateMilliseconds", "checkedMilliseconds", "totalMilliseconds", "steps", "refused"];
         self.laps.parts.push(details.iter().map(|name| (name.to_string(), answer[name].clone())).collect());
         let mut is_new = false;
         while answer["refused"].is_string() && !is_new {
@@ -1103,7 +1039,6 @@ impl Service {
             // The kernel has rejected earlier proofs. That says nothing about the text.
             *check.report = before;
             quick["distrusted"] = answer["misfits"].clone();
-            quick["recordings"] = json!([]);
             answer = self.exchange(check, module, &quick, is_target)?;
         }
         if let Some(reason) = answer["refused"].as_str() {
@@ -1121,7 +1056,7 @@ impl Service {
             return Err(Problem::Stopped(no_result(check)));
         }
         if let Some(running) = &mut self.running {
-            running.note_open(&self.root, &name, seen);
+            running.note_open(&self.root, &name);
         }
         if let Some(helper) = answer["helperName"].as_str()
             && self.lacks_helpers(check, &answer)

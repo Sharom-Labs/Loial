@@ -20,8 +20,8 @@ pub struct Running {
     pub key: String,
     /// The modules of packages that it can have in memory, with the hashes of what they were made from.
     pub packages: HashMap<String, u64>,
-    /// Files whose last version it still has: the worktree, the module, and what it saw. The newest is the last.
-    open: Vec<(PathBuf, String, String)>,
+    /// Files whose last version it still has: the worktree and the module. The newest is the last.
+    open: Vec<(PathBuf, String)>,
     /// How many of them it keeps. The worker has the same number.
     most_open: usize,
     /// The worktrees that it has served.
@@ -65,13 +65,9 @@ impl Running {
         self.refused.contains(folder)
     }
 
-    pub fn has_open(&self, folder: &Path, module: &str, seen: &str) -> bool {
-        self.open.iter().any(|(root, name, saw)| root == folder && name == module && saw == seen)
-    }
-
-    pub fn note_open(&mut self, folder: &Path, module: &str, seen: String) {
-        self.open.retain(|(root, name, _)| root != folder || name != module);
-        self.open.push((folder.into(), module.into(), seen));
+    pub fn note_open(&mut self, folder: &Path, module: &str) {
+        self.open.retain(|(root, name)| root != folder || name != module);
+        self.open.push((folder.into(), module.into()));
         self.forget_oldest();
     }
 

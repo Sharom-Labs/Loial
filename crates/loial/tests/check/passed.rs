@@ -431,14 +431,12 @@ fn an_older_proof_is_not_the_one_that_passed() {
     }
 }
 
-/// Another worker is another process, also if it has the same content. And Lean can be told to do everything in turn.
+/// Another worker is another process, also if it has the same content.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn another_worker_starts_with_nothing() {
     let twins = tools("worker");
     let rest = "theorem goal : 1 + 2 = 3 := by decide";
-    let lakefile = std::fs::read_to_string(twins.folders[0].join("lakefile.toml")).unwrap();
-    twins.edit(&[("lakefile.toml", &format!("{lakefile}leanOptions = {{ Elab.async = false }}\n"))]);
     settle(&twins, "Goal", rest);
     twins.expect("Goal", &[], 0, Agrees);
     let copy = twins.settings.with_file_name("other-worker");
@@ -449,6 +447,30 @@ fn another_worker_starts_with_nothing() {
         let skipped = skipped(&twins, "Goal");
         assert_eq!(skipped.is_empty(), edit < 5, "{skipped:?}");
     }
+}
+
+/// Lean can be told to do everything in turn. Then the body of a theorem can do anything to the file, so another one above counts.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn without_async_other_bodies_count() {
+    let import = "theorem one : 1 ≤ 2 := by decide\n";
+    let goal = "import P.A\n\ntheorem top : True := trivial\n\ntheorem goal : 1 ≤ 2 := by exact one\n";
+    let twins = Twins::new("in-turn", &[("A", import), ("Goal", goal)]);
+    let lakefile = std::fs::read_to_string(twins.folders[0].join("lakefile.toml")).unwrap();
+    twins.edit(&[("lakefile.toml", &format!("{lakefile}leanOptions = {{ Elab.async = false }}\n"))]);
+    twins.build("P");
+    let is_reused = || {
+        let answer = answer(&twins, "Goal", &[]);
+        assert_eq!(answer["result"], "checked", "{answer:#}");
+        has(&names(&answer, "untested_names"), "goal")
+    };
+    assert!(is_reused());
+    twins.edit(&[("A", &import.replace("decide", "omega"))]);
+    assert!(is_reused());
+    twins.expect("Goal", &[], 0, Agrees);
+    twins.edit(&[("Goal", &goal.replace("trivial", "by trivial"))]);
+    assert!(!is_reused());
+    twins.expect("Goal", &[], 0, Agrees);
 }
 
 /// The kernel knows constants such as `Nat.add` by their names. A file without `Init` can define them.

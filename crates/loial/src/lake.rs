@@ -145,6 +145,15 @@ impl Trace {
     }
 }
 
+/// Whether Lake has made a compiled file, by its record. Lake notes the command, or that the file is from its cache.
+pub fn is_by_lake(path: &Path) -> bool {
+    let trace = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    trace.is_some_and(|trace| {
+        let mut log = trace["log"].as_array().into_iter().flatten();
+        trace["synthetic"] == true || log.any(|entry| entry["level"] == "trace")
+    })
+}
+
 fn split_import(name: &str) -> Option<(&str, &'static [usize])> {
     IMPORT_KINDS.iter().find_map(|(kind, parts)| Some((name.strip_suffix(kind)?, *parts)))
 }

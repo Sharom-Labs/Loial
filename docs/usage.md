@@ -87,6 +87,8 @@ what depends on it. These things it doesn't notice:
   through `import all`, `loial build` looks itself, so it can name such a type where `loial check` doesn't.
 - **Copies of files behind links that lead in a circle.** A link to a folder above isn't followed. Lake follows it, and builds the same files
   again under longer and longer names, until the system refuses. If two folders have links to each other, both do that.
+- **A recursion limit that is missed by one step.** If a command needs exactly one step more than `maxRecDepth` allows, Lean rejects it, and
+  Loial accepts it, also with `--fresh`.
 - **Compiled files that something else has changed.** Records and compiled files are believed if they fit together. `loial build` doesn't read
   all compiled files again to compare them with their records.
 
@@ -131,11 +133,16 @@ A replayed text also gives no warnings, so with `warningAsError`, a file can pas
 
 The output counts the replayed proofs, and `--fresh` runs all texts.
 
-`loial check` replays recordings only for a file that was never built. Otherwise it takes proofs from the last version of the file, and is
-stricter. Such a proof is reused only if its text is the same, and if nothing has changed that the text could notice: no option, nothing in
-an import except for proofs, and nothing above in the file except for the statements and proofs of theorems that have no attribute and that nothing names. If the version of
-an import that the last build used is gone, or if anything can't be compared, the text runs. The answer names the proofs that were reused.
-A file that is up to date after `loial build` isn't checked again, so what was replayed there counts here, too.
+`loial check` never replays a recording, and says yes only to what Lean has accepted for this text. It takes proofs only from the last version
+of the file that was accepted as a whole, by a check or by a build without replays. Such a proof is reused only if its text is the same, and
+if nothing has changed that the text could notice: no option, nothing in an import except for proofs, and nothing above in the file except
+for the statements and proofs of theorems that have no attribute and that nothing names. If the version of an import that the last build
+used is gone, or if anything can't be compared, the text runs. The answer names the proofs that were reused.
+
+If the last build has replayed proofs in the file, or if nobody knows whether it has, the check runs every text and says "built with replayed
+proofs, so checked anew". With the server, the next checks reuse what this one has accepted. Without it, the file runs in full until
+`lake build` or `loial build --fresh` has built it. A new file runs in full, too. For the imports of the file, it is enough that the
+kernel has checked their proofs, also if these were replayed. With `--importers`, files that import it are checked like the file itself.
 
 After a replay, private helper constants of a proof, such as `foo._simp_1_1`, can be missing from the compiled file. So code that goes
 through all constants can see fewer of them. `--fresh` makes the same file as Lean.

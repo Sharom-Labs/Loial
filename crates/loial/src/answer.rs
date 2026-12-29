@@ -53,6 +53,7 @@ pub fn to_json(report: &Report, root: &Path) -> Value {
         "changed": report.changed,
         "added": report.added,
         "removed": report.removed,
+        "built_with_replays": report.was_replayed,
         "untested": report.untested,
         "untested_names": report.untested_names,
         "skipped": report.skipped,
@@ -127,6 +128,9 @@ fn render_one(report: &Value, style: Style, text: &mut String) -> std::fmt::Resu
     };
     if report["result"] == ACCEPTED {
         parts.push(format!("no errors, but {} (--strict rejects that)", gaps(&report["unproved"])));
+    }
+    if report["built_with_replays"] == true {
+        parts.push("built with replayed proofs, so checked anew".into());
     }
     match (code_of(report), count("error")) {
         (0, _) => {

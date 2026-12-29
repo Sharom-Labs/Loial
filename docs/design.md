@@ -25,8 +25,8 @@ a recorded proof that `loial build` replays is checked by the kernel for today's
 work today isn't tested. The answer counts these proofs. `--fresh` runs without that. If the goal or something that the text names has
 changed for a tactic, the text runs. What a search looks up by itself, such as the list of `simp` lemmas, can change
 without that, and so can another attribute of a declaration that the text names, apart from `reducible` and the like and
-`elab_as_elim`, or something that the text names only through a macro. `loial check` replays only in files that were never built, and
-reuses proofs of the last version by a stricter rule (see "Recorded proofs").
+`elab_as_elim`, or something that the text names only through a macro. `loial check` replays
+nothing, and reuses proofs of the last version by a stricter rule (see "Recorded proofs").
 `crates/loial/tests/cases` has all ways we know in which Loial once accepted what Lean rejects, or understood it in
 another way. A test compares both on each of them.
 
@@ -405,8 +405,8 @@ has looked at the proof, for example which `variable`s are included. So a block 
 of a `theorem` or `lemma` command, and only the finished proof is taken. A block in a statement, a definition, an instance, or
 a command that a macro makes runs normally.
 
-**The last version of a file is a recording, too.** Its compiled file, or the last check in memory, has all finished
-proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
+**The last version of a file is a recording, too.** Its compiled file, if nothing in it was replayed, or the last check in memory,
+has all finished proofs. `loial check` takes the proof of a theorem from there if the theorem's text and its elaborated statement are the
 same, and if nothing has changed that the text could notice (see below). Names and kinds of variables count here,
 too, which `==` on Lean's terms ignores: after a change from `foo (n : Nat)` to `foo {n : Nat}`, the text `foo 1` is
 wrong, although the old proof still fits. The text of the proof isn't run then. The kernel checks the proof in today's
@@ -434,6 +434,10 @@ rule is about everything that can differ, and not about the kinds of changes tha
   matter if it has no attribute, and if the last part of its name is neither in the text of the proof nor in the rest of the text above.
   The last part, because `bar`, `h.bar`, and `.bar` can all mean `Foo.bar`. Tactics that go through all theorems, such as `exact?`,
   always run.
+- A macro can add something without such a word. Lean usually elaborates the body of a theorem in the background, and then rejects
+  everything in it whose name doesn't begin with the theorem's. So the text below can find it only by that name: if it, or the rest of the
+  text above, names a theorem with another body, Loial waits for this body and looks at what it has added. If there is anything, or an
+  error, the text further down runs. If Lean doesn't elaborate a changed body in the background, as in `mutual`, it always runs.
 - Lean and the kernel can compute with a proof, for example in a definition by recursion on `Acc`. So a proof isn't reused if it uses a
   definition that contains a theorem with another proof, directly or through the proofs of other theorems. A theorem that the proof itself
   names is only used for what it says, and the kernel is asked again after such a change.
@@ -451,7 +455,8 @@ all of them just then.
 **Limits are those of the proof.** What Loial does besides the text has heartbeats of its own, and if it reaches a limit, everything is as if
 it had never run. Lean's `try` lets such errors through, so they would become errors of the file. A tactic that Lean runs again after Loial
 starts with the same count. In `loial check`, a proof that could be reused but isn't stands two steps deeper than in Lean, so it can reach
-`maxRecDepth` a little earlier. That can only reject.
+`maxRecDepth` a little earlier. That can only reject. The other way around, a command that needs exactly one step more than `maxRecDepth`
+allows is rejected by Lean and accepted by Loial, also with `--fresh`. The cause isn't known yet.
 
 To see the statement and the proof's text together, Loial wraps the text in a term of its own. The text runs if the
 earlier proof doesn't fit, and then it has to start as in plain Lean. Lean decides some things by the kind of the term,
@@ -501,22 +506,21 @@ everything in the command, and the text could see it. So while the command runs,
 gets the proof itself, for the elaborator and for the kernel, and the other theorem is gone. A theorem with attributes
 takes the usual way, because their code could look at the proof in between.
 
-A file that has never been built has no last version, and such a file, for example one part of a file that was split, is where
-people begin to edit. For its first check, `loial check` takes recordings of builds: those of the file, and for theorems without
-any those of theorems with the same last part of their names, as `loial build` does. It writes none. They are used only until
-the worker has a version of the file, and again if the file's imports change, because nothing can be kept then. This differs from a
-build:
+**`loial check` uses no recordings.** It did at first, for files without a last version, such as one part of a file that was split. But a
+replay only shows that the statement is still true, and a check is asked whether the text works. Lake deletes the compiled file when it
+rejects a text, and then the check took the recordings of that file and accepted the text that Lean had just rejected. The same goes for a
+compiled file in which `loial build` has replayed proofs: neither it nor its proofs are an answer for the text. So these are all the
+places from which a check takes a proof:
 
-- Only a theorem whose name has recordings gets Loial's marks, and only blocks with a match are replayed. Short forms of
-  single searches aren't used. Lean runs
-  everything else as if Loial weren't there, so it can go on in the middle of a proof after the next edit. A theorem that was replayed
-  runs from its start when it is edited for the first time.
-- If a theorem with a replayed block has an error, the file is checked once more without recordings. So an error message is always
-  one that Lean gives for the text.
-- The driver finds the recordings by the last part of the theorems' names, and keeps in memory which file has which names. The
-  first look at 742 files took 1.1 s and 3.1 s on a busy machine. Later ones only look which files have changed.
-- Every theorem with a replayed block counts as one whose text wasn't run, and the answer names it. A proof that Lean would no
-  longer find can pass here, as in a build. `--fresh` runs all texts.
+- the last checked version of the file in the worker's memory, if it had no errors, and if the header, the options, and the imports are the
+  same,
+- before that, the last version without errors that led to it, under the same conditions,
+- the compiled file, if Lake has made it, or Loial without a replay, and if everything that it was made from is known.
+
+Every proof from there has to pass the rule above. A check that was stopped leaves nothing. Loial's note about a build says how many
+proofs were replayed. If it is missing, or belongs to other inputs, that counts as replayed, unless Lake's record names the command
+that it has run. For imports, compiled files with replayed proofs are enough, because the file sees only what they state, and the kernel has
+checked that. Then the first check of a file after a change below it and a build is as slow as Lean, and those after it are fast.
 
 A replayed block gives no linter warnings from inside, and Lean's editor has nothing to show about its steps. Builds that need
 that, such as releases, run without replay. What the text names and which modules it uses is recorded, as "What a proof needs

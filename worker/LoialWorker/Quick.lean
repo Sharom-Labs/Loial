@@ -51,11 +51,6 @@ public structure QuickRequest where
   public fresh : Bool
   /-- Theorems whose earlier proofs don't fit anymore. -/
   public distrusted : Array String
-  /-- Proofs from builds, for a file that has no earlier version. -/
-  public recordings : Array Recording
-  /-- For these, hashes of what the modules of the project and of packages were made from. -/
-  public origins : Array (String × String)
-  public packageOrigins : Array (String × String)
   /-- For each command. -/
   public limitMilliseconds : Nat
   /-- The key that the result gets, and where its `.olean` file is written. -/
@@ -348,9 +343,7 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let settings := { worker.settings with options, isModule := HeaderSyntax.isModule header }
   if let some reason ← whyOtherRestrictions? options then
     return (worker, json% { "ok": false, "refused": $(reason) })
-  worker.modules.addOrigins (areOwn := true) request.origins
-  worker.modules.addOrigins (areOwn := false) request.packageOrigins
-  let made ← (makeState (wantsSyntax := !request.recordings.isEmpty) settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
+  let made ← (makeState settings worker.modules (worker.shared ++ worker.kept) imports).toBaseIO
   let (state, report) ← match made with
     | .ok (.inr made) => pure made
     | .ok (.inl reason) => return (worker, json% { "ok": false, "refused": $(reason) })
@@ -398,12 +391,11 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let good := ofLast <|> compiledProofs
   reusedProofs.set #[]
   wrappedTheorems.set #[]
-  let offered := if request.readsFiles then #[] else (last.map (·.proofs)).toArray ++ good.toArray
+  -- Only versions that were accepted as a whole.
+  let offered := if request.readsFiles then #[] else
+    ((last.filter (!·.hasErrors)).map (·.proofs)).toArray ++ good.toArray
   let ownModules := request.sources.foldl (init := ({} : NameSet)) fun names (name, _) => names.insert name.toName
   offerProofs (offered.map (·.without request.distrusted)) request.text ownModules
-  let canReplay := last.isNone && good.isNone && !request.fresh && !request.recordings.isEmpty
-  if canReplay then
-    startReplays name request.text report.importedSyntax request.recordings
   discard <| takeFilesRead name
   let commands ← Language.Lean.processCommands input startParser startState (continued.map fun file =>
     (file.input, file.commands))
@@ -411,7 +403,6 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
   let old := continued.elim {} fun file => Std.HashSet.ofArray (allCommands file.commands)
   let outcome ← reportCommands input commands old (continued.elim #[] (·.untested)) (continued.elim #[] (·.skipped))
     session start request.limitMilliseconds
-  let replays ← endSession name
   let filesRead := (continued.elim #[] (·.filesRead)) ++ (← takeFilesRead name)
   let result := json% {
     "leanVersion": $(Lean.versionString),
@@ -421,9 +412,8 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "stateMilliseconds": $(stateMilliseconds),
     "steps": $(report.steps),
     "checkedMilliseconds": $(← since start),
-    "filesRead": $(filesReadToJson filesRead),
-    "replayed": $(replays.blocks.size),
-    "reasons": $(Json.mkObj <| replays.reasons.toList.map fun (reason, count) => (reason, toJson count))
+    "hasEarlier": $(last.isSome || !offered.isEmpty),
+    "filesRead": $(filesReadToJson filesRead)
   }
   let .finished finished := outcome
     -- The last finished check stays the one to continue from.

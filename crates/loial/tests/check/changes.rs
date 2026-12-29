@@ -14,10 +14,8 @@ pub enum Lake {
     Agrees,
     /// Lake accepts `sorry` and new axioms.
     Accepts,
-    /// Lake rejects the text of a proof that the kernel has checked again. Loial says that the text wasn't run.
-    RejectsText,
 }
-use Lake::{Accepts, Agrees, RejectsText};
+use Lake::{Accepts, Agrees};
 
 pub const LIBRARY: &str = "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
 
@@ -109,10 +107,8 @@ impl Twins {
         let expected = match lake {
             Agrees => code == 0,
             Accepts => true,
-            RejectsText => false,
         };
         assert_eq!(accepted, expected, "Lake and {file} {options:?}\n{output}");
-        assert!(lake != RejectsText || output.contains("from earlier versions"), "{output}");
         output
     }
 }

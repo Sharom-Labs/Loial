@@ -161,8 +161,9 @@ statement, and the kernel has checked it. But its text wasn't run, and may no lo
 lemma that it needs is gone. The output says how many proofs were replayed. `--fresh` runs every text and finds such proofs. Use it for
 the last check before a release or a merge. [docs/usage.md](docs/usage.md#recordings) says more.
 
-`loial check` is stricter with proofs of earlier versions: it reuses one only if nothing has changed that its text could notice. But it
-believes what `loial build` has built, and for a file that was never built, it replays recordings, too.
+`loial check` says yes only to what Lean has accepted for this text. It reuses a proof of an earlier version only if nothing has changed that
+its text could notice, and it never uses recordings. If proofs of a file were replayed in the last build, the first check runs the whole
+file. Its imports are different: for them, the proofs that the kernel has checked are enough, also if they were replayed.
 
 ## Lake and Loial in one folder
 

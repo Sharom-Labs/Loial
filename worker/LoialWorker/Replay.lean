@@ -6,6 +6,7 @@ import LoialWorker.Passed
 import LoialWorker.Places
 import LoialWorker.Recording
 import all Lean.DeclarationRange
+import all Lean.Environment
 import Lean.Elab.Declaration
 import Lean.Elab.DeclarationRange
 import Lean.Elab.Term
@@ -286,6 +287,27 @@ private def names (text : String) (words : Std.HashSet String) (last : String) :
 private def hasAttribute (text : String) (fileMap : FileMap) (range : DeclarationRanges) : Bool :=
   (String.Pos.Raw.extract text (fileMap.ofPosition range.range.pos) (fileMap.ofPosition range.selectionRange.pos)).any (· == '@')
 
+/--
+Whether another body of a theorem above can matter for a text for which it did not matter before, although the theorem says the same. It
+can add something else to the file, for example with `let rec` in a macro, and `declRangeExt` doesn't show that.
+
+- Usually, Lean elaborates the body in the background. Then nothing but declarations gets out of it, and Lean rejects those whose names
+  don't begin with the theorem's (`AsyncContext.mayContain`). So the text can find them only if it, or something above it, names the
+  theorem. In that case, this waits for the body, as Lean does when it looks for such a name. A body with an error always matters.
+- Otherwise, as in `mutual` or without `Elab.async`, the body can do anything, such as add declarations with other names or attributes.
+-/
+private def bodyMatters (env : Environment) (theoremName : Name) (isNamed : Bool) : Bool := Id.run do
+  let some found := env.asyncConsts.find? theoremName | return true
+  if found.exts?.isNone then
+    return true
+  unless isNamed do
+    return false
+  -- The theorem itself is among them.
+  let isKnown (added : AsyncConst) :=
+    added.constInfo.name == theoremName || (privateToUserName added.constInfo.name).isInternalDetail
+  return !found.aconsts.get.revList.all isKnown ||
+    (found.constInfo.toConstantInfo.value? (allowOpaque := true)).all (·.hasSorry)
+
 /-- Whether the theorem's text means today what it meant in the earlier version. -/
 private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : String) (now : String) (env : Environment)
     (position : String.Pos.Raw) : BaseIO Bool := do
@@ -294,7 +316,8 @@ private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : Strin
   let some before := earlier.ranges.find? name | return false
   let isTheorem (name : Name) := (env.findAsync? name).any (·.kind matches .thm)
   let wasTheorem (name : Name) := earlier.constants[name]? matches some (.thmInfo _)
-  -- What an earlier command of the current text adds isn't always known yet, but the words are.
+  -- What the body of an earlier theorem adds isn't in `ranges` if Lean elaborates it in the background. The words show most of that, and
+  -- `bodyMatters` below the rest.
   let addingMore := theoremsAddingMore now ranges (← addingNow.get) isTheorem
   let addsMore (name : Name) := earlier.addingMore.contains name || addingMore.contains name
   let (there, thereWithoutNames) := surroundings now ranges isTheorem addsMore position
@@ -319,10 +342,16 @@ private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : Strin
       let some before := earlier.constants[other]? | return false
       unless (env.findAsync? other).any (saysTheSame env · before) do
         return false
-  for (other, _) in ranges do
-    if other != name && isNamed other (isTheorem other) then
-      unless (earlier.ranges.find? other).any (·.selectionRange.pos.lt start) do
+  let fileMap := now.toFileMap
+  for (other, range) in ranges do
+    if other != name then
+      let isNamed := isNamed other (isTheorem other)
+      if isNamed && !(earlier.ranges.find? other).any (·.selectionRange.pos.lt start) then
         return false
+      if isTheorem other then
+        let (first, last) := interval fileMap range
+        if earlier.texts.find? other != some (String.Pos.Raw.extract now first last) && bodyMatters env other isNamed then
+          return false
   return true
 
 /-- `position` is that of the theorem's name in the current text. `canHold` says whether the proof can be in a theorem of its
@@ -413,8 +442,6 @@ private def elabTheorem : Command.CommandElab := fun stx => do
   unless value[2].getArgs.all (·.isNone) && value[3].isNone do
     return ← passOn stx
   if ← isRecording (← getEnv).mainModule then
-    return ← elabMarked stx
-  if ← canReplay (← getEnv).mainModule decl[1][0].getId then
     return ← elabMarked stx
   let some first := decl[1].getPos? | throwUnsupportedSyntax
   let some last := stx.getTailPos? | throwUnsupportedSyntax

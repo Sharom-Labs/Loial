@@ -367,6 +367,14 @@ fn a_text_runs_again_after_changes_above_it() {
             "by trivial",
             "by adds 5",
         ),
+        // What it brings is only known when the body is finished, and that takes a while.
+        ("macro-open", with_macro("theorem foo", "plain", "open foo", "(rfl : aux = 4)"), "plain\n", "adds\n"),
+        ("macro-removed", with_macro("theorem foo", "adds", "", "by have : foo.aux = 5 := rfl; exact rfl"), "adds\n", "plain\n"),
+        ("macro-part", with_macro("theorem A.foo", "plain", "namespace A\nopen foo", "(rfl : aux = 4)"), "plain\n", "adds\n"),
+        ("macro-run", with_macro("theorem foo", "plain", "open foo", "(rfl : aux = 4)"), "plain\n", "runs\n"),
+        ("macro-run-removed", with_macro("theorem foo", "runs", "", "by have : foo.aux = 5 := rfl; exact rfl"), "runs\n", "plain\n"),
+        // Without the background, it can have any name.
+        ("macro-other", with_macro("set_option Elab.async false\ntheorem foo", "plain", "", "(rfl : aux = 4)"), "plain\n", "other\n"),
         (
             "namespace",
             "theorem X.foo : True := trivial\ntheorem t : 1 = 1 := by\n  open X in exact rfl\n".into(),
@@ -448,6 +456,31 @@ fn proofs_are_reused_after_harmless_changes() {
     twins.edit(&[("B", &b.replace("1 = 1", "2 = 2"))]);
     twins.run(&["stop"]);
     assert_eq!(used(&twins), ["s", "t"]);
+    // Another proof of a theorem in the file that the text names, which adds nothing else.
+    let b = "theorem above : 1 ≤ 2 := by decide\ntheorem s : 1 ≤ 2 := by exact above\n";
+    twins.edit(&[("B", b)]);
+    twins.build("P");
+    twins.commit();
+    twins.edit(&[("B", &b.replace("decide", "omega"))]);
+    twins.run(&["stop"]);
+    assert_eq!(used(&twins), ["s"]);
+}
+
+/// A file with a slow `theorem`, whose proof ends with a tactic: `plain`, or one that adds `foo.aux` or something else.
+fn with_macro(theorem: &str, tactic: &str, between: &str, proof: &str) -> String {
+    format!(
+        "import Lean\nopen Lean Elab Tactic Meta\nset_option maxRecDepth 10000\n\
+         def add (name : Name) : TacticM Unit := do\n  \
+         addDecl <| .defnDecl <| ← mkDefinitionValInferringUnsafe name [] (mkConst ``Nat) (mkNatLit 5) .abbrev\n\
+         macro \"plain\" : tactic => `(tactic| trivial)\n\
+         macro \"adds\" : tactic => `(tactic| (let rec $(mkIdent `aux):ident : Nat := 5; trivial))\n\
+         elab \"runs\" : tactic => do\n  add ((← Term.getDeclName?).get! ++ `aux)\n  evalTactic (← `(tactic| trivial))\n\
+         macro \"other\" : tactic => `(tactic| (run_tac add `X.aux; trivial))\n\
+         def aux := 4\nnamespace A.foo\nend A.foo\nnamespace foo\nend foo\nnamespace X\nend X\n\
+         {theorem} : True := by\n  have : ∀ x y : Fin 60, x + y = y + x := by decide\n  {tactic}\n\
+         {between}\nopen X\n\
+         theorem t : 4 = 4 := {proof}\n"
+    )
 }
 
 /// What a proof's text adds to the file is missing if the finished proof takes its place, so then the text always runs.

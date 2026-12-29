@@ -1,112 +1,177 @@
-//! Recordings of a build in files that `loial check` sees for the first time. Lake builds the same texts in another folder.
+//! What a build has replayed says nothing about the text, so `loial check` must not take it for an answer. Lake builds the same texts in
+//! another folder.
 
-use crate::changes::Lake::{Agrees, RejectsText};
+use crate::changes::Lake::Agrees;
 use crate::changes::Twins;
+use crate::common::settings::has_server;
 
 const LIBRARY: &str = "name = \"p\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
 
-const DEFINED: &str = "module\n\n@[expose] public section\n\ndef width : Nat := 80\n\ndef other : Nat := 1\n";
+const ABOVE: &str = "theorem above (n : Nat) : n = n := rfl\n";
 
-const HEAD: &str = "module\n\npublic import P.Defined\n\npublic section\n\n";
-
-const PROOFS: [&str; 4] = [
-    "theorem size : width = 80 := by\n  decide\n\n",
-    "theorem adds (a b : Nat) (h : a < b) : a + 1 ≤ b := by\n  omega\n\n",
-    "theorem both (a : Nat) : a + 0 = a ∧ 2 < 5 :=\n  ⟨by simp, by decide⟩\n\n",
-    "private theorem hidden : other < width := by\n  decide\n\n",
+/// The last text stops working with this change, but its proof stays right.
+const CASES: [(&str, &str, &str, &str); 2] = [
+    (
+        "simp",
+        "def g (n : Nat) := n - n\n@[simp] theorem s : g 0 = 0 := by simp [g]\ntheorem t : g 0 = 0 := by simp\n",
+        "@[simp] theorem",
+        "theorem",
+    ),
+    (
+        "instance",
+        "class C (n : Nat) : Prop where\n  h : n = n\ninstance s : C 3 := ⟨rfl⟩\n\
+         theorem t : C 3 ∧ C 3 := by exact ⟨inferInstance, inferInstance⟩\n",
+        "instance s",
+        "theorem s",
+    ),
 ];
 
-/// A project in which the proofs were built in the file `Old`, which is gone now.
-fn split(name: &str) -> Twins {
-    let twins = Twins::new(
-        name,
-        &[("lakefile.toml", LIBRARY), ("Defined", DEFINED), ("Old", &(HEAD.to_string() + &PROOFS.concat()))],
-    );
-    twins.record();
-    twins.folders.iter().for_each(|folder| std::fs::remove_file(folder.join("P/Old.lean")).unwrap());
-    // Its recordings stay until the next build, and so do its compiled files.
-    twins
+const ANEW: &str = "built with replayed proofs, so checked anew";
+
+/// Builds with Loial, and says how many proofs were replayed.
+fn build(twins: &Twins) -> u64 {
+    let (code, output) = twins.run(&["build", "--json", "-j", "2"]);
+    assert_eq!(code, 0, "{output}");
+    let start = output.find('{').unwrap();
+    let answer: serde_json::Value =
+        serde_json::Deserializer::from_str(&output[start..]).into_iter().next().unwrap().unwrap();
+    answer["replayed"].as_u64().unwrap()
 }
 
 #[test]
 #[ignore = "needs Lean and a built worker"]
-fn a_split_file_replays_what_was_built() {
-    let twins = split("split");
-    let new = format!(
-        "module\n\npublic import P.Defined\nimport Init.Data.List.Basic\n\npublic section\n\n{}{}",
-        PROOFS[1], PROOFS[2]
-    );
-    twins.edit(&[("New", &new), ("Rest", &format!("{HEAD}{}{}", PROOFS[0], PROOFS[3]))]);
-    let output = twins.expect("New", &[], 0, Agrees);
-    assert!(
-        output.contains("2 proofs from earlier versions") && output.contains("(--fresh runs them): adds, both"),
-        "{output}"
-    );
-    // The same answer comes from memory.
-    assert!(twins.expect("New", &[], 0, Agrees).contains("2 proofs from earlier versions"));
-    let output = twins.expect("Rest", &["--full"], 0, Agrees);
-    assert!(output.contains("(--fresh runs them): size, hidden"), "{output}");
-    // Only the changed proof runs, and it isn't among the others anymore.
-    twins.edit(&[("New", &new.replace("omega", "exact h"))]);
-    let output = twins.expect("New", &[], 0, Agrees);
-    assert!(output.contains("1 proof from earlier versions") && output.contains("them): both"), "{output}");
-    twins.edit(&[("New", &new.replace("omega", "exact h.le"))]);
-    let output = twins.expect("New", &[], 1, Agrees);
-    assert!(output.contains("in adds"), "{output}");
-    // Another import, so that nothing of the file can be kept.
-    twins.edit(&[("New", &new.replace("List.Basic", "Array.Basic"))]);
-    let output = twins.expect("New", &[], 0, Agrees);
-    assert!(output.contains("2 proofs from earlier versions"), "{output}");
-    let output = twins.expect("New", &["--fresh"], 0, Agrees);
-    assert!(!output.contains("earlier versions"), "{output}");
-}
-
-#[test]
-#[ignore = "needs Lean and a built worker"]
-fn replays_of_wrong_texts_are_rejected() {
-    let twins = split("wrong");
-    let own = |width: &str| HEAD.replace("public import P.Defined\n\n", "") + width;
-    let two = PROOFS[2].replace("2 < 5", "7 < 5");
-    let cases = [
-        // The name means something else, and this can only be seen in its value.
-        ("Value", own("def width : Nat := 100\n\n") + PROOFS[0]),
-        ("Statement", format!("{HEAD}{}", PROOFS[1].replace("a + 1 ≤ b", "a + 2 ≤ b"))),
-        // One block of the theorem is replayed, and the other one is wrong.
-        ("Half", format!("{HEAD}{two}")),
-        ("Macro", format!("{HEAD}macro_rules | `(tactic| omega) => `(tactic| skip)\n\n{}", PROOFS[1])),
-        ("Hypothesis", format!("{HEAD}{}", PROOFS[1].replace("a < b)", "a < b + 1)"))),
-        ("Twice", format!("{HEAD}{}{}", PROOFS[1], PROOFS[1])),
-        // The others are replayed, and the answer is about the wrong one.
-        ("Another", format!("{HEAD}{}theorem wrong : width = 3 := by\n  decide\n\n{}", PROOFS[1], PROOFS[2])),
-    ];
-    for (name, text) in cases {
-        twins.edit(&[(name, &text)]);
-        let output = twins.expect(name, &[], 1, Agrees);
-        if ["Value", "Half"].contains(&name) {
-            // The recording fits what the worker compares, so that only the error after it shows what is wrong.
-            let log = std::fs::read_to_string(twins.folders[0].join(".lake/build/loial/checks.jsonl")).unwrap();
-            assert!(log.lines().last().unwrap().contains("\"replayed\":1"), "{name}\n{log}");
+fn recordings_are_not_used() {
+    for (name, text, before, after) in CASES {
+        for (is_known, lake_fails) in [(true, true), (false, true), (true, false), (false, false)] {
+            let good = format!("import P.A\n{text}");
+            let folder = format!("recorded-{name}-{is_known}-{lake_fails}");
+            let twins = Twins::new(&folder, &[("lakefile.toml", LIBRARY), ("A", ABOVE), ("B", &good)]);
+            build(&twins);
+            if is_known {
+                twins.expect("B", &[], 0, Agrees);
+            }
+            twins.edit(&[("B", &good.replace(before, after))]);
+            // It deletes the compiled file, so that there are only recordings.
+            assert!(!lake_fails || !twins.lake(&twins.folders[0], "P.B"));
+            let rejected = |options: &[&str]| {
+                let output = twins.expect("B", options, 1, Agrees);
+                assert!(output.contains("error in t"), "{folder} {options:?}: {output}");
+            };
+            (0..2).for_each(|_| rejected(&[]));
+            // With another import, nothing of the file can be kept.
+            twins.edit(&[("A", &ABOVE.replace("rfl", "by simp"))]);
+            (0..2).for_each(|_| rejected(&[]));
+            rejected(&["--fresh"]);
+            twins.edit(&[("A", &ABOVE.replace("rfl", "by exact rfl"))]);
+            rejected(&[]);
+            twins.edit(&[("B", &good)]);
+            twins.expect("B", &[], 0, Agrees);
         }
-        assert_eq!(output.contains("in wrong"), name == "Another", "{output}");
-        twins.expect(name, &[], 1, Agrees);
-        twins.expect(name, &["--fresh"], 1, Agrees);
     }
 }
 
-/// The proof is right, and the kernel has checked it, but its text wouldn't find it anymore. The answer says that it wasn't run.
 #[test]
 #[ignore = "needs Lean and a built worker"]
-fn a_replayed_text_that_would_fail_is_named() {
-    let twins = split("text");
-    // The value of a definition that only the goal names isn't a part of the fingerprint. The statement stays true.
+fn a_build_with_replays_is_no_answer() {
+    for (name, text, before, after) in CASES {
+        for (is_known, import) in [(true, "import P.A\n"), (false, "import P.A\n"), (true, ""), (false, "")] {
+            let good = format!("{import}{text}");
+            let twins = Twins::new(
+                &format!("replayed-{name}-{is_known}-{}", import.len()),
+                &[("lakefile.toml", LIBRARY), ("A", ABOVE), ("B", &good)],
+            );
+            build(&twins);
+            if is_known {
+                twins.expect("B", &[], 0, Agrees);
+            }
+            let wrong = good.replace(before, after);
+            twins.edit(&[("B", &wrong)]);
+            assert!(build(&twins) > 0, "{name} is no case");
+            let output = twins.expect("B", &[], 1, Agrees);
+            // The good version is still in memory, if there is one, and its proofs count.
+            assert_eq!(output.contains(ANEW), !(is_known && has_server()), "{output}");
+            twins.expect("B", &[], 1, Agrees);
+            twins.edit(&[("B", &format!("{wrong}-- more\n"))]);
+            twins.expect("B", &[], 1, Agrees);
+        }
+    }
+}
+
+/// The checked file is right itself, but what imports it was only replayed.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn importers_with_replays_are_checked() {
+    let a = "def g (n : Nat) := n - n\n@[simp] theorem s : g 0 = 0 := by simp [g]\n";
+    let b = "import P.A\ntheorem t : g 0 = 0 := by simp\n";
+    let twins = Twins::new("importers", &[("lakefile.toml", LIBRARY), ("A", a), ("B", b)]);
+    build(&twins);
+    twins.edit(&[("A", &a.replace("@[simp] ", ""))]);
+    assert!(build(&twins) > 0);
+    twins.expect("A", &[], 0, Agrees);
+    let (code, output) = twins.check(&["--importers", "P/A.lean"]);
+    assert!(code == 1 && output.contains("P.B"), "{output}");
+    assert!(!twins.lake(&twins.folders[1], "P.B"));
+}
+
+/// After one full check, proofs are reused as always. The same goes for what Lake has built, and not for what nobody knows anything of.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn proofs_are_reused_after_one_full_check() {
+    let twins = Twins::new("full", &[("lakefile.toml", LIBRARY), ("A", ABOVE), ("B", CASES[0].1)]);
+    let edit = |number: usize| {
+        twins.edit(&[("B", &CASES[0].1.replace("n - n", &format!("n - n + {number} - {number}")))]);
+    };
+    let is_reused = || {
+        let output = twins.expect("B", &[], 0, Agrees);
+        let is_anew = output.contains(ANEW);
+        assert!(!(is_anew && output.contains("from earlier versions")), "{output}");
+        !is_anew
+    };
+    let stop = || twins.run(&["stop"]);
+    build(&twins);
+    // Nothing was replayed.
+    assert!(is_reused());
+    stop();
+    let text = format!("theorem first : 1 = 1 := rfl\n{}", CASES[0].1);
+    twins.edit(&[("B", &text)]);
+    assert!(build(&twins) > 0);
+    assert!(!is_reused());
+    if has_server() {
+        twins.edit(&[("B", &text.replace("n - n", "n - n + 0"))]);
+        let output = twins.expect("B", &[], 0, Agrees);
+        assert!(!output.contains(ANEW), "{output}");
+    }
+    // Lake builds it again, and then every text has run.
+    twins.edit(&[("B", &format!("{text}-- more\n"))]);
+    assert!(twins.lake(&twins.folders[0], "P"));
+    stop();
+    assert!(is_reused());
+    // Without the notes, nobody knows how it was built.
+    edit(1);
+    let (code, output) = twins.run(&["build", "--fresh", "-j", "2"]);
+    assert_eq!(code, 0, "{output}");
+    stop();
+    assert!(is_reused());
+    for name in ["files.json", "files.new.jsonl"] {
+        let _ = std::fs::remove_file(twins.folders[0].join(".lake/build/loial").join(name));
+    }
+    stop();
+    assert!(!is_reused());
+}
+
+/// A proof that has moved to a new file runs there.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_new_file_runs_all_its_texts() {
     let old =
         "theorem either : width = 90 ∨ 1 = 1 := by\n  fail_if_success exact Or.inl (by decide)\n  exact Or.inr rfl\n";
-    twins.edit(&[("Old", &format!("{HEAD}{old}"))]);
-    twins.record();
+    let defined = |width: usize| format!("def width : Nat := {width}\n");
+    let twins = Twins::new("new", &[("lakefile.toml", LIBRARY), ("Old", &(defined(80) + old))]);
+    build(&twins);
     twins.folders.iter().for_each(|folder| std::fs::remove_file(folder.join("P/Old.lean")).unwrap());
-    let new = format!("module\n\n@[expose] public section\n\ndef width : Nat := 90\n\n{old}");
-    twins.edit(&[("New", &new)]);
-    let output = twins.expect("New", &[], 0, RejectsText);
-    assert!(output.contains("(--fresh runs them): either"), "{output}");
-    twins.expect("New", &["--fresh"], 1, Agrees);
+    twins.edit(&[("New", &(defined(90) + old))]);
+    twins.expect("New", &[], 1, Agrees);
+    twins.edit(&[("New", &(defined(80) + old))]);
+    let output = twins.expect("New", &[], 0, Agrees);
+    assert!(!output.contains("earlier versions"), "{output}");
 }

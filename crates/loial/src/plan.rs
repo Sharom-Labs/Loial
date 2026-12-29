@@ -5,6 +5,7 @@
 
 use crate::cores::Cores;
 use crate::interface::{Inputs, Interface, PARTS, Record, locate};
+use crate::lake::is_by_lake;
 use crate::module_graph::relative_module_path;
 use crate::notes::Faulty;
 use crate::project::{Cache, KERNEL_SKIP, Source, similar_names, stamp};
@@ -346,6 +347,21 @@ impl Plan {
                 Some(folder) => cache.faulty(folder, &self.arguments).has(name, record.inputs),
             };
         (!is_faulty).then_some(record)
+    }
+
+    /// Whether proofs in a compiled file of the project can have been replayed. If neither a note nor Lake's record says anything
+    /// about it, that is possible. The arguments are those of `record`.
+    pub fn can_have_replays(&self, module: usize, folder: Option<&Path>, cache: &Cache) -> bool {
+        let name = &self.modules[module].name;
+        let Some(path) = self.compiled_in(module, folder).map(|path| path.join(relative_module_path(name, "trace")))
+        else {
+            return true;
+        };
+        let has_no_replays = cache.record(&path).is_some_and(|record| match folder {
+            None => self.faulty.has_no_replays(name, record.inputs),
+            Some(folder) => cache.faulty(folder, &self.arguments).has_no_replays(name, record.inputs),
+        });
+        !has_no_replays && !is_by_lake(&path)
     }
 
     fn compiled_in(&self, module: usize, folder: Option<&Path>) -> Option<PathBuf> {
