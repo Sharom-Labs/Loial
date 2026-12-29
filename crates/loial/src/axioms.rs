@@ -138,7 +138,8 @@ impl KnownFindings {
     }
 
     fn package_key(file: &CompiledFile) -> String {
-        format!("package-{:016x}", file.parts.first().copied().unwrap_or_default())
+        // Up to 4.37, Lean's list is in the first part. Later, a proof that only another part has can change what is found.
+        format!("package-{:016x}", hash_of_text(&json!(file.parts).to_string()))
     }
 
     /// `None` if nobody has looked. This and all below it hold for the packages of the last `set_packages`.

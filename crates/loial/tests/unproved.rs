@@ -263,11 +263,18 @@ fn packages_count_where_they_are_used() {
     std::fs::copy(worktree.folder.join("lean-toolchain"), dep.join("lean-toolchain")).unwrap();
     let lakefile = "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\nallowImportAll = true\n";
     std::fs::write(dep.join("lakefile.toml"), lakefile).unwrap();
-    let base = |cheat: &str| {
+    let base_with = |cheat: &str, right: &str| {
         let text =
             format!("module\npublic section\nset_option warn.sorry false\n{cheat}\ntheorem gap : 3 = 4 := sorry\n");
-        std::fs::write(dep.join("Dep/Base.lean"), format!("{text}theorem right : 1 = 1 := rfl\n")).unwrap();
+        std::fs::write(dep.join("Dep/Base.lean"), format!("{text}theorem right : 1 = 1 := {right}\n")).unwrap();
+        // Without an axiom and without `sorry` in the file, at first.
+        let hidden = if right == "rfl" { "omega" } else { "sorry" };
+        let text = format!(
+            "module\nset_option warn.sorry false\npublic theorem quiet (n : Nat) (_ : n < 3) : n < 4 := by {hidden}\n"
+        );
+        std::fs::write(dep.join("Dep/Quiet.lean"), text).unwrap();
     };
+    let base = |cheat: &str| base_with(cheat, "rfl");
     base("axiom cheat : 1 = 2");
     // What only passes it on.
     let more = "module\npublic import Dep.Base\npublic section\ntheorem further : 1 = 2 := cheat\n";
@@ -315,6 +322,7 @@ fn packages_count_where_they_are_used() {
         ("AllInner", "module\nimport all Dep.Inner\nprivate theorem uses : 1 = 2 := hidden\n", "uses"),
         ("AllOpens", "module\nimport all Dep.Opens\nprivate theorem uses : 1 = 2 := opened\n", "uses"),
         ("Proved", "import Dep.More\ntheorem fine : 1 = 1 := right\n", ""),
+        ("Quiet", "module\nimport Dep.Quiet\ntheorem uses_quiet : 2 < 4 := quiet 2 (by decide)\n", ""),
         ("Above", "import Small.Proved\nimport Small.Plain\ntheorem proved : 2 = 2 := rfl\n", ""),
     ];
     let mut cases = Vec::new();
@@ -391,4 +399,20 @@ fn packages_count_where_they_are_used() {
     base("theorem cheat : 1 = 2 := by first | decide | sorry");
     publish();
     build("another proof in the package");
+    // What others see of `Dep.Quiet` stays the same, too: only the last part of its compiled file changes.
+    base_with("theorem cheat : 1 = 2 := by first | decide | sorry", "by exact sorry");
+    publish();
+    for case in &mut cases {
+        match &*case.0 {
+            "Quiet" => case.2 = "uses_quiet",
+            "Proved" => case.2 = "fine",
+            _ => {}
+        }
+    }
+    assert!(worktree.command("lake").args(["build", "Dep"]).output().unwrap().status.success());
+    expect(&cases, &built(&worktree, &[]), "a hidden proof in the package");
+    for name in ["Quiet", "Proved"] {
+        let (code, answer) = run(&worktree, &["check", "--strict", &format!("Small/{name}.lean")]);
+        assert_eq!(code, 1, "{name}: {answer}");
+    }
 }
