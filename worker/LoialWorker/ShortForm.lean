@@ -4,7 +4,6 @@ public import LoialWorker.Recording
 import all LoialWorker.Recording
 import all LoialWorker.Places
 import all Lean.Elab.Tactic.Simp
-import all Lean.Elab.Tactic.Grind.Main
 import Lean.Elab.Tactic.Simpa
 import Lean.Meta.Tactic.TryThis
 import Lean.KeyedDeclsAttribute
@@ -64,47 +63,41 @@ private def runSimp (stx : Syntax) (isAll : Bool) : TacticM Syntax := do
     return stats.diag
   short.get
 
-/-- What a tactic suggests while it runs. Its messages are removed. -/
+/-- What a tactic suggests while it runs. -/
 private def suggestionOf (act : TacticM Unit) : TacticM (Option String) := do
-  let messages ← Core.getMessageLog
-  let trees ← getResetInfoTrees
+  let _ ← getResetInfoTrees
   act
-  let found := (← getInfoTrees).foldl (init := none) fun found tree =>
+  return (← getInfoTrees).foldl (init := none) fun found tree =>
     tree.foldInfo (init := found) fun _ info found => match info with
       | .ofCustomInfo { value, .. } => match value.get? Meta.Tactic.TryThis.TryThisInfo with
         | some suggestion => some suggestion.edit.newText
         | none => found
       | _ => found
-  Core.setMessageLog messages
-  modifyInfoState fun state => { state with trees := trees ++ state.trees }
-  return found
 
 private def textOf (stx : Syntax) : TacticM String :=
   return (← PrettyPrinter.ppTactic ⟨stx⟩).pretty
 
-/-- Runs the tactic, and returns one that does the same without a search, if there is one. -/
-private def runAndShorten (stx : Syntax) : TacticM (Option String) := do
+/--
+Runs the tactic, and returns how to find one that does the same without a search, if there is one. That starts from the state
+before the tactic, and its messages and proofs are thrown away. What counts is always what the tactic itself did.
+
+`grind` has none: of 30 costly ones, no `grind only` was faster, and looking for it takes as long as the proof. (`grind?` also ends with
+`sorry` where `grind` fails, so it can't stand in for it.)
+-/
+private def runAndShorten (stx : Syntax) : TacticM (TacticM (Option String)) := do
   let kind := stx.getKind
   if kind == ``Parser.Tactic.simp && stx[3].isNone then
-    return some (← textOf (← runSimp stx false))
+    let text ← textOf (← runSimp stx false)
+    return pure (some text)
   else if kind == ``Parser.Tactic.simpAll && stx[3].isNone then
-    return some (← textOf (← runSimp stx true))
+    let text ← textOf (← runSimp stx true)
+    return pure (some text)
   else if kind == ``Parser.Tactic.simpa || kind == ``Parser.Tactic.simpaUsingBang then
-    suggestionOf <| withOptions (tactic.simp.trace.set · true) (runAsLeanDoes stx)
-  else if kind == ``Parser.Tactic.grind && stx[4].isNone && stx[2].isNone then
-    let start ← Tactic.saveState
-    let traced := mkNode ``Parser.Tactic.grindTrace #[mkAtomFrom stx[0] "grind?", stx[1], stx[2], stx[3]]
-    try
-      let tactics ← evalGrindTraceCore traced
-      let some (first : TSyntax `tactic) := tactics[0]? | return none
-      return some (← textOf first)
-    catch _ =>
-      start.restore
-      runAsLeanDoes stx
-      return none
+    runAsLeanDoes stx
+    return suggestionOf <| withOptions (tactic.simp.trace.set · true) (runAsLeanDoes stx)
   else
     runAsLeanDoes stx
-    return none
+    return pure none
 
 /-- The goals that a tactic has made, without those that were there before. -/
 private def newGoals (others : List MVarId) : TacticM (List MVarId) :=
@@ -134,7 +127,7 @@ private def withEffects (before : Environment) (goal : MVarId) (uses : Array Ext
   let effects : Effects := { uses := (uses ++ helpers).map ({ · with }), messages := #[], derived := #[], named := #[], names }
   return (toJson effects).compress ++ "\n" ++ text
 
-private def runReplacement (stx : Syntax) (others : List MVarId) (text remaining : String) :
+private def runReplacement (stx : Syntax) (goal : MVarId) (others : List MVarId) (text remaining : String) :
     TacticM (Except String Unit) := do
   let (effects?, text) : Option Effects × String := match text.splitOn "\n" with
     | first :: rest => match Json.parse first >>= fromJson? with
@@ -145,6 +138,7 @@ private def runReplacement (stx : Syntax) (others : List MVarId) (text remaining
   let .ok parsed := Parser.runParserCategory (← getEnv) `tactic text
     | return .error "not replayed: the short form can't be read"
   let start ← Tactic.saveState
+  let before ← getEnv
   let messages := (← Core.getMessageLog).toArray.size
   try
     withOptions (linter.unusedSimpArgs.set · false) <| Term.withoutErrToSorry <| withoutRecover <|
@@ -158,6 +152,11 @@ private def runReplacement (stx : Syntax) (others : List MVarId) (text remaining
   if (← fingerprintGoals (← newGoals others)) != some remaining then
     start.restore
     return .error "not replayed: the short form leaves other goals"
+  -- An earlier version of Loial recorded what `grind?` found for goals that `grind` can't prove. The `sorry` is in a helper theorem.
+  let proof? ← withoutNewConstants before (← instantiateMVars (.mvar goal))
+  if proof?.all (·.hasSorry) then
+    start.restore
+    return .error "not replayed: the short form leaves `sorry`"
   if let some { uses, names, .. } := effects? then
     addUses uses
     noteNames stx (names.getD #[])
@@ -193,7 +192,7 @@ private def runSearch : Tactic := fun stx => do
   let (sameTheorem, elsewhere) := candidates.partition (·.2.declaration == declaration)
   for (number, recording) in sameTheorem ++ elsewhere do
     let result ← match recording.kind with
-      | .replacement => runReplacement stx others recording.text recording.remaining
+      | .replacement => runReplacement stx goal others recording.text recording.remaining
       | .proof => goal.withContext (replay stx goal locals recording)
     match result with
     | .ok () =>
@@ -211,7 +210,7 @@ private def runSearch : Tactic := fun stx => do
   let countMessages : TacticM Nat := return (← Core.getMessageLog).toArray.size + (← getTraceState).traces.size
   let messages ← countMessages
   let notes := (← getInfoTrees).size
-  let (short?, uses) ← try collectUses (runAndShorten stx) catch problem =>
+  let (shorten, uses) ← try collectUses (runAndShorten stx) catch problem =>
     let microseconds ← microsecondsSince start
     changeCosts stx fun c =>
       { c with failed := c.failed + 1, failedMicroseconds := c.failedMicroseconds + microseconds }
@@ -229,13 +228,21 @@ private def runSearch : Tactic := fun stx => do
     | countReason "not recorded: the remaining goals aren't known completely"; return
   let recording := { declaration, goal := goalText, tactic := tacticText, remaining, microseconds, text := ""
                      kind := .replacement : Recording }
+  let heartbeats ← IO.getNumHeartbeats
+  let after ← Tactic.saveState
+  let trees ← getInfoTrees
+  initial.restore
+  let short? ← try shorten catch _ => pure none
+  after.restore
+  modifyInfoState ({ · with trees })
+  IO.setNumHeartbeats heartbeats
   if let some text := short? then
     let text ← goal.withContext (withEffects before goal uses names text)
     let after ← Tactic.saveState
     let trees ← getInfoTrees
     initial.restore
     let start ← IO.monoNanosNow
-    let result ← runReplacement stx others text remaining
+    let result ← runReplacement stx goal others text remaining
     let needed ← microsecondsSince start
     after.restore
     modifyInfoState ({ · with trees })

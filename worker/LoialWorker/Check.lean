@@ -221,6 +221,29 @@ private def showMessages (messages : Array Message) (fileMap : FileMap) (session
     texts := texts.push (← message.toJson)
   return (texts, hasErrors)
 
+/--
+The last check of a file without errors, which knows nothing of recordings: why its `sorry` looks like the rest of an error
+that got lost, if so. For each error, Lean puts in a `sorry` that is marked as its own (`synthetic`), and one that somebody
+has written is in the text. A macro that hides one looks the same, and then `lean` has to decide, too.
+-/
+private def lostError? (env : Environment) (axioms : Array (Name × Array Name)) (commands : Array (Option Syntax × MessageLog))
+    (source : String) : Option String := Id.run do
+  let names (text : String) := ["sorry", "admit"].any fun word => (text.splitOn word).length > 1
+  for (stx?, messages) in commands do
+    if messages.toArray.any (·.data.hasTag (· == `hasSorry)) then
+      let text := match stx?.bind (·.getRange?) with
+        | some range => String.Pos.Raw.extract source range.start range.stop
+        | none => source
+      if !names text then
+        return some "Lean warns about `sorry` in a command that doesn't have it"
+  if !axioms.any (·.2.contains ``sorryAx) then
+    return none
+  for (name, info) in (env.setExporting false).checked.get.constants.map₂.toList do
+    let terms := #[info.type] ++ (info.value? (allowOpaque := true)).toArray
+    if terms.any (·.hasSyntheticSorry) || terms.any (·.hasSorry) && !names source then
+      return some s!"{privateToUserName name} has a `sorry` that isn't in the text"
+  return none
+
 /-- Files that are being checked, and whether another one ran at the same time at any point. -/
 private initialize activeFiles : IO.Ref (NameMap Bool) ← IO.mkRef {}
 
@@ -386,8 +409,13 @@ where
     if !keeps then
       releaseCaches final.env
     return answer
-  let axioms := (additionalAxioms final.env).map fun (name, axioms) => (name.toString, axioms.map toString)
+  let found := additionalAxioms final.env
+  let axioms := found.map fun (name, axioms) => (name.toString, axioms.map toString)
   let answer := answer.mergeObj (json% { "axioms": $(axioms) })
+  if let some reason := lostError? final.env found (collectCommandLints snapshots none #[]) inputCtx.inputString then
+    if !keeps then
+      releaseCaches final.env
+    return answer.mergeObj (json% { "ok": false, "refused": $(reason), "needsLean": true })
   let mut env := final.env
   for task in lateLintEntries snapshot final do
     env := Linter.codeQualityLogExt.modifyState env (· ++ task.get)

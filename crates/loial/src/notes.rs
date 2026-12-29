@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 /// Lake's key doesn't depend on Loial, so without this, files with the mistake would count as finished forever.
 /// - 0: some files had wrong lists of namespaces.
 /// - 1: if a file was changed during a build and then changed back, the record was about a text that Lean hadn't seen.
-pub const FORMAT: u64 = 2;
+/// - 2: an error of `grind` in a build could get lost, and only its `sorry` was left.
+pub const FORMAT: u64 = 3;
 
 /// What Loial knows about a file from its last build, besides Lake's record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

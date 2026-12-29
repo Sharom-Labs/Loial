@@ -27,6 +27,9 @@ These are the changes since the last published commit, ce88282:
 - **`loial build` could miss a `sorry`.** In a file with `module` in which `warn.sorry` is off, a declaration with `sorry` wasn't
   reported, neither for the file nor for those that import it, so the build said "finished" with exit code 0, also with `--strict`.
   `loial check` reported it. If the warning was on, `loial build` reported the file without the name of the declaration.
+- **`loial build` could lose the error of a `grind` that fails.** The build named the declaration as one with `sorry`, although there is
+  none in the text. Now the tactic itself always runs. As a second check that depends on no tactic, Lean gets every file that has
+  `sorry` in a proof but not in its text. Warnings of `simpa` were lost in the same way.
 - **`loial build` didn't see what comes from a package.** If a theorem of the project used something of a downloaded package that rests
   on an axiom or on `sorry`, `loial build` said "finished", also with `--strict`. `loial check` reported it for the file itself, but not
   for files that import it. Now both say what `#print axioms` says.

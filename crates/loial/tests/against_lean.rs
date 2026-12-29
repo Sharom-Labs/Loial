@@ -127,11 +127,17 @@ impl Case {
     fn configuration(&self) -> Configuration {
         let library = self.lean.parent().unwrap().with_file_name("src").join("lean");
         let modules = self.list("check");
+        let mut source_roots = vec![PathBuf::from("."), library.clone(), library.join("lake")];
+        let mut lean_path = vec![self.folder.join("build")];
+        for package in self.optional_list("packages").iter().map(Path::new) {
+            source_roots.push(package.into());
+            lean_path.push(package.join(".lake/build/lib/lean"));
+        }
         let settings = json!({
             "directory": self.folder, "lean": self.lean,
             "worker": worker_path(),
-            "source_roots": [".", library], "setup_root": ".", "lean_path": self.folder.join("build"),
-            "arguments": [], "libraries": [], "jobs": self.about["jobs"], "time_limit_seconds": 120,
+            "source_roots": source_roots, "setup_root": ".", "lean_path": std::env::join_paths(lean_path).unwrap().to_str(),
+            "arguments": [], "libraries": [], "jobs": self.about["jobs"], "time_limit_seconds": 600,
             "modules": modules, "output": "output",
         });
         let path = self.folder.join("experiment.json");
@@ -145,7 +151,25 @@ impl Case {
         let (lean, loial, different) = self.run(round);
         assert_eq!(loial, lean, "{} {round}", self.name);
         assert_eq!(different, Vec::<String>::new(), "{} {round}", self.name);
+        for module in self.list("check") {
+            let [lean, loial] = ["lean", "loial"].map(|run| self.errors(&format!("{run}{round}"), &module));
+            assert_eq!(loial, lean, "{} {round}, messages of {module}", self.name);
+        }
         loial
+    }
+
+    /// What was wrong with a module, and what has `sorry`, with the places.
+    fn errors(&self, run: &str, module: &str) -> Vec<String> {
+        let path = self.folder.join("output").join(run).join(format!("{module}.messages"));
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return vec!["not checked, as an import has failed".into()];
+        };
+        let messages = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let messages = messages.filter(|message| message["severity"] == "error" || message["kind"] == "hasSorry");
+        let mut errors: Vec<String> =
+            messages.map(|message| format!("{} {} {}", message["pos"], message["severity"], message["data"])).collect();
+        errors.sort_unstable();
+        errors
     }
 
     /// Changes names in a recording, as somebody could do by hand.
@@ -229,6 +253,124 @@ fn loial_agrees_with_lean() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// A tactic at every place where an error could get lost. `goal` holds, or it doesn't.
+fn with_tactic(import: &str, tactic: &str, variables: &str, right: &str, goal: &str) -> String {
+    let head = format!("{variables} : {goal} :=");
+    format!(
+        "{import}\ntheorem good {variables} : {right} := by {tactic}\n\
+         theorem inHave {head} by\n  have h : {goal} := by {tactic}\n  exact h\n\
+         theorem inBullet {variables} : ({goal}) ∧ True := by\n  constructor\n  · {tactic}\n  · trivial\n\
+         theorem inBoth {variables} : ({goal}) ∧ ({goal}) := by\n  constructor <;> {tactic}\n\
+         theorem inAll {variables} : ({goal}) ∧ ({goal}) := by\n  constructor\n  all_goals {tactic}\n\
+         theorem inFirst {head} by\n  first | ({tactic}) | ({tactic})\n\
+         theorem inCalc {variables} : True ↔ ({goal}) := calc\n  True ↔ True := Iff.rfl\n  _ ↔ ({goal}) := by {tactic}\n\
+         theorem inTerm {head} id (by {tactic})\n\
+         theorem inWhere {head} helper\nwhere\n  helper : {goal} := by {tactic}\n\
+         def inDef {variables} : {{n : Nat // {goal}}} := ⟨0, by {tactic}⟩\n\
+         example {head} by {tactic}\n\
+         theorem alone {head} by {tactic}\n\
+         theorem last {variables} : {right} := by {tactic}\n"
+    )
+}
+
+/// Tactics with the variables, a goal that they prove, and one that they can't.
+type Attempts<'a> = &'a [(&'a str, &'a str, &'a str, &'a str)];
+
+/// Loial has to give every error that Lean gives: at once, after the same proofs were right and recorded, and a second time.
+fn no_error_gets_lost(name: &str, import: &str, attempts: Attempts, packages: &[PathBuf]) {
+    let modules: Vec<String> = (0..attempts.len()).map(|number| format!("T{number}")).collect();
+    let about = json!({"compile": [], "check": modules, "jobs": 1, "packages": packages});
+    let mut failed = Vec::new();
+    for starts_right in [false, true] {
+        let case = Case::with(&format!("{name}{starts_right}"), about.clone());
+        let rounds: &[bool] = if starts_right { &[true, false, false] } else { &[false, false] };
+        for (round, is_right) in rounds.iter().enumerate() {
+            for (module, (tactic, variables, right, wrong)) in modules.iter().zip(attempts) {
+                let goal = if *is_right { right } else { wrong };
+                case.write(module, &with_tactic(import, tactic, variables, right, goal));
+            }
+            let (lean, loial, _) = case.run(round);
+            for (module, (tactic, ..)) in modules.iter().zip(attempts) {
+                let [of_lean, of_loial] = ["lean", "loial"].map(|run| case.errors(&format!("{run}{round}"), module));
+                assert_eq!(lean[module], of_lean.iter().all(|error| error.contains(" \"warning\" ")), "{tactic}");
+                if lean[module] != loial[module] || of_lean != of_loial {
+                    let missing: Vec<&String> = of_lean.iter().filter(|error| !of_loial.contains(error)).collect();
+                    let added: Vec<&String> = of_loial.iter().filter(|error| !of_lean.contains(error)).collect();
+                    failed.push(format!(
+                        "{tactic}, {starts_right} {round}: {} {}\n  {missing:?}\n  {added:?}",
+                        lean[module], loial[module]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn no_error_of_a_tactic_gets_lost() {
+    let numbers = "(a b : Nat)";
+    let (right, wrong) = ("a + b = b + a", "a * b = b + a");
+    let assumed = "(p q : Prop) (h : p)";
+    let attempts = [
+        ("grind", numbers, right, wrong),
+        ("grind only", numbers, right, wrong),
+        ("grind?", numbers, right, wrong),
+        ("grind [missing]", numbers, right, wrong),
+        ("lia", numbers, right, wrong),
+        ("omega", numbers, right, wrong),
+        ("bv_decide", "(a b : BitVec 8)", "(a &&& b) + (a ||| b) = a + b", "a + b = a"),
+        ("decide", "", "2 + 2 = 4", "2 + 2 = 5"),
+        ("simp", numbers, "a + 0 = a", "a + 0 = b"),
+        ("simp [missing]", numbers, "a + 0 = a", "a + 0 = b"),
+        ("simp only [Nat.add_zero]", numbers, "a + 0 = a", "a + 0 = b"),
+        ("simp_all", assumed, "p ∧ True", "q ∧ True"),
+        ("simpa", assumed, "p ∧ True", "q ∧ True"),
+        ("simpa using h", assumed, "p ∧ True", "q ∧ True"),
+        ("simpa using missing", assumed, "p ∧ True", "q ∧ True"),
+        ("exact missing", assumed, "p", "q"),
+        ("exact?", assumed, "p", "q"),
+        ("rfl", numbers, "a = a", "a = b"),
+        ("rw [Nat.add_comm]", numbers, right, wrong),
+        ("push_cast; omega", numbers, right, wrong),
+        ("split <;> omega", numbers, "(if a = b then 1 else 2) > 0", "(if a = b then 1 else 2) > 1"),
+    ];
+    no_error_gets_lost("errors", "import Std.Tactic.BVDecide\n", &attempts, &[]);
+}
+
+#[test]
+#[ignore = "needs a built worker and Mathlib"]
+fn no_error_of_a_tactic_of_mathlib_gets_lost() {
+    let Some(project) = std::env::var_os("LOIAL_TEST_MATHLIB").map(PathBuf::from) else {
+        eprintln!("skipped: LOIAL_TEST_MATHLIB isn't set");
+        return;
+    };
+    let packages: Vec<PathBuf> =
+        std::fs::read_dir(project.join(".lake/packages")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    let numbers = "(x y : ℝ) (h : x < y) (g : 0 < x)";
+    let attempts = [
+        ("grind", numbers, "x ≤ y", "x * y = y + x"),
+        ("aesop", "(p q : Prop) (h : p)", "p ∨ q", "q"),
+        ("norm_num", "", "Nat.Prime 7", "Nat.Prime 8"),
+        ("norm_num [missing]", "", "Nat.Prime 7", "Nat.Prime 8"),
+        ("linarith", numbers, "x / 2 < y", "y < x"),
+        ("nlinarith [missing]", numbers, "x * x < y * y", "y * y < x * x"),
+        ("nlinarith [h, g, mul_pos g g]", numbers, "x * x < y * y", "y * y < x * x"),
+        ("positivity", numbers, "0 < x ^ 2 + 1", "0 < x - 1"),
+        ("ring", numbers, "(x + y) ^ 2 = x ^ 2 + 2 * x * y + y ^ 2", "(x + y) ^ 2 = x ^ 2 + y ^ 2"),
+        ("ring_nf", numbers, "x + y = y + x", "x + y = y"),
+        ("field_simp", numbers, "x / x = 1", "x / x = 2"),
+        ("fun_prop", numbers, "Continuous fun z : ℝ => z ^ 2", "Continuous fun z : ℝ => z⁻¹"),
+        ("gcongr", numbers, "x + 1 < y + 1", "y + 1 < x + 1"),
+        ("linear_combination h", numbers, "x < y", "y < x"),
+        ("tauto", "(p q : Prop) (h : p)", "p ∨ q", "q"),
+        ("simp", numbers, "x + 0 = x", "x + 0 = y"),
+        ("omega", "(a b : ℕ)", "a + b = b + a", "a * b = b + a"),
+    ];
+    no_error_gets_lost("mathlib", "import Mathlib\n", &attempts, &packages);
 }
 
 /// Each file imports something else, so the worker makes a state for each. It must not keep them all.

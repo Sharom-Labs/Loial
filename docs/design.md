@@ -361,7 +361,7 @@ larger part.
 
 | | A replacement tactic | The finished proof |
 |---|---|---|
-| Source | `simp?`, `grind?`, `linarith?`, `aesop?` | every tactic, also `ring`, `norm_num`, `nlinarith`, `field_simp`, `omega` |
+| Source | `simp?` | every tactic, also `ring`, `norm_num`, `nlinarith`, `field_simp`, `omega` |
 | Works if goals remain | yes | no |
 | Replay | runs a smaller search | no search, only the kernel's check |
 | After other lemmas or definitions changed | often still works | fails if a used statement changed |
@@ -380,8 +380,13 @@ that leaves goals, a replacement is recorded. On our 54 files, four cores, one r
 | Replay, processor time | 78 s | 247 s |
 
 Replacements save little time here. They make a single `simp` cheaper, but everything else in the block runs again. A
-search is replaced only from 20 ms on. A tactic without a replacement (`field_simp`, `norm_num`) gets a finished proof if it
-took at least 100 ms and leaves no goals. A replacement counts only if it leaves the same goals as the search.
+search is replaced only from 20 ms on. A tactic without a replacement (`field_simp`, `norm_num`, `grind`) gets a finished proof if
+it took at least 100 ms and leaves no goals. A replacement counts only if it leaves the same goals as the search, and no `sorry`.
+
+**What counts is what the tactic itself did.** The replacement is searched for afterwards, from the state before the tactic, and
+nothing of that run is kept. Until ce88282, `grind?` ran in place of `grind`. Where `grind` fails, `grind?` ends with `sorry` and only
+a warning, so a build lost the error. `grind` has no replacement anymore: finding one takes as long as the proof, and of 30 costly
+ones, none ran faster than `grind` itself.
 
 The worker takes the place of Lean's elaborator for tactic blocks (an additional built-in entry for `tacticSeq`, which
 Lean asks first and which isn't written to compiled files). For the outermost block of a proof, it computes the
@@ -886,6 +891,11 @@ has to find out for all files of the project, whoever has built them. Its answer
 
 Until ce88282, builds didn't look at packages, and searched only the last of the three parts of a file with `module`. But a later part
 refers to names in an earlier one. The warning in Lean's log still showed that there was a `sorry`, but not if `warn.sorry` was off.
+
+**The last check knows nothing of recordings.** For each error, Lean puts a `sorry` into the term that is marked as its own. If a file
+without errors has such a mark in a declaration, or a warning about `sorry` in a command whose text has neither `sorry` nor `admit`, an
+error may have been lost on the way, and `lean` checks the file. This comes before anything is written. A macro that contains `sorry`
+looks the same and only costs time.
 
 **Each input is read once.** A record says that Lean has seen a text, so it must be about the bytes that Lean got. Until ce88282, the
 driver read a file, and then the worker did, and in the end the driver compared the text with the first one. A file that changed and
