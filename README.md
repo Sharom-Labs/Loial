@@ -8,14 +8,29 @@ right. It works on the same project as Lake, in any order, and needs no configur
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.90 or newer, and [elan](https://github.com/leanprover/elan), which installs Lean.
+You need [elan](https://github.com/leanprover/elan), which installs Lean. Then, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv tool install loial
+```
+
+`pipx install loial` works, too. This installs a finished program on:
+
+- macOS 11 or newer on Apple silicon
+- Linux on ARM64 with glibc 2.17 or newer
+
+On other systems, such as Linux on x86-64, macOS on Intel, or Alpine Linux, the same command compiles Loial. That needs
+[Rust](https://rustup.rs) 1.90 or newer and a C linker. If there is no Rust, the installation downloads it for this one time. We haven't
+tested Loial on these systems.
+
+To install from the repository, which needs Rust, too:
 
 ```sh
 cargo install --locked --git https://github.com/Sharom-Labs/Loial loial
 ```
 
-`--rev COMMIT` installs a fixed version. [docs/usage.md](docs/usage.md#a-fixed-version-for-a-project) has lines for a `justfile` with
-which a whole team gets the same one.
+`--rev COMMIT` installs a fixed version. [docs/usage.md][fixed version] has lines for a `justfile` with which a whole team gets the same
+one.
 
 **What it runs on:**
 
@@ -27,7 +42,7 @@ which a whole team gets the same one.
 - Linux on ARM64: tested on Ubuntu, in a virtual machine with 3 cores and 4 GB of memory, with Lean 4.36.0. All tests pass there except for
   one that needs 4 cores. An installation from nothing and a small project were also tried with 4.35.0. Building the worker for a new
   version of Lean can need more than 4 GB if other things run at the same time.
-- Linux on x86-64 and Windows are untested.
+- Linux on x86-64 is untested. Windows isn't supported.
 
 ## First steps
 
@@ -143,7 +158,7 @@ built, but 1 not proved: 3 files, 0 built, 3 up to date; ...
 ```
 
 **So exit code 0 alone doesn't mean that everything is proved.** With `--strict` it does: then `sorry` is an error, and so is every axiom
-that the project doesn't allow. [docs/usage.md](docs/usage.md#what-loial-doesnt-notice) lists the few things that no answer can tell.
+that the project doesn't allow. [docs/usage.md][not noticed] lists the few things that no answer can tell.
 `strict = true` in a file `loial.toml` in the project's folder makes that the rule for everyone. We
 recommend it for CI and for agents.
 
@@ -168,7 +183,7 @@ The output is short, and `--json` prints it for programs.
 `loial build` replays recorded proofs, also after something that they build on has changed. **A replayed proof is a proof of today's
 statement, and the kernel has checked it. But its text wasn't run, and may no longer work in `lake build`,** for example because a `simp`
 lemma that it needs is gone. The output says how many proofs were replayed. `--fresh` runs every text and finds such proofs. Use it for
-the last check before a release or a merge. [docs/usage.md](docs/usage.md#recordings) says more.
+the last check before a release or a merge. [docs/usage.md][recordings] says more.
 
 `loial check` says yes only to what Lean has accepted for this text. It reuses a proof of an earlier version only if nothing has changed that
 its text could notice, and it never uses recordings. If proofs of a file were replayed in the last build, the first check runs the whole
@@ -179,16 +194,27 @@ file. Its imports are different: for them, the proofs that the kernel has checke
 Neither builds again what the other one has built, because Lake's records don't say who has built a file. **So `lake build` doesn't
 check what Loial has built.** That can hold in other folders, too, through Lake's artifact cache. To have Lake check everything
 itself, use a new worktree, and run `LAKE_ARTIFACT_CACHE=false lake build`.
-[docs/usage.md](docs/usage.md#using-lake-and-loial-together) has the details.
+[docs/usage.md][together] has the details.
 
 ## More
 
-- [docs/usage.md](docs/usage.md): all details on checks, builds, recordings, worktrees, settings, and limits on cores and memory
-- [docs/design.md](docs/design.md): how it works and why, with measurements and open questions
-- [CHANGELOG.md](CHANGELOG.md): what has changed
+- [docs/usage.md][usage]: all details on checks, builds, recordings, worktrees, settings, and limits on cores and memory
+- [docs/design.md][design]: how it works and why, with measurements and open questions
+- [CHANGELOG.md][changelog]: what has changed
 
 If Loial ever says "checked" for something that Lean rejects, that is the worst kind of mistake it can make. Please open an issue.
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE).
+Apache 2.0. See [LICENSE][license].
+
+<!-- Complete addresses, because PyPI shows this file, too. -->
+
+[fixed version]: https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md#a-fixed-version-for-a-project
+[not noticed]: https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md#what-loial-doesnt-notice
+[recordings]: https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md#recordings
+[together]: https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md#using-lake-and-loial-together
+[usage]: https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md
+[design]: https://github.com/Sharom-Labs/Loial/blob/main/docs/design.md
+[changelog]: https://github.com/Sharom-Labs/Loial/blob/main/CHANGELOG.md
+[license]: https://github.com/Sharom-Labs/Loial/blob/main/LICENSE

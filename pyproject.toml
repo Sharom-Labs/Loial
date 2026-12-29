@@ -1,0 +1,46 @@
+# The Python package holds only the program `loial`, so that `uv tool install loial` works without Rust. scripts/build_packages.sh builds it.
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "loial"
+description = "A build tool for large Lean 4 projects"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD-PARTY-LICENSES.md"]
+keywords = ["lean", "lean4", "build", "theorem-proving"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Build Tools",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/Sharom-Labs/Loial"
+Documentation = "https://github.com/Sharom-Labs/Loial/blob/main/docs/usage.md"
+Changelog = "https://github.com/Sharom-Labs/Loial/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/loial/Cargo.toml"
+locked = true
+strip = true
+# The program contains the sources of its worker.
+include = [
+    { path = "worker/Main.lean", format = "sdist" },
+    { path = "worker/LoialWorker/**/*.lean", format = "sdist" },
+    { path = "worker/lakefile.toml", format = "sdist" },
+    { path = "worker/lake-manifest.json", format = "sdist" },
+    { path = "worker/lean-toolchain", format = "sdist" },
+]
+exclude = ["crates/*/tests/**", "worker/.lake/**"]
+
+[tool.maturin.sbom]
+# It would name the folder in which the wheel was built. Cargo.lock names the packages.
+rust = false

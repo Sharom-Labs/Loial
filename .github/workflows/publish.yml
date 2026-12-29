@@ -1,7 +1,7 @@
 name: Publish to PyPI
 
 # Publishes the wheels and source archive attached to a GitHub release.
-# Build the artifacts in python/ with `uv build`, attach them to the release,
+# Build the artifacts with scripts/build_packages.sh, attach them to the release,
 # then start this workflow by hand with the release's tag. The upload waits for approval in
 # the pypi environment and uses PyPI trusted publishing (no stored token).
 on:

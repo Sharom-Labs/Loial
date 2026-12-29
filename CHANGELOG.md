@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 The first release. It has `loial check` for files that are being edited, `loial build` for files and whole projects, recorded
 proofs that are replayed instead of searched, a store of built files for all worktrees, and one server that keeps to a number of
@@ -18,6 +18,7 @@ These are the changes since the last published commit, ce88282:
 
 ### Added
 
+- `uv tool install loial` installs Loial, without Rust on macOS on Apple silicon and on Linux on ARM64.
 - `loial build` works in projects whose default target is a program, such as those from `lake new`. It builds the Lean files and leaves
   linking to `lake build`.
 - On file systems that can't clone files, such as ext4, the store has copies. Before, there was no store.

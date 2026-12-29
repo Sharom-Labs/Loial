@@ -1,4 +1,5 @@
 /target
+/dist
 .lake/
 .loial/
 __pycache__/
