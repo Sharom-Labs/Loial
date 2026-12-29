@@ -40,6 +40,9 @@ them, so `lake build` goes on from there. Downloaded packages have to be there a
 | 1 | Rejected by Lean. With `--strict`, also if something isn't proved. |
 | 2 | Not checked: the output says why. This is never a pass. |
 
+`loial check` also ends with 1 if there is no plan for the project's files, for example because an import doesn't exist or a module has a
+name that Loial refuses. `loial build` ends with 2 then.
+
 Without `--strict`, `sorry` and axioms that aren't allowed are no errors, as with Lake. The files are built, and so are those that
 import them. But each answer names them, also if nothing had to be built, and also if they are only among the imports. `loial check`
 says `accepted` for such a file, and never `checked`. With `--json`, `unproved` lists them. For `loial build`, `proved` says whether

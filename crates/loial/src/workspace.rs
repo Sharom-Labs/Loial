@@ -478,7 +478,7 @@ fn is_overridden(root: &Path) -> bool {
 }
 
 /// Which versions of Lean the worker is written and tested for.
-const SUPPORTED: [&str; 5] = ["4.35.0", "4.36.0", "4.37.0", "4.37.1", "4.38.0-rc2"];
+const SUPPORTED: [&str; 4] = ["4.35.0", "4.36.0", "4.37.1", "4.38.0-rc2"];
 
 fn check_version(version: &str) -> Result<(), String> {
     if SUPPORTED.contains(&version) {
