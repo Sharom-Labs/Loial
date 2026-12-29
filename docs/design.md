@@ -437,7 +437,9 @@ rule is about everything that can differ, and not about the kinds of changes tha
 - A macro can add something without such a word. Lean usually elaborates the body of a theorem in the background, and then rejects
   everything in it whose name doesn't begin with the theorem's. So the text below can find it only by that name: if it, or the rest of the
   text above, names a theorem with another body, Loial waits for this body and looks at what it has added. If there is anything, or an
-  error, the text further down runs. If Lean doesn't elaborate a changed body in the background, as in `mutual`, it always runs.
+  error, the text further down runs. For now, that is stricter than it has to be: the worker also counts the declarations above the changed
+  theorem, so the text runs unless that is the first declaration of the file. Words such as `where` count in comments, too.
+  If Lean doesn't elaborate a changed body in the background, as in `mutual`, the text further down always runs.
 - Lean and the kernel can compute with a proof, for example in a definition by recursion on `Acc`. So a proof isn't reused if it uses a
   definition that contains a theorem with another proof, directly or through the proofs of other theorems. A theorem that the proof itself
   names is only used for what it says, and the kernel is asked again after such a change.

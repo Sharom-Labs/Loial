@@ -24,7 +24,10 @@ which a whole team gets the same one.
   [OSR-Lean](https://github.com/Sharom-Labs/OSR-Lean), a large project that uses Mathlib. The project's `lean-toolchain` says which
   version a project uses.
 - macOS on Apple silicon, where it is developed and tested.
-- <!-- GAP: Linux. Fill in the result of the Linux test. --> Linux: **[to be filled in]**
+- Linux on ARM64: tested on Ubuntu, in a virtual machine with 3 cores and 4 GB of memory, with Lean 4.36.0. All tests pass there except for
+  one that needs 4 cores. An installation from nothing and a small project were also tried with 4.35.0. Building the worker for a new
+  version of Lean can need more than 4 GB if other things run at the same time.
+- Linux on x86-64 and Windows are untested.
 
 ## First steps
 
@@ -104,18 +107,24 @@ It isn't the right tool for:
 - **A last, independent check.** Lake takes over the files that Loial has built, without checking them. If you want Lake to check
   everything itself, see [below](#lake-and-loial-in-one-folder).
 
-**Measurements.** An M2 with 8 cores, Lean 4.36.0, files of a project that uses Mathlib, December 2026, commit ce88282. These are
-medians; memory is the peak.
+**Measurements.** An M2 with 8 cores, Lean 4.36.0, files of a project that uses Mathlib, December 2026, commit 3640189. These are
+medians, in brackets the shortest and the longest time; memory is the peak.
 
 | | Runs of each | Lake | Loial |
 |:--|--:|--:|--:|
-| One changed proof | 12 | 4.36 s, 0.6 GB | 0.67 s, 0.9 GB |
-| The same, first change with no server running | 5 | | 2.5 s, 0.6 GB |
-| 98 files from nothing, 4 cores | 4 | 64 s, 1.7 GB | 54 s, 2.6 GB |
-| 98 files from nothing, 8 cores | 2 | 50 s, 2.9 GB | 42 s, 2.7 GB |
+| `build` after one changed proof | 12 | 4.34 s (4.25 to 4.39), 0.6 GB | 0.70 s (0.68 to 0.73), 1.1 GB |
+| The same, with no server running | 5 | | 2.66 s (2.63 to 2.70), 0.6 GB |
+| `check` after one changed proof | 12 | | 1.26 s (1.21 to 1.30), 1.3 GB |
+| The first `check` after a build that replayed proofs, with a new server | 5 | | 3.14 s (3.11 to 3.60), 1.2 GB |
+| 98 files from nothing, 4 cores | 4 | 55 s (53 to 60), 1.7 GB | 46 s (44 to 47), 2.6 GB |
+| 98 files from nothing, 8 cores | 2 | 53 s (51 to 55), 2.8 GB | 47 s (both), 2.7 GB |
 
-From nothing, Lake used 240 s of processor time with 4 cores, and Loial 124 s. The waits varied much there: 53 to 72 s with Lake,
-and 47 to 60 s with Loial.
+- **`check` and `build`.** For this change, `loial check` took longer than `loial build`, because it never replays a recorded proof. It runs
+  the text of each proof for which the change could matter.
+- **Pauses.** Here, Loial kept files ready for an hour. By default, that is 3 minutes after a worker's last command, and the next edit after
+  that costs more. The setting is `keep_for`.
+- **From nothing.** With 4 cores, Loial was 1.2 times as fast, with about half the processor time (118 s, and 234 s with Lake), but it took
+  more memory. With 8 cores, there were only two runs of each, and the additional cores made hardly any difference for either tool.
 
 ## `sorry`, exit codes, and `--strict`
 
