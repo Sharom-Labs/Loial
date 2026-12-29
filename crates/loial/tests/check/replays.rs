@@ -3,7 +3,6 @@
 
 use crate::changes::Lake::Agrees;
 use crate::changes::Twins;
-use crate::common::settings::has_server;
 
 const LIBRARY: &str = "name = \"p\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n";
 
@@ -88,8 +87,8 @@ fn a_build_with_replays_is_no_answer() {
             twins.edit(&[("B", &wrong)]);
             assert!(build(&twins) > 0, "{name} is no case");
             let output = twins.expect("B", &[], 1, Agrees);
-            // The good version is still in memory, if there is one, and its proofs count.
-            assert_eq!(output.contains(ANEW), !(is_known && has_server()), "{output}");
+            // The good version is still in memory, and its proofs count. Without a server, each worktree has a process of its own.
+            assert_eq!(output.contains(ANEW), !is_known, "{output}");
             twins.expect("B", &[], 1, Agrees);
             twins.edit(&[("B", &format!("{wrong}-- more\n"))]);
             twins.expect("B", &[], 1, Agrees);
@@ -136,11 +135,8 @@ fn proofs_are_reused_after_one_full_check() {
     twins.edit(&[("B", &text)]);
     assert!(build(&twins) > 0);
     assert!(!is_reused());
-    if has_server() {
-        twins.edit(&[("B", &text.replace("n - n", "n - n + 0"))]);
-        let output = twins.expect("B", &[], 0, Agrees);
-        assert!(!output.contains(ANEW), "{output}");
-    }
+    twins.edit(&[("B", &text.replace("n - n", "n - n + 0"))]);
+    assert!(is_reused());
     // Lake builds it again, and then every text has run.
     twins.edit(&[("B", &format!("{text}-- more\n"))]);
     assert!(twins.lake(&twins.folders[0], "P"));

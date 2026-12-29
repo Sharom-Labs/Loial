@@ -520,7 +520,8 @@ places from which a check takes a proof:
 Every proof from there has to pass the rule above. A check that was stopped leaves nothing. Loial's note about a build says how many
 proofs were replayed. If it is missing, or belongs to other inputs, that counts as replayed, unless Lake's record names the command
 that it has run. For imports, compiled files with replayed proofs are enough, because the file sees only what they state, and the kernel has
-checked that. Then the first check of a file after a change below it and a build is as slow as Lean, and those after it are fast.
+checked that. Then the first check of a file after a change below it and a build is as slow as Lean, and those after it are fast
+as long as a worker keeps the file ready.
 
 A replayed block gives no linter warnings from inside, and Lean's editor has nothing to show about its steps. Builds that need
 that, such as releases, run without replay. What the text names and which modules it uses is recorded, as "What a proof needs

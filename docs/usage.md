@@ -140,8 +140,10 @@ for the statements and proofs of theorems that have no attribute and that nothin
 used is gone, or if anything can't be compared, the text runs. The answer names the proofs that were reused.
 
 If the last build has replayed proofs in the file, or if nobody knows whether it has, the check runs every text and says "built with replayed
-proofs, so checked anew". With the server, the next checks reuse what this one has accepted. Without it, the file runs in full until
-`lake build` or `loial build --fresh` has built it. A new file runs in full, too. For the imports of the file, it is enough that the
+proofs, so checked anew". The next edits reuse what this check has accepted, with and without the server, as long as a worker keeps the
+file ready (`[ready_files]` in the settings; by default, up to three minutes after the worker's last command). After that, the next edit
+runs the file in full once more, unless `lake build` or `loial build --fresh` has built it. For the same text, the answer stays in memory
+until Loial's process ends. A new file runs in full, too. For the imports of the file, it is enough that the
 kernel has checked their proofs, also if these were replayed. With `--importers`, files that import it are checked like the file itself.
 
 After a replay, private helper constants of a proof, such as `foo._simp_1_1`, can be missing from the compiled file. So code that goes
