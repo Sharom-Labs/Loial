@@ -117,6 +117,9 @@ works, after one of these changes:
 The output counts the replayed proofs, and `--fresh` runs all texts. `loial check` reuses proofs of earlier versions and of
 builds, with the same limits, and names them.
 
+After a replay, private helper constants of a proof, such as `foo._simp_1_1`, can be missing from the compiled file. So code that goes
+through all constants can see fewer of them. `--fresh` makes the same file as Lean.
+
 Proofs that move to a new file are replayed if their theorems keep their names.
 
 Each checkout of a project has its own recordings. `loial build --recordings-from FOLDER` also replays those of another one,

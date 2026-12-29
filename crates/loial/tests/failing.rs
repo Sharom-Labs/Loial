@@ -72,3 +72,23 @@ fn failing_proofs_are_never_accepted() {
         assert!(!project.lake(&["build", "--no-build"]));
     }
 }
+
+/// A `sorry` that isn't in the text looks like the rest of an error that got lost. Both commands have to look again without
+/// earlier proofs, and then name it.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_hidden_sorry_is_looked_at_again() {
+    let project = Project::new("hidden", &format!("defaultTargets = [\"P\"]\n{}", library("P", "globs = [\"P.+\"]\n")));
+    project.write("P/A.lean", "macro \"hidden\" : tactic => `(tactic| sorry)\n");
+    for name in ["one", "two"] {
+        project.write("P/B.lean", &format!("import P.A\ntheorem {name} : 1 = 2 := by hidden\n"));
+        let again = "so everything is checked without earlier proofs";
+        project.expect("check P/B.lean", 0, &["`sorry` in a command that doesn't have it", again, name]);
+        project.expect("check --strict P/B.lean", 1, &[name]);
+        project.expect("build P/B.lean", 0, &["1 files were checked by lean", name]);
+        project.expect("build --strict P/B.lean", 1, &[name]);
+    }
+    project.write("P/B.lean", "theorem one : 1 = 1 := by\n  stop\n  rfl\n");
+    let (_, text) = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "P/B.lean"]);
+    assert!(!text.contains("without earlier proofs"));
+}

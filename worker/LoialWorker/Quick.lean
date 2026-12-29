@@ -428,6 +428,11 @@ public def quickCheck (worker : Worker) (request : QuickRequest) : IO (Worker ×
     "misfits": $(finished.misfits), "unproved": $(finished.unproved) })
   if finished.errors != 0 then
     return (worker, result)
+  -- With `fresh`, no recording and no earlier proof was used, so there it is what Lean itself says.
+  if !request.fresh then
+    let commandMessages := collectCommandLints (Language.toSnapshotTree commands) none #[]
+    if let some reason := lostError? env (additionalAxioms env) commandMessages request.text then
+      return (worker, result.mergeObj (json% { "ok": false, "lostError": $(reason) }))
   let module ← moduleOf env
   module.write name request.olean
   worker.modules.add request.key module

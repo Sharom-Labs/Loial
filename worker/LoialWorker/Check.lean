@@ -228,7 +228,7 @@ has written is in the text. A macro that hides one looks the same, and then `lea
 -/
 private def lostError? (env : Environment) (axioms : Array (Name × Array Name)) (commands : Array (Option Syntax × MessageLog))
     (source : String) : Option String := Id.run do
-  let names (text : String) := ["sorry", "admit"].any fun word => (text.splitOn word).length > 1
+  let names (text : String) := ["sorry", "admit", "stop"].any fun word => (text.splitOn word).length > 1
   for (stx?, messages) in commands do
     if messages.toArray.any (·.data.hasTag (· == `hasSorry)) then
       let text := match stx?.bind (·.getRange?) with

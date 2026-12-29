@@ -274,6 +274,8 @@ const LOG_BYTES: u64 = 4_000_000;
 enum Problem {
     /// A name in the file can be that of a helper, and those of reused proofs are missing.
     NeedsHelpers(String),
+    /// There is a `sorry` that nobody has written, so an error may have got lost with an earlier proof.
+    LostError(String),
     /// The file is wrong. Without a reason, the messages say what is wrong.
     Failed(Option<String>),
     /// The check can't be finished.
@@ -414,10 +416,13 @@ impl Service {
             self.laps.start(started);
             self.laps.end("start");
             let mut result = self.check_file(file, request, false, asker, &mut report);
-            if let Err(Problem::NeedsHelpers(name)) = &result {
-                asker.say(&format!(
-                    "{name} can be the name of a helper, so everything is checked without earlier proofs"
-                ));
+            let reason = match &result {
+                Err(Problem::NeedsHelpers(name)) => Some(format!("{name} can be the name of a helper")),
+                Err(Problem::LostError(reason)) => Some(reason.clone()),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                asker.say(&format!("{reason}, so everything is checked without earlier proofs"));
                 report = Report::new(file, request.settings.strict);
                 result = self.check_file(file, request, true, asker, &mut report);
             }
@@ -428,7 +433,7 @@ impl Service {
                     report.reason = reason;
                     Verdict::Failed
                 }
-                Err(Problem::Stopped(reason)) => {
+                Err(Problem::Stopped(reason) | Problem::LostError(reason)) => {
                     report.reason = Some(reason);
                     Verdict::Incomplete
                 }
@@ -1071,6 +1076,9 @@ impl Service {
             && self.lacks_helpers(check, &answer)
         {
             return Err(Problem::NeedsHelpers(helper.into()));
+        }
+        if let Some(reason) = answer["lostError"].as_str() {
+            return Err(Problem::LostError(reason.into()));
         }
         if answer["ok"] != true {
             if check.request.fresh {

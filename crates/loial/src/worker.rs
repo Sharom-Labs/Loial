@@ -125,7 +125,12 @@ fn add_solver(command: &Command) {
     if let (Some(system_root), Some(folder)) = (system_root, folder) {
         let solver = Path::new(system_root).join("bin/cadical");
         if solver.exists() {
-            let _ = std::os::unix::fs::symlink(solver, folder.join("cadical"));
+            let link = folder.join("cadical");
+            if !link.exists() {
+                // Lean can have been removed and installed somewhere else.
+                let _ = std::fs::remove_file(&link);
+                let _ = std::os::unix::fs::symlink(solver, link);
+            }
         }
     }
 }
