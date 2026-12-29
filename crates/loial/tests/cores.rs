@@ -156,9 +156,11 @@ impl Seen {
     }
 }
 
-/// Starts builds side by side, and a check when they are busy.
+/// Starts builds side by side, and a check when they are busy. They must still run then, and
+/// for some time after it, also if nothing else runs on the machine.
 fn watch(name: &str, builds: usize, cores: usize, has_check: bool) -> Seen {
-    watch_and(name, builds, cores, has_check, |folder, name| folder.add(name, 10), |_, _, _| {})
+    let files = if has_check || builds == 2 { 24 } else { 10 };
+    watch_and(name, builds, cores, has_check, |folder, name| folder.add(name, files), |_, _, _| {})
 }
 
 /// `event` runs after each count, with the time and the commands.
@@ -300,7 +302,7 @@ fn a_lower_limit_counts_at_once() {
     let (mistake, change) = (Duration::from_secs(10), Duration::from_secs(15));
     let (mut is_wrong, mut is_changed) = (false, false);
     // Enough that the builds go on for long after the change, also if nothing else runs on the machine.
-    let add = |folder: &Folder, name: &str| folder.add(name, 24);
+    let add = |folder: &Folder, name: &str| folder.add(name, 32);
     let seen = watch_and("lower", 2, 4, false, add, |folder, now, _| {
         if now > change && !std::mem::replace(&mut is_changed, true) {
             set_cores(folder, json!(2));
@@ -326,7 +328,7 @@ fn a_build_that_did_not_listen_goes_on() {
         assert_eq!(unsafe { libc::kill(commands[0].1.id() as i32, signal) }, 0);
     };
     let mut state = 0;
-    let add = |folder: &Folder, name: &str| folder.add(name, 6);
+    let add = |folder: &Folder, name: &str| folder.add(name, 9);
     let seen = watch_and("deaf", 3, 1, false, add, |_, now, commands| {
         if state == 0 && now > Duration::from_secs(8) {
             signal(commands, libc::SIGSTOP);
@@ -359,7 +361,7 @@ fn a_lean_process_ends_its_file_before_a_pause() {
 fn a_build_outlives_the_server() {
     let folder = Folder::new("alone");
     set_cores(&folder, json!(2));
-    let root = folder.add("one", 3);
+    let root = folder.add("one", 8);
     let server = || servers(env!("CARGO_BIN_EXE_loial"));
     let mut build = folder.loial(&root, &["build", "-j", "2"]).spawn().unwrap();
     // On a busy machine, it can take long until the build starts the server.
