@@ -38,6 +38,7 @@ These are the changes since the last published commit, ce88282:
   Because of these mistakes, nothing that earlier versions have built counts as finished. The first `loial build` builds the project's
   files again. Recorded proofs are still used.
 - `loial check` missed `sorry` in the default value of a structure's field.
+- `bv_decide` didn't find Lean's `cadical`, so proofs that need it were rejected.
 - **`--since` and `loial check` without files could leave out changes without a word.** For a deleted or renamed file, the files that import
   it are built now, so the build fails as with Lake. A changed file that belongs to no library is named, and the exit code is 2. Changes
   in packages in the project's folder count. Changed files of other projects below the folder are named.

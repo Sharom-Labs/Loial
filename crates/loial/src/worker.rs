@@ -117,9 +117,23 @@ pub struct Worker {
     is_collected: bool,
 }
 
+/// `bv_decide` runs `cadical` from the folder of the program that it is in, and only Lean's own folder has it. If the link can't be
+/// made, the tactic says that the program is missing.
+fn add_solver(command: &Command) {
+    let system_root = command.get_envs().find(|(name, _)| *name == "LEAN_SYSROOT").and_then(|(_, value)| value);
+    let folder = Path::new(command.get_program()).parent();
+    if let (Some(system_root), Some(folder)) = (system_root, folder) {
+        let solver = Path::new(system_root).join("bin/cadical");
+        if solver.exists() {
+            let _ = std::os::unix::fs::symlink(solver, folder.join("cadical"));
+        }
+    }
+}
+
 impl Worker {
     pub fn start(mut command: Command) -> Result<Worker, String> {
         let program = command.get_program().to_string_lossy().into_owned();
+        add_solver(&command);
         let problem = |problem: std::io::Error| format!("can't start {program}: {problem}");
         let pipe = NamedPipe::new().map_err(problem)?;
         let (answers, both) = open_both(&pipe.path()).map_err(problem)?;
