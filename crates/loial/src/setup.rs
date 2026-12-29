@@ -15,11 +15,12 @@ pub fn read_setup(path: &Path) -> Result<Value, String> {
 pub fn add_private_parts(setup: &mut Value) {
     for files in setup["importArts"].as_object_mut().into_iter().flat_map(Map::values_mut) {
         let Some(parts) = files[0].as_array_mut() else { continue };
-        if let [Value::String(first), Value::String(_)] = &parts[..] {
-            let private = format!("{first}.private");
-            if Path::new(&private).is_file() {
-                parts.push(private.into());
-            }
+        // Of a module that is imported for its public part only, Lake lists one file.
+        let known = parts.len();
+        let Some(first) = parts.first().and_then(Value::as_str).filter(|_| known < 3) else { continue };
+        let others = [".server", ".private"].map(|part| format!("{first}{part}"));
+        if others[known - 1..].iter().all(|path| Path::new(path).is_file()) {
+            parts.extend(others.into_iter().skip(known - 1).map(Value::from));
         }
     }
 }
@@ -102,16 +103,24 @@ mod tests {
     fn private_parts_are_added_only_if_they_exist() {
         let folder = std::env::temp_dir().join(format!("loial-setup-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("b.olean.private"), "").unwrap();
+        for file in ["b.olean.private", "e.olean.server", "e.olean.private"] {
+            std::fs::write(folder.join(file), "").unwrap();
+        }
         let path = |name: &str| folder.join(name).display().to_string();
         let parts = |name: &str| json!([[path(name), path(&format!("{name}.server"))], []]);
-        let mut found =
-            setup(json!({"B": parts("b.olean"), "C": parts("c.olean"), "D": [[path("b.olean")]]}), json!({}));
+        let mut found = setup(
+            json!({"B": parts("b.olean"), "C": parts("c.olean"), "D": [[path("b.olean")]], "E": [[path("e.olean")]]}),
+            json!({}),
+        );
         let before = found.clone();
         add_private_parts(&mut found);
         assert_eq!(found["importArts"]["B"][0][2], path("b.olean.private"));
         assert_eq!(found["importArts"]["C"], before["importArts"]["C"]);
         assert_eq!(found["importArts"]["D"], before["importArts"]["D"]);
+        assert_eq!(
+            found["importArts"]["E"][0],
+            json!(["", ".server", ".private"].map(|part| path(&format!("e.olean{part}"))))
+        );
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

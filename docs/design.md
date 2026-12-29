@@ -1407,7 +1407,8 @@ Four cores, one run each, on a machine with other builds, so the times are provi
   nearly all files above. So Loial's elaborator now calls Lean's in a build, and a test compares every byte.
 - With replays, all 796 declarations that have a place in the source say the same, and so does every extension. Lean itself has
   added 1,995 more, such as `match_1` or `foo.eq_1`. With replays there are only 36 of these, because nothing asks for the
-  others. They and what extensions say about them are left out of the comparison. So are messages of linters, the order of
+  others. They and what extensions say about them, such as `Match.Extension` and `defeqAttr`, are left out of the comparison.
+  `extraModUses` can have more entries, as said above. Also left out are messages of linters, the order of
   `extraModUses`, and the numbers of local variables in compiled code. Everything else is compared by content.
 - So a replayed file can have another key than one built from its text, and what imports it is built again once.
 - All 311 recorded blocks were replayed. Not recorded: 227 blocks outside of plain theorems, and 2 that change an extension.

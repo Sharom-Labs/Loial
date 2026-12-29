@@ -13,6 +13,7 @@ import all Lean.ExtraModUses
 import all Lean.OriginalConstKind
 import all Lean.AuxRecursor
 import all Lean.Meta.Constructions.SparseCasesOn
+import all Lean.Meta.Match.MatcherInfo
 import all Lean.Compiler.LCNF.ElimDeadBranches
 import Lean.Linter.PersistentLintLog
 import Lean.DefEqAttrib
@@ -380,10 +381,12 @@ there is no such declaration, and nothing about it here. An importer that asks f
 declarations that are left out are ignored.
 -/
 private unsafe def declarationOf (extension : Name) (entry : EnvExtensionEntry) : Name :=
-  if extension ∈ [``backwardDefeqAttr, ``Lean.sparseCasesOnExt] then
+  if extension ∈ [``defeqAttr, ``backwardDefeqAttr, ``Lean.sparseCasesOnExt] then
     unsafeCast entry
+  else if extension == ``Meta.Match.Extension.extension then
+    (unsafeCast entry : Meta.Match.Extension.Entry).name
   else if extension ∈ [``Compiler.inlineAttrs, ``Compiler.LCNF.UnreachableBranches.functionSummariesExt,
-      `reducibilityCore, `Lean.exportedAxiomsExt, ``Lean.privateConstKindsExt, ``Lean.Meta.sparseCasesOnInfoExt] then
+      `reducibilityCore, ``Lean.privateConstKindsExt, ``Lean.Meta.sparseCasesOnInfoExt] ++ axiomExtensions then
     (unsafeCast entry : Name × NonScalar).1
   else if extension ∈ [``Compiler.LCNF.baseExt, ``Compiler.LCNF.monoExt] then
     (unsafeCast entry : Compiler.LCNF.Decl .pure).name
