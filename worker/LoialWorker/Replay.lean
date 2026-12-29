@@ -53,6 +53,8 @@ public structure Earlier where
   private otherProofs : NameSet
   /-- Proofs that aren't reused because their commands had messages, which would be lost. -/
   private withMessages : NameSet
+  /-- Theorems whose text can have added something else. Here, declarations whose names begin with theirs count, too. -/
+  private addingMore : NameSet
   /-- Theorems whose proofs aren't reused because they don't fit anymore. -/
   private distrusted : Array String := #[]
 
@@ -62,15 +64,73 @@ public def Earlier.without (earlier : Earlier) (theorems : Array String) : Earli
 private def interval (fileMap : FileMap) (range : DeclarationRanges) : String.Pos.Raw × String.Pos.Raw :=
   (fileMap.ofPosition range.selectionRange.pos, fileMap.ofPosition range.range.endPos)
 
-/-- The text up to a position, without the texts of theorems that end before it. -/
-private def surroundings (text : String) (ranges : Ranges) (isTheorem : Name → Bool) (before : String.Pos.Raw) :
-    String := Id.run do
+/-- Where a text has words that can add more to the file than the theorem in which they are. `rec` is for `let rec`, but not in
+`Nat.rec`. -/
+private def addingWords (text : String) : Array String.Pos.Raw := Id.run do
+  let mut found := #[]
+  let mut start : String.Pos.Raw := 0
+  let mut position : String.Pos.Raw := 0
+  let mut before := ' '
+  while true do
+    let isOver := position.atEnd text
+    let char := position.get text
+    if isOver || !isIdRest char then
+      let word := String.Pos.Raw.extract text start position
+      if word ∈ ["where", "termination_by", "decreasing_by", "run_tac", "run_cmd"] || word == "rec" && before != '.' then
+        found := found.push start
+      if isOver then
+        break
+      before := char
+      start := position.next text
+    position := position.next text
+  return found
+
+/--
+Theorems whose text can add something else to the file, so that it is never left out and never replaced by a finished proof: there is a
+declaration in it that isn't a theorem, as after `where`, or one of the words at `adding`.
+-/
+private def theoremsAddingMore (text : String) (ranges : Ranges) (adding : Array String.Pos.Raw)
+    (isTheorem : Name → Bool) : NameSet := Id.run do
   let fileMap := text.toFileMap
-  let mut intervals := #[]
+  let mut places := #[]
   for (name, range) in ranges do
-    if isTheorem name && isTheoremCommand text fileMap range then
-      intervals := intervals.push (interval fileMap range)
-  return "".intercalate (textWithout text intervals before).toList
+    places := places.push (fileMap.ofPosition range.range.pos, fileMap.ofPosition range.range.endPos, name)
+  places := places.qsort (·.1 < ·.1)
+  let isOther (start : String.Pos.Raw) : String.Pos.Raw × String.Pos.Raw × Name → Bool := fun (first, _, name) =>
+    first == start && !isTheorem name
+  let mut found := {}
+  for index in [0:places.size] do
+    let some (start, stop, name) := places[index]? | break
+    if isTheorem name then
+      let mut addsMore := adding.any (fun word => start ≤ word && word < stop) ||
+        index > 0 && places[index - 1]?.any (isOther start)
+      -- Whatever begins in it comes next.
+      let mut next := index + 1
+      while !addsMore do
+        let some (first, _, other) := places[next]? | break
+        unless first < stop do
+          break
+        addsMore := !isTheorem other
+        next := next + 1
+      if addsMore then
+        found := found.insert name
+  return found
+
+/--
+The text up to a position, without what follows the names of theorems that end before it, unless one of these `addsMore`. The second text
+has no names of theorems, either.
+-/
+private def surroundings (text : String) (ranges : Ranges) (isTheorem addsMore : Name → Bool) (before : String.Pos.Raw) :
+    String × String := Id.run do
+  let fileMap := text.toFileMap
+  let mut (withNames, withoutNames) := (#[], #[])
+  for (name, range) in ranges do
+    if isTheorem name && isTheoremCommand text fileMap range && !addsMore name then
+      let stop := fileMap.ofPosition range.range.endPos
+      withNames := withNames.push (fileMap.ofPosition range.selectionRange.endPos, stop)
+      withoutNames := withoutNames.push (fileMap.ofPosition range.selectionRange.pos, stop)
+  let left (parts : Array (String.Pos.Raw × String.Pos.Raw)) := "".intercalate (textWithout text parts before).toList
+  return (left withNames, left withoutNames)
 
 private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantInfo) (ranges : Ranges)
     (otherProofs : NameSet) (withMessages : NameSet) : Earlier := Id.run do
@@ -80,7 +140,15 @@ private def Earlier.new (text : String) (constants : Std.HashMap Name ConstantIn
     let (first, last) := interval fileMap range
     texts := texts.insert declaration (String.Pos.Raw.extract text first last)
   let allTexts := texts.foldl (init := {}) fun all _ text => all.insert text
-  return { constants, text, ranges, texts, allTexts, otherProofs, withMessages }
+  let isTheorem (name : Name) := constants[name]? matches some (.thmInfo _)
+  let addingMore := constants.fold (init := theoremsAddingMore text ranges (addingWords text) isTheorem) fun found name _ =>
+    if name.isInternalDetail && !isPrivateName name then found else
+      let rec add (found : NameSet) : Name → NameSet
+        | .str above _ | .num above _ =>
+          add (if isTheorem above then found.insert above else found) above
+        | .anonymous => found
+      add found name
+  return { constants, text, ranges, texts, allTexts, otherProofs, withMessages, addingMore }
 
 public def Earlier.ofCompiled (text : String) (data : ModuleData) (otherProofs : NameSet) : Earlier :=
   let constants := data.constants.foldl (init := {}) fun map info => map.insert info.name info
@@ -105,6 +173,9 @@ private structure Unsure where
 deriving Inhabited
 
 private initialize unsure : IO.Ref Unsure ← IO.mkRef {}
+
+/-- The result of `addingWords` for the text of the next check. -/
+private initialize addingNow : IO.Ref (Array String.Pos.Raw) ← IO.mkRef #[]
 
 /-- Declarations that can be computed without a look at one of `unsure`. -/
 private initialize knownSure : IO.Ref NameSet ← IO.mkRef {}
@@ -132,6 +203,7 @@ public def offerProofs (versions : Array Earlier) (now : String) (ownModules : N
   let theorems := versions.foldl (init := {}) fun names earlier =>
     (earlier.edited now).foldl (·.insert ·) (earlier.otherProofs.foldl (·.insert ·) names)
   earlierVersions.set versions
+  addingNow.set (if versions.isEmpty then #[] else addingWords now)
   unsure.set { theorems, ownModules }
   knownSure.set {}
 
@@ -216,24 +288,28 @@ private def hasAttribute (text : String) (fileMap : FileMap) (range : Declaratio
 
 /-- Whether the theorem's text means today what it meant in the earlier version. -/
 private def Earlier.meansTheSame (earlier : Earlier) (name : Name) (text : String) (now : String) (env : Environment)
-    (position : String.Pos.Raw) : Bool := Id.run do
+    (position : String.Pos.Raw) : BaseIO Bool := do
   let env := env.setExporting false
   let ranges : Ranges := declRangeExt.getState (asyncMode := .local) env
   let some before := earlier.ranges.find? name | return false
   let isTheorem (name : Name) := (env.findAsync? name).any (·.kind matches .thm)
   let wasTheorem (name : Name) := earlier.constants[name]? matches some (.thmInfo _)
-  let there := surroundings now ranges isTheorem position
-  if there != surroundings earlier.text earlier.ranges wasTheorem (interval earlier.text.toFileMap before).1 then
+  -- What an earlier command of the current text adds isn't always known yet, but the words are.
+  let addingMore := theoremsAddingMore now ranges (← addingNow.get) isTheorem
+  let addsMore (name : Name) := earlier.addingMore.contains name || addingMore.contains name
+  let (there, thereWithoutNames) := surroundings now ranges isTheorem addsMore position
+  if there != (surroundings earlier.text earlier.ranges wasTheorem addsMore (interval earlier.text.toFileMap before).1).1 then
     return false
   -- It compares messages, and those of a reused proof are gone.
   if (there.splitOn "#guard_msgs").length > 1 then
     return false
-  let (words, wordsAbove) := (wordsOf text, wordsOf there)
+  -- Without the names, or each theorem would be named by itself.
+  let (words, wordsAbove) := (wordsOf text, wordsOf thereWithoutNames)
   if seeingAll.any words.contains || words.contains "include_str" || wordsAbove.contains "include_str" then
     return false
   -- Everything above that isn't a theorem has the same text, and so says the same, unless one of the theorems matters for it.
   let isNamed (other : Name) (isTheorem : Bool) :=
-    names text words (lastPart other) || isTheorem && names there wordsAbove (lastPart other)
+    names text words (lastPart other) || isTheorem && names thereWithoutNames wordsAbove (lastPart other)
   -- What comes after the theorem in the earlier version can't have been meant.
   let start := before.selectionRange.pos
   let earlierMap := earlier.text.toFileMap
@@ -258,6 +334,9 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   if earlier.texts.find? name != some text || earlier.withMessages.contains name ||
       earlier.distrusted.any (·.toName.isSuffixOf (privateToUserName name)) then
     return none
+  -- Without its text, everything else that this adds would be missing.
+  if earlier.addingMore.contains name then
+    return none
   let mut locals := #[]
   for declaration in ← getLCtx do
     if !declaration.isAuxDecl then
@@ -267,7 +346,7 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   let statement ← instantiateMVars (← Meta.mkForallFVars locals (← instantiateMVars expected))
   if statement.hasMVar || !isSameTerm (← getEnv) statement info.type then
     return none
-  if !earlier.meansTheSame name text (← getFileMap).source (← getEnv) position then
+  if !(← earlier.meansTheSame name text (← getFileMap).source (← getEnv) position) then
     return none
   let proof := earlier.expand info.value
   -- The text needn't name what is in the statement: `variable` can bring it in.

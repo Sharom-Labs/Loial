@@ -428,14 +428,17 @@ rule is about everything that can differ, and not about the kinds of changes tha
   say the same, and so do the entries of all extensions, except for a short list: the places of declarations, messages of linters, the
   lists for `#print axioms`, and the modules that were used. So only proofs can be different, and helpers in them. A new theorem is
   a difference, because searches could find it. An extension that isn't in the list counts, also one that Loial doesn't know.
-- In the file itself, the text above has to be the same, except for what follows the names of theorems. So after a new theorem or a
-  comment, the text further down runs. A theorem there that says something else doesn't matter if it has no attribute, and if the last part
-  of its name is neither in the text of the proof nor in the rest of the text above. The last part, because `bar`, `h.bar`, and `.bar` can all mean `Foo.bar`. Tactics that go
-  through all theorems, such as `exact?`, always run.
+- In the file itself, the text above has to be the same, except for what follows the names of theorems. So after a new or renamed
+  theorem or a comment, the text further down runs. All of a theorem's text counts if it can add something else to the file: another
+  declaration, as after `where` or in `let rec`, or if it has a word such as `run_tac`. A theorem there that says something else doesn't
+  matter if it has no attribute, and if the last part of its name is neither in the text of the proof nor in the rest of the text above.
+  The last part, because `bar`, `h.bar`, and `.bar` can all mean `Foo.bar`. Tactics that go through all theorems, such as `exact?`,
+  always run.
 - Lean and the kernel can compute with a proof, for example in a definition by recursion on `Acc`. So a proof isn't reused if it uses a
   definition that contains a theorem with another proof, directly or through the proofs of other theorems. A theorem that the proof itself
   names is only used for what it says, and the kernel is asked again after such a change.
 - `include_str`, also through a macro of the project, always runs.
+- A theorem whose text can add something else always runs, because that would be missing after a reused proof.
 - If anything can't be read or compared, nothing is reused. The driver compares the files with their hashes after the worker has read them,
   so a build at the same time doesn't get through.
 

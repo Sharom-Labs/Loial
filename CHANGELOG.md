@@ -25,6 +25,7 @@ These are the changes since the last published commit, ce88282:
 
 ### Fixed
 
+- `loial check` could reject a file that is right, if a reused proof has a `let rec` whose function is used further down.
 - **`loial build --since` left out changes in files that aren't Lean files**, and said "finished: 0 files". After a change of the lakefile,
   `lean-toolchain`, the manifest, or `loial.toml`, all files count as changed now, and files with `include_str` are looked at again. A line
   names what doesn't count.

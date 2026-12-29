@@ -334,6 +334,45 @@ fn a_text_runs_again_after_changes_above_it() {
             "--here",
             "theorem T.bar (_ : T) : 2 = 2 := rfl",
         ),
+        // A theorem that brings something else into the file, or whose name does.
+        (
+            "where",
+            "theorem foo : True := trivial\nwhere aux : Nat → Nat\n  | 0 => 0\n  | n+1 => aux n\n--here\n\
+             def g (n : Nat) := foo.aux n\ntheorem t : g 3 = 0 := by exact rfl\n"
+                .into(),
+            "--here",
+            "  termination_by n => n",
+        ),
+        (
+            "let-rec",
+            "theorem foo : True := by\n  let rec aux : Nat → Nat\n  | 0 => 0\n  | n+1 => aux n\n  --here\n  exact trivial\n\
+             def g (n : Nat) := foo.aux n\ntheorem t : g 3 = 0 := by exact rfl\n"
+                .into(),
+            "--here",
+            "termination_by n => n",
+        ),
+        (
+            "macro-rec",
+            "macro \"adds \" n:num : tactic => `(tactic| (let rec $(Lean.mkIdent `aux):ident : Nat := $n; exact trivial))\n\
+             theorem foo : True := by adds 5\ndef g := foo.aux\ntheorem t : g = 5 := by exact rfl\n"
+                .into(),
+            "adds 5",
+            "adds 6",
+        ),
+        (
+            "macro-new",
+            "macro \"adds \" n:num : tactic => `(tactic| (let rec $(Lean.mkIdent `aux):ident : Nat := $n; exact trivial))\n\
+             def aux := 4\ntheorem foo : True := by trivial\nnamespace foo\ntheorem t : 4 = 4 := (rfl : aux = 4)\nend foo\n"
+                .into(),
+            "by trivial",
+            "by adds 5",
+        ),
+        (
+            "namespace",
+            "theorem X.foo : True := trivial\ntheorem t : 1 = 1 := by\n  open X in exact rfl\n".into(),
+            "X.foo",
+            "Y.foo",
+        ),
         ("recursion", [HELPER, recursion!(), computed!()].concat(), HELPER, STUCK_HELPER),
         (
             "dot",
@@ -409,4 +448,66 @@ fn proofs_are_reused_after_harmless_changes() {
     twins.edit(&[("B", &b.replace("1 = 1", "2 = 2"))]);
     twins.run(&["stop"]);
     assert_eq!(used(&twins), ["s", "t"]);
+}
+
+/// What a proof's text adds to the file is missing if the finished proof takes its place, so then the text always runs.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn helpers_with_a_name_stay() {
+    let slow = "have : ∀ x y : Fin 60, x + y = y + x := by decide";
+    let function = "Nat → Nat\n    | 0 => 1\n    | n+1 => h n";
+    let mut failed = Vec::new();
+    for (name, text) in [
+        (
+            "function",
+            format!(
+                "theorem foo : True := by\n  let rec h : {function}\n  {slow}\n  exact trivial\ndef g (n : Nat) := foo.h n\n"
+            ),
+        ),
+        (
+            "theorem",
+            format!(
+                "theorem foo : 1 = 1 := by\n  let rec h (n : Nat) : n = n := rfl\n  {slow}\n  exact h 1\n\
+                 theorem g (n : Nat) : n = n := foo.h n\n"
+            ),
+        ),
+        (
+            "unused",
+            format!(
+                "theorem foo : 1 = 1 := by\n  let rec h (n : Nat) : n = n := rfl\n  {slow}\n  exact rfl\n\
+                 theorem g (n : Nat) : n = n := foo.h n\n"
+            ),
+        ),
+        (
+            "where",
+            format!(
+                "theorem foo : True := by\n  {slow}\n  trivial\nwhere h : {function}\ndef g (n : Nat) := foo.h n\n"
+            ),
+        ),
+        (
+            "term",
+            format!(
+                "theorem foo : 1 = 1 := by\n  {slow}\n  exact (let rec h (n : Nat) : n = n := rfl; rfl)\n\
+                 theorem g (n : Nat) : n = n := foo.h n\n"
+            ),
+        ),
+    ] {
+        let text = |up: &str| format!("set_option maxRecDepth 10000\ntheorem up : 1 = 1 := {up}\n{text}");
+        let twins = Twins::new(&format!("helpers-{name}"), &[("B", &text("rfl"))]);
+        assert!(twins.is_right(), "{name}");
+        for (step, up, command) in [
+            ("first check", "rfl", "check"),
+            ("known", "by rfl", "check"),
+            ("first build", "rfl", "build"),
+            ("replay", "by rfl", "build"),
+            ("built", "by exact rfl", "check"),
+        ] {
+            twins.edit(&[("B", &text(up))]);
+            let (code, output) = twins.run(&[command, "--strict", "P/B.lean"]);
+            if code != 0 {
+                failed.push(format!("{name}, {step}: {output}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
