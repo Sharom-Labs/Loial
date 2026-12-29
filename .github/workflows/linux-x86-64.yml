@@ -1,0 +1,72 @@
+name: Linux on x86-64
+
+# Builds the wheel for Linux on x86-64, uses it in a new project, and runs the tests. It publishes nothing.
+on:
+  workflow_dispatch:
+  push:
+    branches: [linux-x86-64]
+
+permissions:
+  contents: read
+
+env:
+  # The wheel is built from this release.
+  RELEASE: v0.1.0
+
+jobs:
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install uv and elan
+        run: |
+          pipx install uv
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          # The release's own script doesn't know this system. In dist, which Git ignores, this one doesn't count as a change.
+          mkdir -p dist ../new
+          cp scripts/build_packages.sh dist/
+          cp scripts/try_package.sh ../new/
+          git checkout -q "$RELEASE"
+          sh dist/build_packages.sh wheel
+          rm dist/build_packages.sh
+          sha256sum dist/*
+      - name: Check
+        run: |
+          pipx run twine check --strict dist/*
+          mkdir ../unpacked && unzip -q dist/*.whl -d ../unpacked
+          ! grep -rlE '/home/|/Users/' ../unpacked
+          # A system with glibc 2.17
+          docker run --rm -v "$(realpath ../unpacked):/w:ro" quay.io/pypa/manylinux2014_x86_64 \
+            sh -c 'cp /w/*.data/scripts/loial /tmp/loial && chmod +x /tmp/loial && /tmp/loial --version'
+      - name: Use it in a new project
+        run: ../new/try_package.sh dist/*.whl 4.36.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build the worker
+        run: lake build loial-worker
+        working-directory: worker
+      - name: Test
+        # One test needs Mathlib.
+        run: cargo test --release --workspace --no-fail-fast -- --include-ignored --test-threads=1
