@@ -143,6 +143,13 @@ impl Project {
         command.output().unwrap().status.success()
     }
 
+    /// What Lean writes for importers of a file with this text. The project's own files stay as they are.
+    fn visible_part(&self, text: &str) -> Vec<u8> {
+        self.write(".lake/visible.lean", text);
+        self.run("lake", &["env", "lean", "-o", ".lake/visible.olean", ".lake/visible.lean"]);
+        std::fs::read(self.path(".lake/visible.olean")).unwrap()
+    }
+
     /// The exit code and the output.
     fn check(&self, arguments: &[&str]) -> (i32, String) {
         read(self.loial(&[&["check", "--strict"], arguments].concat()).output().unwrap())
@@ -375,9 +382,12 @@ fn changes_in_imports_are_seen() {
     project.write_module("Base", &BASE.replace("by decide\n\nprivate", "(by decide)\n\nprivate"));
     let output = project.expect(&["Small/Base.lean"], 0, &["anew"]);
     assert!(!output.contains("importer"), "{output}");
-    // But `simp` lets Lean write down an equation of `three`, which importers could notice.
-    project.write_module("Base", &BASE.replace("decide\n\nprivate", "simp [three]\n\nprivate"));
-    project.expect(&["Small/Base.lean"], 0, &["3 importers"]);
+    // But `simp` lets Lean up to 4.37 write down an equation of `three`, which importers could notice.
+    let with_simp = BASE.replace("decide\n\nprivate", "simp [three]\n\nprivate");
+    let shows = project.visible_part(&with_simp) != project.visible_part(BASE);
+    project.write_module("Base", &with_simp);
+    let output = project.expect(&["Small/Base.lean"], 0, &[if shows { "3 importers" } else { "anew" }]);
+    assert_eq!(output.contains("importer"), shows, "{output}");
     // An error in an import.
     project.write_module("Base", &BASE.replace("0 < three := by decide", "0 < three := by omega"));
     project.expect(&[LEAF_FILE], 1, &["Small.Base"]);

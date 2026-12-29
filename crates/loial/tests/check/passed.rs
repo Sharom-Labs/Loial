@@ -91,6 +91,10 @@ fn try_each(name: &str, cases: &[(&str, &str, &str, &str, Then)]) {
     let twins = tools(name);
     for (file, first, second, goal, then) in cases {
         let rest = format!("section\n\neither\n{first}\nor_else\n{second}\nend_either\n\n{goal}\n\nend");
+        twins.edit(&[(file, &text(0, false, &rest))]);
+        if goal.contains("Acc.rec") && !twins.computes_from_proof(file, file) {
+            continue;
+        }
         settle(&twins, file, &rest);
         assert!(has(&skipped(&twins, file), "goal"), "{file}");
         twins.edit(&[(file, &text(2, true, &rest))]);
@@ -229,43 +233,51 @@ fn a_rejected_proof_has_not_passed() {
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn changes_in_imports_ask_the_kernel_again() {
-    let twins = tools("above");
     let accessible = "theorem accessible (n : Nat) : Acc (fun _ _ : Nat => False) n :=";
     let deep =
         "noncomputable def deep : Nat :=\n  Acc.rec (motive := fun _ _ => Nat) (fun _ _ _ => 5) (accessible 0)\n";
     let good = format!("{accessible}\n  ⟨_, fun _ h => h.elim⟩\n\n{deep}");
     let stuck = format!("{accessible}\n  Classical.byContradiction fun h => h ⟨_, fun _ h => h.elim⟩\n\n{deep}");
+    // Only the kernel looks at the proof. What the definition says is seen without it, too.
+    let value = |value: usize| format!("noncomputable def deep : Nat := {value}\n");
+    let changes = [("a proof two files above", good, stuck), ("a definition two files above", value(5), value(6))];
     let theorem = format!("theorem {}", GOAL.split("theorem ").nth(1).unwrap());
-    twins.edit(&[
-        ("Deep", &good),
-        ("Near", "import P.Deep\n\nnoncomputable def near : Nat := deep\n"),
-        ("Extra", "import P.Near\n"),
-    ]);
     let file = |edit, imports: &str| {
         let text = text(edit, false, &theorem);
         text.replacen("import P.Tools\n", &format!("import P.Tools\n{imports}\n"), 1)
     };
     let near = "import P.Near";
-    let settled = |start: usize| {
-        for edit in start..start + 3 {
-            twins.edit(&[("Goal", &file(edit, near))]);
-            let skipped = skipped(&twins, "Goal");
-            assert!(edit < start + 2 || has(&skipped, "goal"), "{skipped:?}");
+    for (number, (name, good, other)) in changes.iter().enumerate() {
+        let twins = tools(&format!("above-{number}"));
+        twins.edit(&[
+            ("Deep", good),
+            ("Near", "import P.Deep\n\nnoncomputable def near : Nat := deep\n"),
+            ("Extra", "import P.Near\n"),
+            ("Goal", &file(0, near)),
+        ]);
+        if good.contains("Acc.rec") && !twins.computes_from_proof(name, "Goal") {
+            continue;
         }
-    };
-    settled(0);
-    // The proof of a theorem two files above. Only the kernel looks at it.
-    twins.edit(&[("Deep", &stuck), ("Goal", &file(3, near))]);
-    for _ in 0..2 {
-        let output = twins.expect("Goal", &[], 1, Agrees);
-        assert!(output.contains("error in goal"), "{output}");
+        let settled = |start: usize| {
+            for edit in start..start + 3 {
+                twins.edit(&[("Goal", &file(edit, near))]);
+                let skipped = skipped(&twins, "Goal");
+                assert!(edit < start + 2 || has(&skipped, "goal"), "{name}: {skipped:?}");
+            }
+        };
+        settled(0);
+        twins.edit(&[("Deep", other), ("Goal", &file(3, near))]);
+        for _ in 0..2 {
+            let output = twins.expect("Goal", &[], 1, Agrees);
+            assert!(output.contains("error in goal"), "{output}");
+        }
+        twins.edit(&[("Deep", good), ("Goal", &file(4, near))]);
+        assert!(skipped(&twins, "Goal").is_empty());
+        settled(5);
+        // Another file among the imports, although it changes nothing.
+        twins.edit(&[("Goal", &file(9, "import P.Near\nimport P.Extra"))]);
+        assert!(skipped(&twins, "Goal").is_empty());
     }
-    twins.edit(&[("Deep", &good), ("Goal", &file(4, near))]);
-    assert!(skipped(&twins, "Goal").is_empty());
-    settled(5);
-    // Another file among the imports, although it changes nothing.
-    twins.edit(&[("Goal", &file(9, "import P.Near\nimport P.Extra"))]);
-    assert!(skipped(&twins, "Goal").is_empty());
 }
 
 /// The project's options and the arguments for Lean.

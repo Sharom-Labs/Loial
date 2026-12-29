@@ -4,6 +4,7 @@
 use crate::common::settings::{end, isolated, usual_settings};
 use crate::read;
 use serde_json::json;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -68,6 +69,22 @@ impl Twins {
     /// Lake builds in Loial's folder, too.
     pub fn build(&self, target: &str) {
         assert!(self.lake(&self.folders[0], target), "{target}");
+    }
+
+    /// Whether Lean computes data from a proof in P.`file`, as the case with this name needs it. From 4.37 on, no text was found in
+    /// which the kernel looks into a proof for that: not with `Acc`, an equation, a structure such as `And`, or a type whose index
+    /// says what the data is. Then the case is left out.
+    pub fn computes_from_proof(&self, name: &str, file: &str) -> bool {
+        if self.lake(&self.folders[1], &format!("P.{file}")) {
+            return true;
+        }
+        let toolchain = std::fs::read_to_string(self.folders[1].join("lean-toolchain")).unwrap();
+        let is_expected = !["v4.35.", "v4.36."].iter().any(|version| toolchain.contains(version));
+        assert!(is_expected, "Lean rejects the first text of {name}");
+        // `println!` would show nothing if the test passes.
+        let text = format!("left out, because this version of Lean doesn't compute from a proof: {name}\n");
+        std::io::stderr().write_all(text.as_bytes()).unwrap();
+        false
     }
 
     pub fn check(&self, arguments: &[&str]) -> (i32, String) {
