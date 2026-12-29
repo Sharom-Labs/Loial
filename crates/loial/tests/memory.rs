@@ -57,7 +57,9 @@ fn everything_finishes_with_far_too_little_memory() {
     let root = folder.add("one", 4);
     let (code, output) = run(&folder, &root, &["build", "-j", "3"]);
     assert_eq!(code, 0, "{output}");
-    assert!(output.contains("a single file needs more memory than the limit"), "{output}");
+    // Which one depends on time: the first is only said if the memory is measured while one file runs, and these are done quickly.
+    let says = ["a single file needs more memory than the limit", "MB of memory are left for this build"];
+    assert!(says.iter().any(|text| output.contains(text)), "{output}");
     let file = root.join("P/F1.lean");
     let text = std::fs::read_to_string(&file).unwrap();
     for (addition, expected) in
