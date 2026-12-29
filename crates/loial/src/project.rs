@@ -3,7 +3,7 @@
 //! Everything is compared by content. A file is read again only if the system reports another size, time, or inode.
 
 use crate::header::{Header, parse_header};
-use crate::interface::{Outputs, Record};
+use crate::interface::{Outputs, Record, Sorry};
 use crate::lake::source_hash;
 use crate::notes::{self, Faulty};
 use serde_json::{Value, json};
@@ -34,6 +34,8 @@ pub struct Source {
     /// Something in the text takes away what Lake's record of a compiled file would say: another file can be a part of
     /// it, or warnings about `sorry` can be switched off.
     pub hides_something: bool,
+    /// The text has a word that puts in a `sorry`, or the name of the option that switches off the warning. It can be in a comment.
+    pub can_hide_sorry: bool,
     /// The text has the name of the option that keeps proofs from the kernel. Nothing in the compiled file tells.
     pub names_kernel_skip: bool,
     /// The file can have a macro that includes another file wherever it is used.
@@ -63,7 +65,7 @@ pub struct Cache {
 type KnownFaulty = ([Option<Stamp>; 2], Vec<String>, Arc<Faulty>);
 
 /// Which version of `Cache::write` has made a file.
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 /// With fewer new ones, reading them again is cheaper than writing all of them down.
 const WORTH_WRITING: usize = 200;
 
@@ -84,6 +86,16 @@ fn hides_something(text: &str) -> bool {
     text.contains("include_str") || text.contains("warn.sorry") || text.contains("set_option") && text.contains('«')
 }
 
+fn can_hide_sorry(text: &str) -> bool {
+    let is_letter = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    let is_word = |word: &str| {
+        text.match_indices(word)
+            .any(|(start, _)| !text[..start].ends_with(is_letter) && !text[start + word.len()..].starts_with(is_letter))
+    };
+    // The first also finds `warn.sorry`.
+    text.contains("sorry") || is_word("admit") || is_word("stop")
+}
+
 impl Cache {
     pub fn source(&self, path: &Path) -> Result<Arc<Source>, String> {
         let problem = |problem: &dyn std::fmt::Display| format!("{}: {problem}", path.display());
@@ -100,6 +112,7 @@ impl Cache {
             bytes: text.len() as u64,
             header,
             hides_something: hides_something(&text),
+            can_hide_sorry: can_hide_sorry(&text),
             names_kernel_skip: text.contains(KERNEL_SKIP),
             can_pass_on_includes: text.contains("include_str")
                 && ["macro", "notation", "syntax", "elab"].iter().any(|word| text.contains(word)),
@@ -172,8 +185,16 @@ impl Cache {
         self.unwritten.store(0, Ordering::Relaxed);
         let (Ok(records), Ok(hashes)) = (self.records.lock(), self.hashes.lock()) else { return };
         let records = records.iter().filter_map(|(path, (stamp, record))| {
-            let Record { inputs, outputs, has_sorry } = &**record.as_ref()?;
-            Some(json!([path.to_str()?, stamp, inputs, outputs.parts, outputs.ilean, outputs.c, has_sorry]))
+            let Record { inputs, outputs, sorry } = &**record.as_ref()?;
+            Some(json!([
+                path.to_str()?,
+                stamp,
+                inputs,
+                outputs.parts,
+                outputs.ilean,
+                outputs.c,
+                sorry_to_number(*sorry)
+            ]))
         });
         let hashes =
             hashes.iter().filter_map(|(path, (stamp, text))| Some(json!([path.to_str()?, stamp, text.as_deref()?])));
@@ -192,10 +213,27 @@ fn stamp_from_json(value: &Value) -> Option<Stamp> {
     Some((value[0].as_u64()?, value[1].as_u64()?, value[2].as_i64()?, value[3].as_i64()?))
 }
 
+fn sorry_to_number(sorry: Sorry) -> u64 {
+    match sorry {
+        Sorry::NotNamed => 0,
+        Sorry::Named => 1,
+        Sorry::MayBeHidden => 2,
+    }
+}
+
+fn sorry_from_number(value: &Value) -> Option<Sorry> {
+    match value.as_u64()? {
+        0 => Some(Sorry::NotNamed),
+        1 => Some(Sorry::Named),
+        2 => Some(Sorry::MayBeHidden),
+        _ => None,
+    }
+}
+
 fn take_record(cache: &Cache, entry: &Value) -> Option<()> {
     let parts = entry[3].as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<_>>>()?;
     let outputs = Outputs { parts, ilean: entry[4].as_u64()?, c: entry[5].as_u64()? };
-    let record = Record { inputs: entry[2].as_u64()?, outputs, has_sorry: entry[6].as_bool()? };
+    let record = Record { inputs: entry[2].as_u64()?, outputs, sorry: sorry_from_number(&entry[6])? };
     keep(&cache.records, Path::new(entry[0].as_str()?), stamp_from_json(&entry[1])?, Some(Arc::new(record)));
     Some(())
 }
@@ -279,7 +317,17 @@ pub fn module_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cache, similar_names};
+    use super::{Cache, can_hide_sorry, similar_names};
+
+    #[test]
+    fn words_that_can_hide_a_sorry_are_found() {
+        for text in ["set_option warn.sorry false", "warn.«sorry»", "by admit", "by\n  stop\n  simp", "·stop"] {
+            assert!(can_hide_sorry(text), "{text}");
+        }
+        for text in ["theorem admits : True := trivial", "range.stops", "nonstop", "stop'"] {
+            assert!(!can_hide_sorry(text), "{text}");
+        }
+    }
 
     #[test]
     fn what_was_written_down_counts_only_for_the_same_file() {

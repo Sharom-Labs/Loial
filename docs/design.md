@@ -922,6 +922,10 @@ has to find out for all files of the project, whoever has built them. Its answer
   written down an axiom that no file of the project explains in this way, the declaration that rests on it is named.
 - Nothing is left of an `example`. Lean's warning tells of `sorry` there, so the worker keeps the warning on for examples, and a file
   that Lake has built is checked again if its text or its options mention `warn.sorry`.
+- `lean` follows the file, so where it checks for a build, that warning can be off. If a worker has sent it the file because of a `sorry`
+  that isn't in the text, and nothing was replayed, then a `sorry` is there once `lean` finds no error, and the build names it. For
+  other files, a build can't tell. If one has `sorry`, `admit`, `stop`, or `warn.sorry`, or its options have the last, and no message or
+  axiom explains that, it doesn't count as proved. Loial writes both into the log of Lake's record, so later builds know it, too.
 
 Until ce88282, builds didn't look at packages, and searched only the last of the three parts of a file with `module`. But a later part
 refers to names in an earlier one. The warning in Lean's log still showed that there was a `sorry`, but not if `warn.sorry` was off.

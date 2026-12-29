@@ -218,8 +218,67 @@ pub struct Record {
     /// `Inputs::hash` at that time.
     pub inputs: u64,
     pub outputs: Outputs,
-    /// Lean has warned that something isn't proved.
-    pub has_sorry: bool,
+    pub sorry: Sorry,
+}
+
+/// What Lean's messages say of `sorry`. For an `example`, nothing else does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sorry {
+    NotNamed,
+    Named,
+    /// Only `lean` could check the file, and it can have been silent.
+    MayBeHidden,
+}
+
+/// The start of Lean's warning.
+const SORRY_WARNING: &str = "declaration uses `";
+/// The start of the note that Loial puts beside Lean's messages, for later builds.
+const HIDDEN_SORRY_NOTE: &str = "`sorry` may be hidden here: ";
+
+impl Sorry {
+    fn in_messages<'a>(messages: impl Iterator<Item = &'a str>) -> Sorry {
+        let mut found = Sorry::NotNamed;
+        for message in messages {
+            if message.contains(SORRY_WARNING) {
+                return Sorry::Named;
+            }
+            if message.contains(HIDDEN_SORRY_NOTE) {
+                found = Sorry::MayBeHidden;
+            }
+        }
+        found
+    }
+
+    /// What is to be added to the messages of `lean` for a file without errors. A worker keeps the warning on for each
+    /// `example`, but `lean` follows the file. `was_seen`: a worker has seen a `sorry` that isn't in the text, and as `lean` has no
+    /// error, it isn't what is left of one. `can_be_silent`: the file or the options can hide one.
+    pub fn missing_message(messages: &[Value], was_seen: bool, can_be_silent: bool) -> Option<Value> {
+        let texts = messages.iter().filter_map(|message| message["data"].as_str());
+        if Sorry::in_messages(texts) == Sorry::Named {
+            return None;
+        }
+        let (severity, text) = if was_seen {
+            ("warning", format!("{SORRY_WARNING}sorry`, and the warning about it is off"))
+        } else if can_be_silent {
+            // As a warning, it would stop `lake build --wfail` for a word in a comment.
+            let reason = "only `lean` could check this file, and the warning about `sorry` can be off";
+            ("information", format!("{HIDDEN_SORRY_NOTE}{reason}"))
+        } else {
+            return None;
+        };
+        Some(json!({"severity": severity, "data": text, "pos": {"line": 1, "column": 0}}))
+    }
+
+    /// Why the file doesn't count as proved, if no declaration explains it.
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Sorry::NotNamed => None,
+            Sorry::Named => Some("`sorry` in a command without a name"),
+            Sorry::MayBeHidden => Some(
+                "a possibly hidden `sorry`: only `lean` could check the file, and the warning about `sorry` can be off",
+            ),
+        }
+    }
 }
 
 impl Record {
@@ -233,9 +292,9 @@ impl Record {
         }
         (parts.len() == 1 || parts.len() == PARTS.len()).then_some(())?;
         let outputs = Outputs { parts, ilean: hash(&outputs["i"])?, c: hash(&outputs["c"])? };
-        let mut messages = record["log"].as_array().into_iter().flatten().filter_map(|entry| entry["message"].as_str());
-        let has_sorry = messages.any(|message| message.contains("declaration uses `"));
-        Some(Record { inputs: hash(&record["depHash"])?, outputs, has_sorry })
+        let messages = record["log"].as_array().into_iter().flatten().filter_map(|entry| entry["message"].as_str());
+        let sorry = Sorry::in_messages(messages);
+        Some(Record { inputs: hash(&record["depHash"])?, outputs, sorry })
     }
 
     /// The record in Lake's format. `log` has what Lake shows when it meets the module again.

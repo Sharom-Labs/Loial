@@ -415,7 +415,7 @@ where
   if let some reason := lostError? final.env found (collectCommandLints snapshots none #[]) inputCtx.inputString then
     if !keeps then
       releaseCaches final.env
-    return answer.mergeObj (json% { "ok": false, "refused": $(reason), "needsLean": true })
+    return answer.mergeObj (json% { "ok": false, "refused": $(reason), "needsLean": true, "hasUnwrittenSorry": true })
   let mut env := final.env
   for task in lateLintEntries snapshot final do
     env := Linter.codeQualityLogExt.modifyState env (· ++ task.get)

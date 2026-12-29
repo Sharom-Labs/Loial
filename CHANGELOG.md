@@ -25,6 +25,8 @@ These are the changes since the last published commit, ce88282:
 
 ### Fixed
 
+- **`loial build` could miss a `sorry` in an `example`** where `lean` checks the file and `warn.sorry` is off, for example behind a macro or
+  with an `initialize` in an import. It is named now, and where Loial can't tell, it says so and `--strict` rejects the file.
 - **`loial build` could miss a `sorry`.** In a file with `module` in which `warn.sorry` is off, a declaration with `sorry` wasn't
   reported, neither for the file nor for those that import it, so the build said "finished" with exit code 0, also with `--strict`.
   `loial check` reported it. If the warning was on, `loial build` reported the file without the name of the declaration.

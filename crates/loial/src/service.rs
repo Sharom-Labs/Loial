@@ -12,7 +12,7 @@ use crate::cores::{Rank, SharedCores};
 use crate::experiment::recording_to_json;
 use crate::header::parse_header;
 use crate::hints::hints;
-use crate::interface::{Inputs, PARTS, Record};
+use crate::interface::{Inputs, PARTS, Record, Sorry};
 use crate::lake::{Trace, hash_of_bytes, hash_of_file, source_hash};
 use crate::memory::limit_for_worker;
 use crate::module_graph::relative_module_path;
@@ -693,7 +693,7 @@ impl Service {
         for folder in folders.filter(|_| plan.is_open(module)).filter(is_usable) {
             if let Some(record) = plan.record(module, folder, &self.cache)
                 && record.inputs == inputs.hash
-                && !record.has_sorry
+                && record.sorry == Sorry::NotNamed
                 && let Some(paths) = plan.locate(module, folder, &record, &self.cache)
             {
                 let parts = record.outputs.parts.clone();
@@ -719,7 +719,7 @@ impl Service {
             std::iter::once(None).chain(others).filter_map(|folder| plan.record(module, folder, &self.cache));
         let fits = |record: &Arc<Record>| {
             (record.inputs == inputs.hash || !is_own && plan.library(module).has_targets)
-                && !(is_own && (record.has_sorry || !plan.is_open(module)))
+                && !(is_own && (record.sorry != Sorry::NotNamed || !plan.is_open(module)))
         };
         let record = records.find(fits).map(|record| record.outputs.parts.clone());
         record.or_else(|| self.made_version(check, module, inputs).map(|made| made.interface.parts))

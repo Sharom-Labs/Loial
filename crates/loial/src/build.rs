@@ -11,7 +11,7 @@ use crate::changes::{Changes, others_text};
 use crate::cores::{Cores, Rank, SharedCores};
 use crate::experiment::{Recorded, import_to_json, recording_to_json, recordings_from_answer};
 use crate::header::Import;
-use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, hash_path};
+use crate::interface::{Inputs, Interface, Outputs, PARTS, Record, Sorry, hash_path};
 use crate::lake::{hash_of_bytes, mix_all, source_hash, string_hash};
 use crate::memory::{self, Pressure};
 use crate::module_graph::relative_module_path;
@@ -330,6 +330,8 @@ struct Build<'request> {
     /// Built files for which another checkout has recordings, by the way in which it has computed fingerprints.
     others: BTreeMap<u64, usize>,
     for_lean: Vec<usize>,
+    /// Files in which a worker has seen a `sorry` that isn't in the text. It is real if `lean` has no error for the file.
+    with_unwritten_sorry: HashSet<usize>,
     /// For everything that Loial writes for itself.
     folder: PathBuf,
     log: File,
@@ -502,6 +504,7 @@ fn build_with(
         turns: HashMap::new(),
         others: BTreeMap::new(),
         for_lean: Vec::new(),
+        with_unwritten_sorry: HashSet::new(),
         folder,
         log,
         summary: Summary::default(),
@@ -1404,6 +1407,19 @@ impl Build<'_> {
             if let Some(reason) = details["refused"].as_str() {
                 self.write_log(&json!({"step": "refused", "module": self.name(check.module), "problem": reason}))?;
                 let needs_lean = details["needsLean"] == true;
+                if details["hasUnwrittenSorry"] == true {
+                    if details["replayed"].as_u64().is_some_and(|count| count > 0) {
+                        // It can come from a replayed proof, and then the file has none.
+                        let Some(text) = self.text_of(check.module) else { continue };
+                        let (check, request) = self.start_check(&kind, check.module, Some(Vec::new()), &text)?;
+                        running.push(check);
+                        if let Err(problem) = worker.send(&request) {
+                            break Err(problem);
+                        }
+                        continue;
+                    }
+                    self.with_unwritten_sorry.insert(check.module);
+                }
                 if needs_lean && self.needs_helpers(check.module, details)? {
                     continue;
                 }
@@ -1959,8 +1975,8 @@ impl Build<'_> {
         let explained = axioms_in(found.iter().map(|found| &found.own));
         for (CompiledFile { module, .. }, found) in files.into_iter().zip(found) {
             let reason = refusal(&found.settled(&explained), &self.request.settings.axioms);
-            let has_sorry = self.plan.record(module, None, &self.cache).is_some_and(|record| record.has_sorry);
-            let unnamed = || has_sorry.then(|| "`sorry` in a command without a name".to_string());
+            let record = self.plan.record(module, None, &self.cache);
+            let unnamed = || record.and_then(|record| record.sorry.reason()).map(String::from);
             let reasons: Vec<String> =
                 reason.or_else(unnamed).into_iter().chain(self.plan.kernel_skip(module)).collect();
             if !reasons.is_empty() {
@@ -2103,7 +2119,7 @@ impl Build<'_> {
         self.memory_limit(at_once as u64 * MEMORY_OF_LEAN);
         let results = in_parallel(&modules, at_once, |&module| self.run_lean(module, &artifacts, &processes));
         for (module, result) in modules.into_iter().zip(results) {
-            let (is_accepted, messages, usage) = result?;
+            let (is_accepted, mut messages, usage) = result?;
             self.summary.checked_by_lean += 1;
             self.summary.processor_time += usage.processor_time;
             self.summary.peak_private_bytes = self.summary.peak_private_bytes.max(usage.peak_private_bytes);
@@ -2112,6 +2128,13 @@ impl Build<'_> {
                 self.fail(module, Some(CHANGED.into()), Vec::new());
                 continue;
             };
+            if is_accepted {
+                let was_seen = self.with_unwritten_sorry.contains(&module);
+                let is_argument = |argument: &String| argument.contains("warn.sorry");
+                let can_be_silent =
+                    self.plan.can_hide_sorry(module) || self.request.settings.arguments.iter().any(is_argument);
+                messages.extend(Sorry::missing_message(&messages, was_seen, can_be_silent));
+            }
             let inputs = self.inputs(module)?;
             let name = self.name(module).to_string();
             let milliseconds = self.notes.get(&name).map_or(0, |note| note.milliseconds);

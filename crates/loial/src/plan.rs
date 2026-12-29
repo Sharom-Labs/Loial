@@ -392,10 +392,12 @@ impl Plan {
     /// Whether a compiled file says everything that its text says.
     pub fn is_open(&self, module: usize) -> bool {
         let library = self.library(module);
-        !self.modules[module].source.hides_something
-            && !self.sees_includes[module]
-            && !library.options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
-            && !library.all_arguments().iter().any(|argument| argument.contains("warn.sorry"))
+        !self.modules[module].source.hides_something && !self.sees_includes[module] && !sets_sorry_warning(library)
+    }
+
+    /// Whether `lean` can be silent about a `sorry` in this file. A macro of another file that hides one isn't noticed.
+    pub fn can_hide_sorry(&self, module: usize) -> bool {
+        self.modules[module].source.can_hide_sorry || sets_sorry_warning(self.library(module))
     }
 
     /// Files of packages whose private declarations a file of the project can use: through `import all`, from file to file. Each
@@ -484,4 +486,9 @@ impl OwnImports {
 fn is_part_of_lean(workspace: &Workspace, module: &str) -> bool {
     let path = relative_module_path(module, "olean");
     ["lib/lean", "lib/lean/lake"].iter().any(|folder| workspace.system_root.join(folder).join(&path).is_file())
+}
+
+fn sets_sorry_warning(library: &Library) -> bool {
+    library.options.iter().any(|(name, ..)| name.ends_with("warn.sorry"))
+        || library.all_arguments().iter().any(|argument| argument.contains("warn.sorry"))
 }

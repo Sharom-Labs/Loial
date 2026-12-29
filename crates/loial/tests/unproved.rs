@@ -250,6 +250,60 @@ fn settings_dont_hide_it() {
     }
 }
 
+/// `lean` checks a file that needs an unknown `initialize` of an import, and one in which a worker sees a `sorry` that isn't in the
+/// text. Where the warning is off, `lean` says nothing.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn a_sorry_without_a_name_is_named_where_lean_checks() {
+    let worktrees = Worktrees::new("silent");
+    let worktree = worktrees.add("one", json!({}));
+    let quiet_macro = "macro \"ex\" : command => `(set_option warn.sorry false in example : 1 = 2 := sorry)\nex\n";
+    let option_before = "macro \"ex\" : command => `(example : 1 = 2 := sorry)\nset_option warn.sorry false\nex\n";
+    let initializer = "import Lean\ninitialize counter : IO.Ref Nat ← IO.mkRef 0\n";
+    let files = [
+        ("Macro", quiet_macro.to_string(), EXAMPLE),
+        ("Before", option_before.to_string(), EXAMPLE),
+        ("After", format!("{quiet_macro}theorem last : True := trivial\n"), EXAMPLE),
+        ("State", initializer.to_string(), ""),
+        ("Direct", "import Small.State\nset_option warn.sorry false in\nexample : 1 = 2 := sorry\n".into(), EXAMPLE),
+        ("Behind", format!("import Small.State\n{quiet_macro}"), EXAMPLE),
+        (
+            "Stop",
+            "import Small.State\nset_option warn.«sorry» false\nexample : 1 = 2 := by\n  stop\n  rfl\n".into(),
+            EXAMPLE,
+        ),
+        (
+            "Theorem",
+            "import Small.State\nset_option warn.sorry false\ntheorem open_end : 1 = 2 := sorry\n".into(),
+            "open_end",
+        ),
+        ("Loud", "import Small.State\nexample : 1 = 2 := sorry\n".into(), EXAMPLE),
+        ("Good", "import Small.State\ntheorem good : 1 = 1 := rfl\n".into(), ""),
+        ("Empty", "import Lean\ntheorem empty : True := trivial\n".into(), ""),
+    ];
+    let cases: Vec<Case> = files.into_iter().map(|(name, text, expected)| Case(name.into(), text, expected)).collect();
+    for Case(name, text, _) in &cases {
+        worktree.write_module(name, text);
+    }
+    expect(&cases, &built(&worktree, &[]), "the first build");
+    expect(&cases, &built(&worktree, &[]), "nothing to do");
+    // One file at a time, in a worker that has seen others.
+    for _ in 0..2 {
+        std::fs::remove_dir_all(worktree.folder.join(".lake/build/lib")).unwrap();
+        for case in &cases {
+            let found = built(&worktree, &[&format!("Small/{}.lean", case.0)]);
+            let alone = [Case(case.0.clone(), case.1.clone(), case.2)];
+            expect(&alone, &found, "one file");
+            let is_named = found.contains_key(&case.0);
+            assert_eq!(is_named, !case.2.is_empty(), "{}", case.0);
+        }
+    }
+    for case in &cases {
+        let (code, answer) = run(&worktree, &["check", "--strict", &format!("Small/{}.lean", case.0)]);
+        assert_eq!(code, i32::from(!case.2.is_empty()), "{}: {answer}", case.0);
+    }
+}
+
 const LOOPS: usize = 9;
 
 /// `loial check` and `loial build` say the same about something that comes from a package, and as much as `#print axioms`.

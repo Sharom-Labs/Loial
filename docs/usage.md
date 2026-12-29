@@ -67,6 +67,10 @@ what depends on it. These things it doesn't notice:
 - **`sorry` in an `example` whose message something catches**, such as `#guard_msgs`. Nothing is left of an `example`, so only the message
   tells of it. Nothing can depend on it either. `sorry` in a theorem or a definition is always noticed. An additional axiom in an
   `example`, for example through `native_decide`, isn't noticed.
+- **`sorry` in an `example` that a macro of another file hides in a build**, if the macro also switches off `warn.sorry` and only `lean`
+  can check the file, for example because of an `initialize` in an import. Where the file itself has `sorry`, `admit`, `stop`, or
+  `warn.sorry`, and `lean` names none, the build says that a `sorry` may be hidden there, and `--strict` rejects that. The word can be in a
+  comment. `loial check` keeps the warning on.
 - **Proofs that were kept from the kernel in another way than by name.** With `--strict`, a file of the project that has the text
   `skipKernelTC` is refused, also in a comment. If a macro of a package sets this option, or if the package itself was built with it,
   Loial doesn't see that.
