@@ -183,18 +183,27 @@ private def proofIn (earlier : Earlier) (text : String) (position : String.Pos.R
   -- The text needn't name what is in the statement: `variable` can bring it in.
   if !(earlier.stillHolds (← getEnv) proof && earlier.stillHolds (← getEnv) statement) then
     return none
+  let holder? ← if canHold then addReusedProof info.levelParams name statement proof else pure none
+  -- Last, because nothing is reused if something above fails.
   reusedProofs.modify (·.push name)
-  if canHold then
-    if let some holder ← addReusedProof info.levelParams name statement proof then
-      return some (mkAppN holder locals)
-  return some (proof.beta locals)
+  return some <| match holder? with
+    | some holder => mkAppN holder locals
+    | none => proof.beta locals
 
 private def elabReusable : Term.TermElab := fun stx expected? => do
   -- The mark for Lean isn't part of the statement.
   let expected? := expected?.map fun expected => (annotation? `noImplicitLambda expected).getD expected
   if let some expected := (if debug.skipKernelTC.get (← getOptions) then none else expected?) then
+    -- The search for an earlier proof must not use up the limits for the text, nor fail because of them.
+    let heartbeats ← IO.getNumHeartbeats
+    let before ← Term.saveState
     for earlier in ← earlierVersions.get do
-      if let some proof ← proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected !stx[2].isMissing then
+      let find := proofIn earlier stx[0].getAtomVal (stx[0].getPos?.getD 0) expected !stx[2].isMissing
+      let proof? ← withCurrHeartbeats <| tryCatchRuntimeEx find fun _ => do
+        before.restore
+        return none
+      IO.setNumHeartbeats heartbeats
+      if let some proof := proof? then
         return proof
   Term.elabTerm stx[1] expected?
 

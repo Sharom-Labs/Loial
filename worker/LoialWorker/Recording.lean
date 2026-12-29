@@ -325,6 +325,36 @@ private def printAgain (stx : Syntax) (messages : Array BlockMessage) : CoreM Un
       fileName := ← getFileName, pos := place message.start, endPos := message.stop.map place
       severity := message.severity, data := .tagged message.kind (.ofFormat (.text message.text)) }
 
+/-- Everything about an elaboration that goes forwards and backwards. `Tactic.saveState` leaves out caches, traces, and numbers. -/
+private structure Moment where
+  core : Core.State
+  meta_ : Meta.State
+  term : Term.State
+  tactic : Tactic.State
+
+private def thisMoment : TacticM Moment :=
+  return { core := ← getThe Core.State, meta_ := ← getThe Meta.State, term := ← getThe Term.State, tactic := ← get }
+
+private def Moment.restore (moment : Moment) : TacticM Unit := do
+  set moment.core
+  set moment.meta_
+  set moment.term
+  set moment.tactic
+
+/--
+Runs what Lean wouldn't do here, so that Lean goes on as if nobody had done it. It has heartbeats of its own, and what it uses
+never counts for the text. If it doesn't work out, everything is as before. Lean's `try` lets a timeout and the limit for recursion
+through, which would then be errors of a file that Lean accepts. Only an interrupt has to go through.
+-/
+private def beside (keeps : Bool) (act : TacticM (Except String α)) : TacticM (Except String α) := do
+  let heartbeats ← IO.getNumHeartbeats
+  let before ← thisMoment
+  let result ← withCurrHeartbeats <| tryCatchRuntimeEx act fun _ => return .error "given up: a limit was reached, or something failed"
+  unless keeps && result matches .ok _ do
+    before.restore
+  IO.setNumHeartbeats heartbeats
+  return result
+
 /--
 Runs something, and returns all modules whose use Lean notes meanwhile. Lean notes each only once in a branch of the file, so for
 this time, the branch forgets what it had. Afterwards, everything is as without this function.
@@ -840,6 +870,13 @@ private def fingerprintTactic (stx : Syntax) : TacticM Fingerprint := do
       options := options.push s!"{name}={value}"
   return print.mix (fingerprintText (" ".intercalate (options.qsort (· < ·)).toList))
 
+/-- The fingerprints of a goal and of a text for it, and the variables of the goal. -/
+private def describe (stx : Syntax) (goal : MVarId) : TacticM (Except String (String × Fingerprint × Array Expr)) := do
+  match ← goal.withContext (closedStatement goal) with
+  | .ok (statement, locals, names) =>
+    return .ok (toString (← fingerprintKnownGoal statement names), ← fingerprintTactic stx, locals)
+  | .error reason => return .error reason
+
 /-- Stands for no goals. -/
 public def nothingLeft : String := "".pushn '0' 32
 
@@ -874,18 +911,11 @@ private def runBlock : Tactic := fun stx => do
   if !isInProof stx options || debug.skipKernelTC.get options then
     countReason "not recordable: not in the proof of a plain theorem that the kernel checks"
     throwUnsupportedSyntax
-  -- What Loial does here must not use up the limit for the text.
-  let heartbeats ← IO.getNumHeartbeats
-  let (statement, locals, names) ← match ← goal.withContext (closedStatement goal) with
-    | .ok closed => pure closed
-    | .error reason =>
-      countReason reason
-      IO.setNumHeartbeats heartbeats
-      throwUnsupportedSyntax
   let start ← IO.monoNanosNow
   let before ← getEnv
-  let goalText := toString (← fingerprintKnownGoal statement names)
-  let tacticText := toString (← fingerprintTactic stx)
+  let (goalText, tacticText, locals) ← match ← beside (keeps := true) (describe stx goal) with
+    | .ok (goalText, tactic, locals) => pure (goalText, toString tactic, locals)
+    | .error reason => countReason reason; throwUnsupportedSyntax
   let declaration := ((← Term.getDeclName?).getD .anonymous).toString
   let candidates := current.known[(goalText, tacticText)]?.getD []
   let (sameTheorem, others) := candidates.partition (·.2.declaration == declaration)
@@ -893,7 +923,7 @@ private def runBlock : Tactic := fun stx => do
   if candidates.isEmpty then
     countReason "searched: no recording for this goal and text"
   for (number, recording) in candidates.filter (·.2.kind == .proof) do
-    match ← goal.withContext (replay stx goal locals recording) with
+    match ← beside (keeps := true) (goal.withContext (replay stx goal locals recording)) with
     | .ok () =>
       addBlock stx (.inl number)
       setGoals []
@@ -904,7 +934,6 @@ private def runBlock : Tactic := fun stx => do
           reusedProofs.modify (·.push name)
       return
     | .error reason => countReason reason
-  IO.setNumHeartbeats heartbeats
   if replaysOnly then
     throwUnsupportedSyntax
   let start ← IO.monoNanosNow
@@ -912,20 +941,25 @@ private def runBlock : Tactic := fun stx => do
   let traces := (← getTraceState).traces.size
   let notes := (← getInfoTrees).size
   -- With snapshots for an editor, the messages would go there, and couldn't be counted.
-  let ((), uses) ← collectUses <|
-    Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
+  let heartbeats ← IO.getNumHeartbeats
+  let ((), uses) ← try collectUses <|
+      Term.withoutTacticIncrementality true <| withOptions (·.setBool insideBlock true) (evalTacticSeq stx)
+    catch problem =>
+      -- Now Lean runs the block in its own way, from the start.
+      IO.setNumHeartbeats heartbeats
+      throw problem
   let microseconds := ((← IO.monoNanosNow) - start) / 1000
   unless (← getUnsolvedGoals).isEmpty do
     countReason "not recorded: goals are left"
     return
   -- `trace "..."` becomes a message only at the end of the command.
-  let messages? ← if (← getTraceState).traces.size != traces then pure none else newMessages stx messages
-  let some messages := messages? | countReason "not recorded: the block has messages that can't be kept"
-  let heartbeats ← IO.getNumHeartbeats
-  let recorded ← match ← namesOf stx notes with
+  let hasTraces := (← getTraceState).traces.size != traces
+  let recorded ← beside (keeps := false) do
+    let some messages ← if hasTraces then pure none else newMessages stx messages
+      | return .error "not recorded: the block has messages that can't be kept"
+    match ← namesOf stx notes with
     | .ok names => goal.withContext (record stx goal locals before messages uses names notes)
-    | .error reason => pure (.error reason)
-  IO.setNumHeartbeats heartbeats
+    | .error reason => return .error reason
   match recorded with
   | .ok text =>
     addBlock stx (.inr { declaration, goal := goalText, tactic := tacticText, text, microseconds, kind := .proof, remaining := nothingLeft })

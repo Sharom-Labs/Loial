@@ -31,6 +31,8 @@ These are the changes since the last published commit, ce88282:
 - **`loial build` could lose the error of a `grind` that fails.** The build named the declaration as one with `sorry`, although there is
   none in the text. Now the tactic itself always runs. As a second check that depends on no tactic, Lean gets every file that has
   `sorry` in a proof but not in its text. Warnings of `simpa` were lost in the same way.
+- Tactics that need nearly all of `maxHeartbeats` could fail in Loial, because the search for something to record counted, too.
+- Recordings of single tactics (`--recordings searches`) from earlier versions aren't used anymore, because they could hide a warning.
 - **`loial build` didn't see what comes from a package.** If a theorem of the project used something of a downloaded package that rests
   on an axiom or on `sorry`, `loial build` said "finished", also with `--strict`. `loial check` reported it for the file itself, but not
   for files that import it. Now both say what `#print axioms` says.

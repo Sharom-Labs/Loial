@@ -416,6 +416,11 @@ that says nothing about the text, so Loial runs it. Helpers that the text would 
 be missing then. Lean makes them in the file that names them, and `loial build` always makes them again. This needs no
 files of its own, and works for the first check.
 
+**Limits are those of the proof.** What Loial does besides the text has heartbeats of its own, and if it reaches a limit, everything is as if
+it had never run. Lean's `try` lets such errors through, so they would become errors of the file. A tactic that Lean runs again after Loial
+starts with the same count. In `loial check`, a proof that could be reused but isn't stands two steps deeper than in Lean, so it can reach
+`maxRecDepth` a little earlier. That can only reject.
+
 To see the statement and the proof's text together, Loial wraps the text in a term of its own. The text runs if the
 earlier proof doesn't fit, and then it has to start as in plain Lean. Lean decides some things by the kind of the term,
 before it elaborates it: it introduces implicit variables, except for `by` and a few others, and it marks a theorem for

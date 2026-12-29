@@ -6,6 +6,7 @@
 mod common;
 
 use common::project::{Project, library};
+use loial::recordings::RecordingFile;
 
 /// A tactic with a goal that it proves, and one that it can't.
 const TACTICS: [(&str, &str, &str); 7] = [
@@ -91,4 +92,80 @@ fn a_hidden_sorry_is_looked_at_again() {
     project.write("P/B.lean", "theorem one : 1 = 1 := by\n  stop\n  rfl\n");
     let (_, text) = project.run(env!("CARGO_BIN_EXE_loial"), &["check", "P/B.lean"]);
     assert!(!text.contains("without earlier proofs"));
+}
+
+/// Proofs whose last step needs `h`, after a `simp` that has to go through a long statement.
+const COSTLY: [&str; 6] = [
+    "simpa using h",
+    "simp\n  exact h",
+    "simp_all",
+    "constructor\n  · simp\n  · simpa using h",
+    // The first way fails when it has done all of the work.
+    "first\n  | simpa using a\n  | simpa using h",
+    "first\n  | (simp; exact a)\n  | (simp; exact h)",
+];
+
+fn costly(proof: &str, limit: usize) -> String {
+    let parts: Vec<String> = (1..=250).map(|n| format!("f {n} (a + {n} + 0) = f {n} (a + {n})")).collect();
+    format!(
+        "set_option maxRecDepth 20000 in\nset_option maxHeartbeats {limit} in\ntheorem costly (f : Nat → Nat → Nat) (a : Nat) (h : f 0 a = 1) :\n    \
+         ({}) ∧ f 0 (a + 0) = 1 := by\n  {proof}\n",
+        parts.join(" ∧\n    ")
+    )
+}
+
+/// What Loial does besides the proof must not count for `maxHeartbeats`: with a limit that is just enough for Lean, it is enough.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn limits_are_those_of_the_proof() {
+    let project = Project::new("limits", &format!("defaultTargets = [\"P\"]\n{}", library("P", "globs = [\"P.+\"]\n")));
+    let (mut failed, mut changed) = (Vec::new(), 0);
+    for (number, proof) in COSTLY.iter().enumerate() {
+        let accepts = |limit: usize| {
+            project.write("P/Limit.lean", &costly(proof, limit));
+            project.run("lake", &["env", "lean", "P/Limit.lean"]).0 == 0
+        };
+        let (mut too_low, mut enough) = (1, 100_000);
+        assert!(!accepts(too_low) && accepts(enough), "{proof}");
+        while enough - too_low > 1 + enough / 50 {
+            let middle = usize::midpoint(too_low, enough);
+            *(if accepts(middle) { &mut enough } else { &mut too_low }) = middle;
+        }
+        // Other runs can need a little more, as other things are in the caches.
+        let limit = enough + enough / 20 + 1;
+        for mode in ["proofs", "searches"] {
+            let module = format!("Costly{number}{mode}");
+            let file = format!("P/{module}.lean");
+            let mut expect = |step: &str, command: &str, more: &str| {
+                project.write(&file, &format!("{}{more}", costly(proof, limit)));
+                let mut arguments: Vec<&str> = command.split(' ').collect();
+                arguments.push(&file);
+                let (code, text) = project.run(env!("CARGO_BIN_EXE_loial"), &arguments);
+                if code != 0 || text.contains("checked by lean") {
+                    let error = text.lines().find(|line| line.contains("error")).unwrap_or_default();
+                    failed.push(format!("{mode}, {limit}, {step}: {proof:?}: {code} {error}"));
+                }
+            };
+            let build = format!("build --recordings {mode}");
+            expect("first build", &build, "");
+            expect("replay", &build, "\ntheorem one : 1 = 1 := rfl\n");
+            if mode == "searches" {
+                let path = project.0.join(format!(".lake/build/loial/recordings/P/{module}.cbor"));
+                // Without one, no replacement was faster, and the proof was found too fast to be worth it.
+                let Ok(mut recorded) = RecordingFile::read(&path) else { continue };
+                changed += 1;
+                // Costs as much as the search, and then leaves another goal.
+                for recording in &mut recorded.recordings {
+                    let effects = recording.text.lines().next().unwrap().to_owned();
+                    recording.text = format!("{effects}\n(simp; have := a)");
+                }
+                recorded.write(&path).unwrap();
+                expect("replay that doesn't fit", &build, "\ntheorem two : 2 = 2 := rfl\n");
+            }
+            expect("check", "check", "");
+            expect("check with the earlier proof", "check", "\ntheorem three : 3 = 3 := rfl\n");
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(changed > 0);
 }
