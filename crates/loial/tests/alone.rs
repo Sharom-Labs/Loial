@@ -117,7 +117,8 @@ fn a_server_that_fails_is_replaced_by_the_command() {
     for arguments in [["check", "P/F1.lean"], ["build", "P/F1.lean"]] {
         let mut command = folder.loial(&root, &arguments);
         let child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
+        // The whole check can take only a second.
+        std::thread::sleep(Duration::from_millis(400));
         send(server(), libc::SIGKILL);
         let output = child.wait_with_output().unwrap();
         let said = String::from_utf8(output.stderr).unwrap();
