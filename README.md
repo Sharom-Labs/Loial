@@ -17,9 +17,9 @@ uv tool install loial
 `pipx install loial` works, too. This installs a finished program on:
 
 - macOS 11 or newer on Apple silicon
-- Linux on ARM64 with glibc 2.17 or newer
+- Linux on x86-64 or ARM64 with glibc 2.17 or newer
 
-On other systems, such as Linux on x86-64, macOS on Intel, or Alpine Linux, the same command compiles Loial. That needs
+On other systems, such as macOS on Intel or Alpine Linux, the same command compiles Loial. That needs
 [Rust](https://rustup.rs) 1.90 or newer and a C linker. If there is no Rust, the installation downloads it for this one time. We haven't
 tested Loial on these systems.
 
@@ -42,7 +42,9 @@ one.
 - Linux on ARM64: tested on Ubuntu, in a virtual machine with 3 cores and 4 GB of memory, with Lean 4.36.0. All tests pass there except for
   one that needs 4 cores. An installation from nothing and a small project were also tried with 4.35.0. Building the worker for a new
   version of Lean can need more than 4 GB if other things run at the same time.
-- Linux on x86-64 is untested. Windows isn't supported.
+- Linux on x86-64: tested on Ubuntu, on GitHub's machines with 4 cores, with Lean 4.36.0. Four builds that share a limit of 2 cores used
+  up to 2.4 there for some seconds.
+- Windows isn't supported.
 
 ## First steps
 

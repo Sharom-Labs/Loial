@@ -18,7 +18,7 @@ These are the changes since the last published commit, ce88282:
 
 ### Added
 
-- `uv tool install loial` installs Loial, without Rust on macOS on Apple silicon and on Linux on ARM64.
+- `uv tool install loial` installs Loial, without Rust on macOS on Apple silicon and on Linux on ARM64 and x86-64.
 - `loial build` works in projects whose default target is a program, such as those from `lake new`. It builds the Lean files and leaves
   linking to `lake build`.
 - On file systems that can't clone files, such as ext4, the store has copies. Before, there was no store.

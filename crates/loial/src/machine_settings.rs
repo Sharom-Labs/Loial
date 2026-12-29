@@ -328,7 +328,7 @@ mod tests {
     }
 
     const EVERYTHING: &str = "[server]\nenabled = false\nstop_after_idle = \"90min\"\n\
-        [limits]\ncores = 3\nmemory = \"5GB\"\nusage_folder = \"/a\\\"b\"\n\
+        [limits]\ncores = 1000\nmemory = \"5GB\"\nusage_folder = \"/a\\\"b\"\n\
         [ready_files]\nmax_per_worker = 2\nkeep_for = \"45s\"\nmemory_per_worktree = \"1500MB\"\n\
         [builds]\nmemory_per_build = \"4GB\"\nend_stuck_worker_after = \"30s\"\n\
         [checks]\nuse_compiled_files_of = [\"/x\", \"/y\"]\n\
@@ -341,7 +341,7 @@ mod tests {
         assert!(all.values.values().all(|(value, origin)| value.is_some() && *origin == Origin::File));
         assert!(none.values.values().all(|(_, origin)| *origin == Origin::Default));
         assert!(all.values.iter().all(|(name, value)| none.values[name].0 != value.0), "{all}{none}");
-        assert_eq!((all.number("limits", "cores"), all.number("limits", "memory")), (3, 5_000_000_000));
+        assert_eq!((all.number("limits", "cores"), all.number("limits", "memory")), (1000, 5_000_000_000));
         assert_eq!(all.time("ready_files", "keep_for"), Duration::from_secs(45));
         assert_eq!(all.text("limits", "usage_folder").unwrap(), "/a\"b");
         assert_eq!(all.texts("checks", "use_compiled_files_of"), ["/x", "/y"]);

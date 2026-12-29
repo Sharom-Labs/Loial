@@ -1,8 +1,8 @@
 #!/bin/sh
 # scripts/build_packages.sh wheel|sdist: builds a package for PyPI in dist/. It needs uv, and Rust for a wheel.
 #
-# A wheel is for the system on which this runs: macOS on Apple silicon, or Linux on ARM64 or x86-64. Build all of them from the commit that gets the
-# tag, because the program says from which commit it is.
+# A wheel is for the system on which this runs: macOS on Apple silicon, or Linux on ARM64 or x86-64. Build all of them from the commit
+# that gets the tag, because the program says from which commit it is.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd -P)

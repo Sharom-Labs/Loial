@@ -41,7 +41,7 @@ jobs:
         run: |
           pipx run twine check --strict dist/*
           mkdir ../unpacked && unzip -q dist/*.whl -d ../unpacked
-          ! grep -rlE '/home/|/Users/' ../unpacked
+          if grep -rlE '/home/|/Users/' ../unpacked; then exit 1; fi
           # A system with glibc 2.17
           docker run --rm -v "$(realpath ../unpacked):/w:ro" quay.io/pypa/manylinux2014_x86_64 \
             sh -c 'cp /w/*.data/scripts/loial /tmp/loial && chmod +x /tmp/loial && /tmp/loial --version'
@@ -56,6 +56,10 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,6 +71,16 @@ jobs:
       - name: Build the worker
         run: lake build loial-worker
         working-directory: worker
-      - name: Test
-        # One test needs Mathlib.
-        run: cargo test --release --workspace --no-fail-fast -- --include-ignored --test-threads=1
+      - name: Test the program itself
+        if: matrix.part == 0
+        run: |
+          cargo test --release -p loial --lib --bins
+          cargo test --release -p loial-decide
+      - name: Test with Lean
+        # Every third file. One test needs Mathlib, and is skipped without it.
+        run: |
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "loial").targets[] | select(.kind[0] == "test").name' | sort |
+            awk 'NR % 3 == ${{ matrix.part }} { print "--test"; print $0 }' > files
+          cat files
+          cargo test --release -p loial --no-fail-fast $(cat files) -- --include-ignored --test-threads=1
