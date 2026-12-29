@@ -87,6 +87,10 @@ what depends on it. These things it doesn't notice:
   through `import all`, `loial build` looks itself, so it can name such a type where `loial check` doesn't.
 - **Copies of files behind links that lead in a circle.** A link to a folder above isn't followed. Lake follows it, and builds the same files
   again under longer and longer names, until the system refuses. If two folders have links to each other, both do that.
+- **A name that a macro of another file puts together.** After a change of a proof, `loial check` reuses a proof further down only if its text
+  can't notice the change. If an imported macro builds the name of the changed theorem itself, for example with `mkIdent`, and the text
+  that uses the macro doesn't show that name, Loial could reuse a proof whose text no longer works. The reused proof is still one that the
+  kernel has accepted for the same statement. We know this case only in theory.
 - **A recursion limit that is missed by one step.** If a command needs exactly one step more than `maxRecDepth` allows, Lean rejects it, and
   Loial accepts it, also with `--fresh`.
 - **Compiled files that something else has changed.** Records and compiled files are believed if they fit together. `loial build` doesn't read
