@@ -60,6 +60,14 @@ private def codeOf? (mod : ImportedModule) : Option ModuleData :=
 /-- Whether an import reads the files with code of a module only because it has the module's data. -/
 public def readsAllCode : Bool := from_lean 38 then true else false
 
+/--
+Types of caches that remember what a lookup in one collection found, and nothing else. The collection never changes, and it
+owns its cache or is a part of the key, so nothing passes from one file to another. An own cache knows its collection only by
+the address, which can be used again. So nobody may copy an `ImportedConsts` with its cache into a changed one: each needs its
+own `withCache`.
+-/
+public def lookupCaches : List Name := from_lean 37 then [``LookupCache] else []
+
 /-- The first part of an import, without the states of extensions. -/
 private def importConstants (isPermanent : Bool) (level : OLeanLevel) (resolved : ImportState) (imports : Array Import)
     (options : Options) (trustLevel : UInt32) : IO Environment :=
