@@ -112,7 +112,8 @@ fn importers_with_replays_are_checked() {
     assert!(!twins.lake(&twins.folders[1], "P.B"));
 }
 
-/// After one full check, proofs are reused as always. The same goes for what Lake has built, and not for what nobody knows anything of.
+/// After one full check, proofs are reused as always. The same goes for what Lake has built itself, and not for what nobody
+/// knows anything of.
 #[test]
 #[ignore = "needs Lean and a built worker"]
 fn proofs_are_reused_after_one_full_check() {
@@ -142,6 +143,17 @@ fn proofs_are_reused_after_one_full_check() {
     assert!(twins.lake(&twins.folders[0], "P"));
     stop();
     assert!(is_reused());
+    // From Lake's artifact cache, it can be anybody's.
+    let record = twins.folders[0].join(".lake/build/lib/lean/P/B.trace");
+    for is_cached in [false, true] {
+        let _ = std::fs::remove_dir_all(twins.folders[0].join(".lake/build"));
+        let mut lake = std::process::Command::new("lake");
+        lake.args(["build", "P"]).current_dir(&twins.folders[0]).env("LAKE_ARTIFACT_CACHE", "true");
+        assert!(lake.env("LAKE_CACHE_DIR", twins.folders[0].join(".lake/artifacts")).status().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&record).unwrap().contains("\"synthetic\": true"), is_cached);
+        stop();
+        assert_eq!(is_reused(), !is_cached);
+    }
     // Without the notes, nobody knows how it was built.
     edit(1);
     let (code, output) = twins.run(&["build", "--fresh", "-j", "2"]);

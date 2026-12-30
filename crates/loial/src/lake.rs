@@ -145,12 +145,13 @@ impl Trace {
     }
 }
 
-/// Whether Lake has made a compiled file, by its record. Lake notes the command, or that the file is from its cache.
+/// Whether Lean has made a compiled file for Lake, by Lake's record, which then has the command. A file from Lake's artifact cache doesn't
+/// count, because Loial can have built what is there.
 pub fn is_by_lake(path: &Path) -> bool {
     let trace = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
     trace.is_some_and(|trace| {
         let mut log = trace["log"].as_array().into_iter().flatten();
-        trace["synthetic"] == true || log.any(|entry| entry["level"] == "trace")
+        trace["synthetic"] != true && log.any(|entry| entry["level"] == "trace")
     })
 }
 
