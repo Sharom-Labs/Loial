@@ -39,9 +39,9 @@ one.
   [OSR-Lean](https://github.com/Sharom-Labs/OSR-Lean), a large project that uses Mathlib. The project's `lean-toolchain` says which
   version a project uses.
 - macOS on Apple silicon, where it is developed and tested.
-- Linux on ARM64: tested on Ubuntu, in a virtual machine with 3 cores and 4 GB of memory, with Lean 4.36.0. All tests pass there except for
-  one that needs 4 cores. An installation from nothing and a small project were also tried with 4.35.0. Building the worker for a new
-  version of Lean can need more than 4 GB if other things run at the same time.
+- Linux on ARM64: tested on Ubuntu, in a virtual machine with 3 cores and 4 GB of memory, with Lean 4.36.0. All tests of version 0.1.0
+  passed there except for one that needs 4 cores. An installation from nothing and a small project were also tried with 4.35.0. Building the
+  worker for a new version of Lean can need more than 4 GB if other things run at the same time.
 - Linux on x86-64: tested on Ubuntu, on GitHub's machines with 4 cores, with Lean 4.36.0. Four builds that share a limit of 2 cores used
   up to 2.4 there for some seconds.
 - Windows isn't supported.

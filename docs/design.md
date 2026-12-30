@@ -463,10 +463,10 @@ starts with the same count. In `loial check`, a proof that could be reused but i
 Lean itself counts one step less if it keeps the results of single commands, as it does for an editor. `set_option ... in` and `open ... in`
 are macros that give a list of commands, and only `lean` on the command line goes through that list in a step of its own. Loial keeps these
 results, too, so it adds the steps. Up to 0.1.0, it didn't, and accepted a command with one step more than `maxRecDepth` allows for each
-such list. The tests compare the exact limits with Lean's. One case is left: if `set_option ... in` stands before a command that a package
-has defined, and this command makes a theorem or definition, the step is still missing there. The limits for heartbeats and for instances
-were compared at the exact border, too: in five of six files, all ways agreed. In one, Lean accepted a limit of 2,425, and Loial needed
-2,426, as `lean` does if it keeps these results.
+such list. The tests compare the exact limits with Lean's. They agree for a macro whose list has another such macro in it, too, up to three
+deep. One case is left: if `set_option ... in` stands before a command that a package has defined, and this command makes a theorem or
+definition, the step is still missing there. The limits for heartbeats and for instances were compared at the exact border, too: in four of
+five files, all ways agreed. In one, Lean accepted a limit of 2,425, and Loial needed 2,426, as `lean` does if it keeps these results.
 
 To see the statement and the proof's text together, Loial wraps the text in a term of its own. The text runs if the
 earlier proof doesn't fit, and then it has to start as in plain Lean. Lean decides some things by the kind of the term,
