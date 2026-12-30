@@ -7,12 +7,10 @@ The newest version comes first. In each version, the list of what was wrong come
 ### Fixed
 
 - **A command could need a little more than `maxRecDepth` allows** (0.1.0 and earlier). `loial check` and `loial build`, also with
-  `--fresh`, accepted theorems and definitions that Lean rejects with "maximum recursion depth has been reached". That happened only
-  after `set_option ... in` or `open ... in`, or if a macro makes several commands, and only if the limit is missed by one step for each of
-  these. The kernel had checked what was accepted. What 0.1.0 has built isn't built again because of this. To have the text of a file run again, use
-  `loial check --fresh FILE`.
-- `loial check` could reuse a proof from a file in Lake's artifact cache, although `loial build` had put the file there with a replayed
-  proof (0.1.0). Now it runs all of such a file at the first check. We haven't seen a wrong answer from this.
+  `--fresh`, accepted theorems and definitions that Lean rejects with "maximum recursion depth has been reached". That happened only after
+  `set_option ... in` or `open ... in`, or if a macro makes several commands, and only if the limit is missed by one step for each of these.
+  The kernel had checked what was accepted. What 0.1.0 has built isn't built again because of this. To have the text of a file run again,
+  use `loial check --fresh FILE`.
 
 ### Changed
 
