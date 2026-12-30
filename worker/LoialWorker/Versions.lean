@@ -281,4 +281,12 @@ public def valueOfLiteral (literal : Literal) : LiteralValue :=
 public def literalOfBytes? (bytes : ByteArray) : Option Literal :=
   from_lean 38 then some (.byteArrayVal bytes) else none
 
+/-- Changes all elaborators of a kind that are built into Lean or the worker. -/
+public def changeBuiltins (kind : KeyedDeclsAttribute α) (change : α → α) : IO Unit :=
+  from_lean 38 then
+    kind.builtinsRef.modify (·.map fun entry => { entry with value := change entry.value })
+  else
+    kind.tableRef.modify fun table => table.fold (init := table) fun table key entries =>
+      table.insert key (entries.map fun entry => { entry with value := change entry.value })
+
 end Loial

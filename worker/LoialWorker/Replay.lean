@@ -5,6 +5,7 @@ public import LoialWorker.Fingerprint
 import LoialWorker.Passed
 import LoialWorker.Places
 import LoialWorker.Recording
+import LoialWorker.Versions
 import all Lean.DeclarationRange
 import all Lean.Environment
 import Lean.Elab.Declaration
@@ -512,8 +513,22 @@ private def elabInTurn : Command.CommandElab := fun stx => do
   if let (some proof, some check) := (tasks[before]?, tasks[before + 1]?) then
     noteProof file proof.task check.task
 
+/--
+Counts steps for the recursion limit as `lean` does. `set_option ... in` and `open ... in` are macros that give a list of commands. Lean
+goes through such a list in a step of its own, but not if it keeps the results of single commands, as it does for an editor and for
+Loial. Then a command could need one step more than the limit allows for each such list around it.
+
+If each of the macros was one step, as then, the missing ones are added. Otherwise, there is nothing to add: either Lean has
+counted them, or a command further out has added them. They are added one by one, because Lean only notices a limit that is met exactly.
+-/
+private def countingLists (elab_ : Command.CommandElab) : Command.CommandElab := fun stx => do
+  let { currRecDepth, macroStack, .. } ← read
+  let missing := if currRecDepth == macroStack.length + 1 then macroStack.countP (·.after.isOfKind nullKind) else 0
+  missing.fold (init := elab_ stx) fun _ _ act => withIncRecDepth act
+
 initialize
   Term.termElabAttribute.addBuiltin replayKind `Loial.elabReusable elabReusable
   Command.commandElabAttribute.addBuiltin ``Parser.Command.declaration `Loial.elabInTurn elabInTurn
+  changeBuiltins Command.commandElabAttribute countingLists
 
 end Loial

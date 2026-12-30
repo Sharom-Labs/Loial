@@ -169,3 +169,62 @@ fn limits_are_those_of_the_proof() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(changed > 0);
 }
+
+/// Commands with a limit of `LIMIT` steps. The number of lists of commands that macros put around them is different.
+fn at_a_recursion_limit() -> Vec<(&'static str, String)> {
+    let deep = format!("{}0{}", "(Nat.succ ".repeat(30), ")".repeat(30));
+    let limit = "set_option maxRecDepth LIMIT in\n";
+    let by_tactics = "theorem t : (List.range 12).length = 12 := by\n  exact rfl\n";
+    vec![
+        ("theorem", format!("{limit}{by_tactics}")),
+        ("def", format!("{limit}def t : Nat := {deep}\n")),
+        ("instance", format!("{limit}instance t : Inhabited Nat := ⟨{deep}⟩\n")),
+        ("inductive", format!("{limit}structure S where\n  x : Fin {deep}\n")),
+        ("eval", format!("{limit}#eval {deep}\n")),
+        ("mutual", format!("{limit}mutual\ndef t : Nat := {deep}\ndef u : Nat := {deep}\nend\n")),
+        ("no-macro", format!("set_option maxRecDepth LIMIT\ndef t : Nat := {deep}\n")),
+        ("three", format!("open Nat in\n{limit}set_option autoImplicit false in\n{by_tactics}")),
+        ("inside", format!("#guard_msgs in\n{limit}def t : Nat := {deep}\n")),
+        ("outside", format!("{limit}#guard_msgs in\ndef t : Nat := {deep}\n")),
+        ("module", format!("module\n{limit}def t : Nat := {deep}\n")),
+        ("module-theorem", format!("module\n{limit}{by_tactics}")),
+        (
+            "own-macro",
+            format!("macro \"two \" n:term : command => `(def s := 1\ndef t : Nat := $n)\n{limit}two {deep}\n"),
+        ),
+    ]
+}
+
+/// A command that needs as many steps as `maxRecDepth` allows is accepted, and with one step less it is rejected.
+#[test]
+#[ignore = "needs Lean and a built worker"]
+fn the_recursion_limit_is_that_of_lean() {
+    let project = Project::new("depth", &format!("defaultTargets = [\"P\"]\n{}", library("P", "globs = [\"P.+\"]\n")));
+    let mut failed = Vec::new();
+    for (name, text) in at_a_recursion_limit() {
+        let write = |limit: usize| project.write("P/Depth.lean", &text.replace("LIMIT", &limit.to_string()));
+        let accepts = |limit: usize| {
+            write(limit);
+            project.run("lake", &["env", "lean", "P/Depth.lean"]).0 == 0
+        };
+        let (mut too_low, mut enough) = (12, 200);
+        assert!(!accepts(too_low) && accepts(enough), "{name}");
+        while enough - too_low > 1 {
+            let middle = usize::midpoint(too_low, enough);
+            *(if accepts(middle) { &mut enough } else { &mut too_low }) = middle;
+        }
+        // The last one finds an earlier version with the same proof.
+        for limit in [too_low - 1, too_low, enough, enough + 1, too_low] {
+            write(limit);
+            for command in ["check", "check --fresh", "build", "build --fresh"] {
+                let mut arguments: Vec<&str> = command.split(' ').collect();
+                arguments.push("P/Depth.lean");
+                let (code, _) = project.run(env!("CARGO_BIN_EXE_loial"), &arguments);
+                if code != i32::from(limit < enough) {
+                    failed.push(format!("{name}: {command} with {limit}, and Lean needs {enough}: {code}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
