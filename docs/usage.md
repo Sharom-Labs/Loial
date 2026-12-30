@@ -91,8 +91,8 @@ what depends on it. These things it doesn't notice:
   can't notice the change. If an imported macro builds the name of the changed theorem itself, for example with `mkIdent`, and the text
   that uses the macro doesn't show that name, Loial could reuse a proof whose text no longer works. The reused proof is still one that the
   kernel has accepted for the same statement. We know this case only in theory.
-- **A recursion limit that is missed by one step.** If a command needs exactly one step more than `maxRecDepth` allows, Lean rejects it, and
-  Loial accepts it, also with `--fresh`.
+- **A recursion limit before a command that a package or the project defines.** If `set_option maxRecDepth ... in` stands before such a
+  command, and the command itself makes a theorem or definition, Loial can accept one step more than Lean. This doesn't concern macros.
 - **Compiled files that something else has changed.** Records and compiled files are believed if they fit together. `loial build` doesn't read
   all compiled files again to compare them with their records.
 
@@ -143,12 +143,13 @@ if nothing has changed that the text could notice: no option, nothing in an impo
 for the statements and proofs of theorems that have no attribute and that nothing names. If the version of an import that the last build
 used is gone, or if anything can't be compared, the text runs. The answer names the proofs that were reused.
 
-If the last build has replayed proofs in the file, or if nobody knows whether it has, the check runs every text and says "built with replayed
-proofs, so checked anew". The next edits reuse what this check has accepted, with and without the server, as long as a worker keeps the
-file ready (`[ready_files]` in the settings; by default, up to three minutes after the worker's last command). After that, the next edit
-runs the file in full once more, unless `lake build` or `loial build --fresh` has built it. For the same text, the answer stays in memory
-until Loial's process ends. A new file runs in full, too. For the imports of the file, it is enough that the
-kernel has checked their proofs, also if these were replayed. With `--importers`, files that import it are checked like the file itself.
+If the last build has replayed proofs in the file, or if nobody knows whether it has, as with a file from Lake's artifact cache, the check
+runs every text and says "built with replayed proofs, so checked anew". The next edits reuse what this check has accepted, with and without
+the server, as long as a worker keeps the file ready (`[ready_files]` in the settings; by default, up to three minutes after the worker's
+last command). After that, the next edit runs the file in full once more, unless `lake build` or `loial build --fresh` has built it. For the
+same text, the answer stays in memory until Loial's process ends. A new file runs in full, too. For the imports of the file, it is enough
+that the kernel has checked their proofs, also if these were replayed. With `--importers`, files that import it are checked like the file
+itself.
 
 After a replay, private helper constants of a proof, such as `foo._simp_1_1`, can be missing from the compiled file. So code that goes
 through all constants can see fewer of them. `--fresh` makes the same file as Lean.

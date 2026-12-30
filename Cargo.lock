@@ -38,7 +38,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "loial"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "loial-decide",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "loial-decide"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "memchr"

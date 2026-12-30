@@ -11,7 +11,7 @@ permissions:
 
 env:
   # The wheel is built from this release.
-  RELEASE: v0.1.0
+  RELEASE: v0.1.1
 
 jobs:
   wheel:
