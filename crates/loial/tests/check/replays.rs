@@ -145,15 +145,22 @@ fn proofs_are_reused_after_one_full_check() {
     assert!(is_reused());
     // From Lake's artifact cache, it can be anybody's.
     let record = twins.folders[0].join(".lake/build/lib/lean/P/B.trace");
+    let with_cache = |mut command: std::process::Command| {
+        command.env("LAKE_ARTIFACT_CACHE", "true").env("LAKE_CACHE_DIR", twins.folders[0].join(".lake/artifacts"));
+        crate::read(command.output().unwrap())
+    };
     for is_cached in [false, true] {
         let _ = std::fs::remove_dir_all(twins.folders[0].join(".lake/build"));
         let mut lake = std::process::Command::new("lake");
-        lake.args(["build", "P"]).current_dir(&twins.folders[0]).env("LAKE_ARTIFACT_CACHE", "true");
-        assert!(lake.env("LAKE_CACHE_DIR", twins.folders[0].join(".lake/artifacts")).status().unwrap().success());
+        lake.args(["build", "P"]).current_dir(&twins.folders[0]);
+        assert_eq!(with_cache(lake).0, 0);
         assert_eq!(std::fs::read_to_string(&record).unwrap().contains("\"synthetic\": true"), is_cached);
         stop();
-        assert_eq!(is_reused(), !is_cached);
+        let (code, output) = with_cache(twins.command(&["check", "P/B.lean"]));
+        assert!(code == 0 && output.contains(ANEW) == is_cached, "{output}");
+        assert_eq!(output.contains("from earlier versions"), !is_cached, "{output}");
     }
+    stop();
     // Without the notes, nobody knows how it was built.
     edit(1);
     let (code, output) = twins.run(&["build", "--fresh", "-j", "2"]);
