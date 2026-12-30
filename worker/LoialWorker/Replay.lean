@@ -87,12 +87,45 @@ private def addingWords (text : String) : Array String.Pos.Raw := Id.run do
   return found
 
 /--
+Whether a word is in a comment, for a declaration that starts at `start`. Words of other commands or tokens must never seem to be in one, so
+this knows only comments that are certain: the doc comment with which the declaration begins, without another comment in it, and the
+rest of a line after `--`, if that follows a space, nothing before it can begin a string, and nothing after it ends a comment.
+-/
+private def isInComment (text : ByteArray) (start word : Nat) : Bool := Id.run do
+  let isAt (position : Nat) (first second : Char) : Bool :=
+    text[position]? == some first.toUInt8 && text[position + 1]? == some second.toUInt8
+  let mut position := start
+  if isAt start '/' '-' && isAt (start + 1) '-' '-' then
+    position := start + 3
+    while position < word && !isAt position '-' '/' do
+      if isAt position '/' '-' then
+        return false
+      position := position + 1
+    if position ≥ word then
+      return true
+    position := position + 2
+  while position < word do
+    if text[position]? == some '"'.toUInt8 then
+      return false
+    if isAt position '-' '-' && [' ', '\n'].any (text[position - 1]? == some ·.toUInt8) then
+      while position < text.size && text[position]? != some '\n'.toUInt8 do
+        if isAt position '-' '/' then
+          return false
+        position := position + 1
+      if position > word then
+        return true
+    else
+      position := position + 1
+  return false
+
+/--
 Theorems whose text can add something else to the file, so that it is never left out and never replaced by a finished proof: there is a
 declaration in it that isn't a theorem, as after `where`, or one of the words at `adding`.
 -/
 private def theoremsAddingMore (text : String) (ranges : Ranges) (adding : Array String.Pos.Raw)
     (isTheorem : Name → Bool) : NameSet := Id.run do
   let fileMap := text.toFileMap
+  let bytes := text.toUTF8
   let mut places := #[]
   for (name, range) in ranges do
     places := places.push (fileMap.ofPosition range.range.pos, fileMap.ofPosition range.range.endPos, name)
@@ -103,7 +136,7 @@ private def theoremsAddingMore (text : String) (ranges : Ranges) (adding : Array
   for index in [0:places.size] do
     let some (start, stop, name) := places[index]? | break
     if isTheorem name then
-      let mut addsMore := adding.any (fun word => start ≤ word && word < stop) ||
+      let mut addsMore := adding.any (fun word => start ≤ word && word < stop && !isInComment bytes start.byteIdx word.byteIdx) ||
         index > 0 && places[index - 1]?.any (isOther start)
       -- Whatever begins in it comes next.
       let mut next := index + 1
@@ -302,9 +335,11 @@ private def bodyMatters (env : Environment) (theoremName : Name) (isNamed : Bool
     return true
   unless isNamed do
     return false
-  -- The theorem itself is among them.
+  -- Lean's list for the body begins with the theorem itself and everything above it. Without these, it has what the body has added.
+  let above := env.asyncConsts.revList.dropWhile (·.constInfo.name != theoremName)
+  let above := above.foldl (init := ({} : NameSet)) (·.insert ·.constInfo.name)
   let isKnown (added : AsyncConst) :=
-    added.constInfo.name == theoremName || (privateToUserName added.constInfo.name).isInternalDetail
+    above.contains added.constInfo.name || (privateToUserName added.constInfo.name).isInternalDetail
   return !found.aconsts.get.revList.all isKnown ||
     (found.constInfo.toConstantInfo.value? (allowOpaque := true)).all (·.hasSorry)
 

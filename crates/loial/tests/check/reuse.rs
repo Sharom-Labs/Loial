@@ -351,6 +351,15 @@ fn a_text_runs_again_after_changes_above_it() {
             "--here",
             "termination_by n => n",
         ),
+        // What looks like a comment is in a string.
+        (
+            "let-rec-string",
+            "theorem foo : True := by\n  have := \" -- \"; let rec aux : Nat → Nat\n  | 0 => 0\n  | n+1 => aux n\n  --here\n  \
+             exact trivial\ndef g (n : Nat) := foo.aux n\ntheorem t : g 3 = 0 := by exact rfl\n"
+                .into(),
+            "--here",
+            "termination_by n => n",
+        ),
         (
             "macro-rec",
             "macro \"adds \" n:num : tactic => `(tactic| (let rec $(Lean.mkIdent `aux):ident : Nat := $n; exact trivial))\n\
@@ -462,6 +471,20 @@ fn proofs_are_reused_after_harmless_changes() {
     twins.build("P");
     twins.commit();
     twins.edit(&[("B", &b.replace("decide", "omega"))]);
+    twins.run(&["stop"]);
+    assert_eq!(used(&twins), ["s"]);
+    // The same with other declarations above it, and with words such as `where` in comments. They don't count as something that the theorem adds.
+    let b = format!(
+        "theorem first : 1 = 1 := rfl\ndef second := 2\n/-- True where one is less. -/\n{}",
+        b.replace("theorem s", "/-- See above, where rec is explained. -/\ntheorem s")
+            .replace("exact above", "exact above -- run_tac")
+    );
+    twins.edit(&[("B", &b)]);
+    twins.build("P");
+    twins.commit();
+    twins.edit(&[("B", &b.replace("decide", "omega"))]);
+    assert_eq!(used(&twins), ["s"]);
+    twins.edit(&[("B", &b.replace("decide", "exact Nat.le_succ 1"))]);
     twins.run(&["stop"]);
     assert_eq!(used(&twins), ["s"]);
 }
